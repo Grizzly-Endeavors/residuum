@@ -5144,6 +5144,7 @@ dependencies = [
  "residuum-notify",
  "residuum-proactivity",
  "residuum-protocol",
+ "residuum-rooms",
  "residuum-skills",
  "residuum-tools",
  "residuum-tracing-service",
@@ -5687,6 +5688,29 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "ts-rs",
+]
+
+[[package]]
+name = "residuum-rooms"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "rand 0.8.6",
+ "residuum-agent",
+ "residuum-config",
+ "residuum-core",
+ "residuum-inference",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "ts-rs",
 ]
 
