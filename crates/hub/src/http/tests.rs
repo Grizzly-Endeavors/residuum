@@ -59,6 +59,7 @@ mod overview;
 mod overview_schedule;
 mod pairing;
 mod push;
+mod rooms;
 mod session_relay;
 mod uploads;
 mod usage;
@@ -477,6 +478,8 @@ struct Harness {
     root: tempfile::TempDir,
     /// The upload store the hub serves, for a test to resolve what it staged.
     uploads: crate::uploads::UploadStore,
+    /// Meeting rooms coordinator used by `/api/hub/rooms/*` and `/api/hub/ws`.
+    rooms: Arc<residuum_rooms::RoomService>,
     reload_rx: mpsc::UnboundedReceiver<ReloadSignal>,
     shutdown_rx: mpsc::Receiver<()>,
     team_bus: residuum_bus::BusHandle,
@@ -528,6 +531,12 @@ impl Harness {
         let push = crate::push::PushService::new(&hub_dir, None);
         let pairing = residuum_net::pairing::DevicePairing::open(&hub_dir);
         let uploads = crate::uploads::UploadStore::open(&hub_dir).unwrap();
+        let system_one = residuum_inference::system_one::SystemOneService::new(None);
+        // PR 1 rooms: local seats only, no decision model, so a test that
+        // registers a participant decides who speaks through `@mentions`.
+        let room_store = residuum_rooms::RoomStore::open_empty_sync(hub_dir.join("rooms")).unwrap();
+        let rooms =
+            residuum_rooms::RoomService::new_empty_sync(room_store, Arc::clone(&system_one));
         let hub = HubHttpState {
             assets: crate::testing::fixture_assets,
             hub_dir: hub_dir.clone(),
@@ -567,10 +576,11 @@ impl Harness {
             team_events: Arc::clone(&team_events),
             overview: Arc::clone(&overview),
             agent_changes: Arc::clone(&changes),
-            system_one: residuum_inference::system_one::SystemOneService::new(None),
+            system_one: Arc::clone(&system_one),
             pairing: pairing.clone(),
             remote_access: residuum_net::remote_access::slot::RemoteAccessSlot::new(root.path()),
             uploads: uploads.clone(),
+            rooms: Arc::clone(&rooms),
         };
         let app = hub_router(shared, hub);
         Self {
@@ -580,6 +590,7 @@ impl Harness {
             pairing,
             root,
             uploads,
+            rooms,
             reload_rx,
             shutdown_rx,
             team_bus,

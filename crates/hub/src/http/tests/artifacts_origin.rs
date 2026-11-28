@@ -5,6 +5,10 @@ use super::*;
 use residuum_net::workbench::ArtifactsOrigin;
 
 /// The routes a request through the artifacts origin is refused.
+/// A syntactically valid but unknown attachment id.
+const ATT: &str = "00000000000000000000000000000000";
+
+/// The routes a request through the artifacts origin is refused.
 const BLOCKED: [&str; 8] = [
     "/api/hub/shutdown",
     "/api/hub/stop-all",
@@ -175,4 +179,79 @@ async fn everything_else_is_allowed_through_the_artifacts_origin() {
             .await;
         assert_eq!(status, StatusCode::OK, "{method} {uri}");
     }
+}
+
+#[tokio::test]
+async fn room_routes_are_refused_through_the_artifacts_origin() {
+    let h = Harness::new();
+    super::rooms::scout_with(&h, Ok("Here.".to_owned()), None);
+    let created = h
+        .expect(
+            Method::POST,
+            "/api/hub/rooms",
+            Some(json!({ "name": "Private", "seat_ids": ["agent:scout"] })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let room_id = created["room"]["id"].as_str().unwrap().to_owned();
+    let room = format!("/api/hub/rooms/{room_id}");
+    let routes = [
+        (Method::GET, "/api/hub/rooms".to_owned(), StatusCode::OK),
+        (
+            Method::GET,
+            "/api/hub/rooms/candidates".to_owned(),
+            StatusCode::OK,
+        ),
+        (Method::GET, room.clone(), StatusCode::OK),
+        (
+            Method::GET,
+            format!("{room}/attachments/{ATT}"),
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+
+    // The routes are real: without the marker they answer as themselves.
+    for (method, uri, want) in &routes {
+        let status = h.status(request(method.clone(), uri)).await;
+        assert_eq!(status, *want, "{method} {uri}");
+    }
+
+    // With the marker every room route, at and below the prefix, is refused.
+    let mut refused: Vec<(Method, String)> = routes
+        .iter()
+        .map(|(m, u, _)| (m.clone(), u.clone()))
+        .collect();
+    refused.extend([
+        (Method::POST, "/api/hub/rooms".to_owned()),
+        (Method::PATCH, room.clone()),
+        (Method::DELETE, room.clone()),
+        (Method::POST, format!("{room}/attachments/{ATT}")),
+    ]);
+    for suffix in ["read", "messages", "continue", "stop", "archive", "reopen"] {
+        refused.push((Method::POST, format!("{room}/{suffix}")));
+    }
+    for (method, uri) in refused {
+        let payload = if method == Method::POST || method == Method::PATCH {
+            Body::from("{}")
+        } else {
+            Body::empty()
+        };
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(payload)
+            .unwrap();
+        let (status, body) = h.send_body(through_the_artifacts_origin(req)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed["error"].is_string(), "{method} {uri}: {parsed}");
+    }
+    // Nothing was changed by a refused request.
+    assert_eq!(
+        h.get_expect("/api/hub/rooms", StatusCode::OK).await["rooms"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
 }
