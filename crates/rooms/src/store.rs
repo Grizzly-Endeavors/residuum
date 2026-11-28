@@ -570,17 +570,26 @@ async fn load_room_from_dir(room_dir: &Path, dir_name: &str) -> Result<RoomRecor
         ));
     }
     let transcript = read_transcript_bytes(room_dir).await?;
-    if let Some(last_msg) = decode_transcript(&transcript, dir_name).last()
-        && last_msg.seq > record.last_seq
+    let mut max_seq: Option<u64> = None;
+    let mut unread_count: u64 = 0;
+    for msg in decode_transcript(&transcript, dir_name) {
+        max_seq = Some(max_seq.map_or(msg.seq, |prev| prev.max(msg.seq)));
+        if msg.kind == RoomMessageKind::Agent && msg.seq > record.last_read_seq {
+            unread_count = unread_count.saturating_add(1);
+        }
+    }
+    if let Some(transcript_seq) = max_seq
+        && transcript_seq > record.last_seq
     {
         tracing::warn!(
             room_id = %record.id,
             room_json_seq = record.last_seq,
-            transcript_seq = last_msg.seq,
+            transcript_seq,
             "transcript.jsonl ahead of room.json on startup; advancing last_seq"
         );
-        record.last_seq = last_msg.seq;
+        record.last_seq = transcript_seq;
     }
+    record.unread_count = unread_count;
     Ok(record)
 }
 
@@ -892,5 +901,64 @@ mod tests {
             missing_res,
             Err(CustomErr::Store(RoomStoreError::NotFound(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn reload_tolerates_missing_unread_count_and_reconciles_from_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let rooms_root = temp.path().join("rooms");
+        let now = Utc::now();
+
+        let store = RoomStore::open(rooms_root.clone()).await.unwrap();
+        let record = sample_record(now);
+        let room_id = record.id.to_string();
+        store.create_room(record).await.unwrap();
+        store
+            .append_message(&room_id, msg(RoomMessageKind::Owner, None, "hi", now))
+            .await
+            .unwrap();
+        store
+            .append_message(
+                &room_id,
+                msg(RoomMessageKind::Agent, Some("agent:scout"), "reply 1", now),
+            )
+            .await
+            .unwrap();
+        store
+            .append_message(&room_id, msg(RoomMessageKind::System, None, "notice", now))
+            .await
+            .unwrap();
+        store
+            .append_message(
+                &room_id,
+                msg(RoomMessageKind::Agent, Some("agent:scout"), "reply 2", now),
+            )
+            .await
+            .unwrap();
+
+        // Strip `unread_count` and `routing_mode` to simulate a pre-PR1 room.json on disk.
+        let room_json_path = rooms_root.join(&room_id).join("room.json");
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&room_json_path).await.unwrap())
+                .unwrap();
+        let obj = raw_val.as_object_mut().unwrap();
+        obj.remove("unread_count");
+        obj.remove("routing_mode");
+        tokio::fs::write(&room_json_path, serde_json::to_string(&raw_val).unwrap())
+            .await
+            .unwrap();
+
+        let reloaded = RoomStore::open(rooms_root).await.unwrap();
+        assert!(
+            reloaded.load_errors().is_empty(),
+            "legacy room.json without unread_count must load cleanly: {:?}",
+            reloaded.load_errors()
+        );
+        let rec = reloaded.get_record(&room_id).await.unwrap();
+        assert_eq!(rec.routing_mode, RoomRoutingMode::MentionsOnly);
+        assert_eq!(
+            rec.unread_count, 2,
+            "startup must reconcile unread_count from agent messages past last_read_seq"
+        );
     }
 }

@@ -429,6 +429,7 @@ pub struct RoomRecord {
     pub last_read_seq: u64,
     /// Agent messages with `seq > last_read_seq` (owner posts and system
     /// notices never count).
+    #[serde(default)]
     #[ts(type = "number")]
     pub unread_count: u64,
     /// Highest sequence number delivered to each seat for catch-up deltas.
