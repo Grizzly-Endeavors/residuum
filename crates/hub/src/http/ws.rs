@@ -247,23 +247,40 @@ fn room_event_frame(event: RoomEvent) -> HubSocketFrame {
     }
 }
 
-/// Forward one meeting-room event onto the hub WebSocket.
-async fn forward_room_event(
-    outbound: &mut Outbound,
+/// Forward one meeting-room event onto the hub WebSocket. A connection that
+/// fell behind is told so with `room_resync`: a skipped `room_turn_state`
+/// would otherwise leave a finished turn looking in flight until the next
+/// turn (Bear's review, Problem #7), so the client re-reads its rooms.
+pub(super) async fn forward_room_event<S: FrameSink>(
+    outbound: &mut S,
     event: Result<RoomEvent, broadcast::error::RecvError>,
 ) -> bool {
     match event {
         Ok(room_event) => send_frame(outbound, &room_event_frame(room_event)).await,
         Err(broadcast::error::RecvError::Lagged(missed)) => {
             tracing::warn!(missed, "hub websocket fell behind room events");
-            true
+            send_frame(outbound, &HubSocketFrame::RoomResync { missed }).await
         }
         Err(broadcast::error::RecvError::Closed) => false,
     }
 }
 
 /// Send `frame` as a JSON text message. `false` when the client is gone.
-pub(super) async fn send_frame(outbound: &mut Outbound, frame: &impl Serialize) -> bool {
+/// Where the hub socket writes its frames: the upgraded axum connection in
+/// production, so the forwarding arms can also be driven by an in-process
+/// socket pair in tests.
+pub(super) trait FrameSink: Unpin {
+    /// Send one text frame. `false` when the client is gone.
+    async fn send_text(&mut self, text: String) -> bool;
+}
+
+impl FrameSink for Outbound {
+    async fn send_text(&mut self, text: String) -> bool {
+        self.send(Message::text(text)).await.is_ok()
+    }
+}
+
+pub(super) async fn send_frame<S: FrameSink>(outbound: &mut S, frame: &impl Serialize) -> bool {
     let text = match serde_json::to_string(frame) {
         Ok(text) => text,
         Err(e) => {
@@ -271,7 +288,7 @@ pub(super) async fn send_frame(outbound: &mut Outbound, frame: &impl Serialize) 
             return true;
         }
     };
-    outbound.send(Message::text(text)).await.is_ok()
+    outbound.send_text(text).await
 }
 
 async fn send_system_one_status(
@@ -489,6 +506,26 @@ fn parse_team_prefixes(prefixes: Vec<String>) -> Result<WatchSet, String> {
         }
     }
     WatchSet::parse(prefixes).map_err(|e| format!("Couldn't watch the team files: {e}."))
+}
+
+/// An in-process socket pair with the hub side's sink, for tests that drive
+/// the forwarding arms without an HTTP upgrade.
+#[cfg(test)]
+pub(super) struct DuplexSink(
+    pub(super)  futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+        tokio_tungstenite::tungstenite::Message,
+    >,
+);
+
+#[cfg(test)]
+impl FrameSink for DuplexSink {
+    async fn send_text(&mut self, text: String) -> bool {
+        self.0
+            .send(tokio_tungstenite::tungstenite::Message::text(text))
+            .await
+            .is_ok()
+    }
 }
 
 #[cfg(test)]

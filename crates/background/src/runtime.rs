@@ -19,7 +19,7 @@ use residuum_agent::hop::HopCounter;
 use residuum_agent::recent_messages::RecentMessages;
 use residuum_bus::MessageEvent;
 use residuum_bus::interrupt::Interrupt;
-use residuum_bus::origin::A2A_ENDPOINT;
+use residuum_bus::origin::{A2A_ENDPOINT, ROOM_ENDPOINT};
 use residuum_bus::{
     AgentMessageEvent, AgentResultEvent, AgentResultStatus, ConversationTarget,
     ConversationTypingEvent, EndpointName, EventTrigger, HEARTBEAT_OK, HEARTBEAT_URGENT, Publisher,
@@ -1901,11 +1901,13 @@ async fn relay_result_to_spawner(
 
 /// The outside chat a conversation session answers in: its conversation
 /// target, unless the session isn't a conversation session or its
-/// conversation is an A2A caller's, whose replies reach the caller through
-/// the session's turn responses.
+/// conversation is an A2A caller's or a meeting room's, whose replies reach
+/// the caller or room through the session's turn responses.
 fn external_chat(info: &SessionInfo) -> Option<&ConversationTarget> {
     info.conversation_target.as_ref().filter(|target| {
-        info.category == SessionCategory::External && target.endpoint != A2A_ENDPOINT
+        info.category == SessionCategory::External
+            && target.endpoint != A2A_ENDPOINT
+            && target.endpoint != ROOM_ENDPOINT
     })
 }
 
@@ -4881,6 +4883,16 @@ mod tests {
             chat_session_note(&info),
             None,
             "an A2A caller hears the session's responses, so it gets no note"
+        );
+
+        info.conversation_target = Some(ConversationTarget {
+            endpoint: ROOM_ENDPOINT.to_string(),
+            conversation_id: "room_01jcv8k9m2p4q7".to_string(),
+        });
+        assert_eq!(
+            chat_session_note(&info),
+            None,
+            "a meeting room posts the session's turn response itself, so it gets no note"
         );
 
         info.category = SessionCategory::Spawned;

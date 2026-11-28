@@ -335,6 +335,9 @@ fn build_session_memory_components(
 /// `AgentRuntime`, which doesn't exist yet at startup).
 struct StartupSpawnContextInputs<'a> {
     cfg: &'a Config,
+    /// The hub's room service: main's `room_read` view, the roster every
+    /// session fork carries, and this agent's `<ROOMS>` prompt block.
+    rooms: &'a Arc<residuum_rooms::RoomService>,
     hub_dir: &'a std::path::Path,
     layout: &'a WorkspaceLayout,
     tz: chrono_tz::Tz,
@@ -410,6 +413,7 @@ fn build_startup_spawn_context(inputs: StartupSpawnContextInputs<'_>) -> Arc<Spa
         depth_cap: inputs.cfg.background.subagent_depth_cap,
         auto_mode: Some(Arc::clone(inputs.auto_mode)),
         mailboxes: Some(Arc::clone(inputs.mailboxes)),
+        room_view: Some(inputs.rooms.agent_view(&inputs.cfg.agent_name)),
     });
     Arc::new(SpawnContext {
         background_config: inputs.cfg.background.clone(),
@@ -442,6 +446,9 @@ fn build_startup_spawn_context(inputs: StartupSpawnContextInputs<'_>) -> Arc<Spa
         messenger: Arc::clone(inputs.messenger),
         bg_tier_active_index: residuum_background::BackgroundTierActiveIndex::default(),
         action_outcome: Some(crate::actions::action_outcome_sink(inputs.action_store)),
+        // The same un-`Arc`ed view as main's `room_read`: a session fork
+        // carries the agent's static `<ROOMS>` roster block.
+        room_roster: Some(Arc::new(inputs.rooms.agent_view(&inputs.cfg.agent_name))),
     })
 }
 
@@ -856,6 +863,9 @@ fn init_tracing_client_context(
 /// registry and the agent that owns it needs this many independent pieces.
 struct ToolsAndAgentInputs<'a> {
     cfg: &'a Config,
+    /// The hub's room service: main's `room_read` view, the roster every
+    /// session fork carries, and this agent's `<ROOMS>` prompt block.
+    rooms: &'a Arc<residuum_rooms::RoomService>,
     layout: &'a WorkspaceLayout,
     mem: &'a memory::MemoryComponents,
     tz: chrono_tz::Tz,
@@ -930,6 +940,7 @@ async fn build_tools_and_agent(
     )
     .await;
     agent.set_team(Arc::new(inputs.tool_deps.agent_messenger.team().clone()));
+    agent.set_rooms(Arc::new(inputs.rooms.agent_view(&inputs.cfg.agent_name)));
 
     (agent, tool_injections, output_topic_override_tx)
 }
@@ -938,6 +949,9 @@ async fn build_tools_and_agent(
 /// needs this many independent pieces.
 struct MainAgentInputs<'a> {
     cfg: &'a Config,
+    /// The hub's room service: main's `room_read` view, the roster every
+    /// session fork carries, and this agent's `<ROOMS>` prompt block.
+    rooms: &'a Arc<residuum_rooms::RoomService>,
     hub_dir: &'a std::path::Path,
     layout: &'a WorkspaceLayout,
     mem: &'a memory::MemoryComponents,
@@ -989,6 +1003,7 @@ async fn build_main_agent(
 
     build_tools_and_agent(ToolsAndAgentInputs {
         cfg: inputs.cfg,
+        rooms: inputs.rooms,
         layout: inputs.layout,
         mem: inputs.mem,
         tz: inputs.tz,
@@ -1016,6 +1031,7 @@ async fn build_main_agent(
             lifecycle: inputs.lifecycle,
             model_catalog: inputs.model_catalog,
             mailboxes: Some(Arc::clone(inputs.mailboxes)),
+            room_view: Some(inputs.rooms.agent_view(&inputs.cfg.agent_name)),
         },
         mcp_registry: &inputs.net.mcp_registry,
         provider: inputs.provider,
@@ -1033,6 +1049,9 @@ async fn build_main_agent(
 /// [`initialize`] purely to keep that function's line count down.
 struct AgentInitInputs<'a> {
     cfg: &'a Config,
+    /// The hub's room service: main's `room_read` view, the roster every
+    /// session fork carries, and this agent's `<ROOMS>` prompt block.
+    rooms: &'a Arc<residuum_rooms::RoomService>,
     hub_dir: &'a std::path::Path,
     layout: &'a WorkspaceLayout,
     tz: chrono_tz::Tz,
@@ -1090,6 +1109,7 @@ async fn build_spawn_context_and_agent(inputs: AgentInitInputs<'_>) -> SpawnCont
     let infra = inputs.infra;
     let spawn_context = build_startup_spawn_context(StartupSpawnContextInputs {
         cfg: inputs.cfg,
+        rooms: inputs.rooms,
         hub_dir: inputs.hub_dir,
         layout: inputs.layout,
         tz: inputs.tz,
@@ -1124,6 +1144,7 @@ async fn build_spawn_context_and_agent(inputs: AgentInitInputs<'_>) -> SpawnCont
 
     let (agent, tool_injections, output_topic_override_tx) = build_main_agent(MainAgentInputs {
         cfg: inputs.cfg,
+        rooms: inputs.rooms,
         hub_dir: inputs.hub_dir,
         layout: inputs.layout,
         mem: inputs.mem,
@@ -1460,6 +1481,7 @@ pub(crate) async fn initialize(
 
     let main = build_spawn_context_and_agent(AgentInitInputs {
         cfg,
+        rooms: &shared.rooms,
         hub_dir: &hub.config_dir,
         layout: &layout,
         tz,

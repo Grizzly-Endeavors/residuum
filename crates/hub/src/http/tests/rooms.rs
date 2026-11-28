@@ -787,6 +787,76 @@ async fn a_room_message_consumes_its_upload_and_serves_the_attachment() {
     .await;
 }
 
+/// Drive the socket's room-forwarding arm with a receiver that has really
+/// fallen behind its broadcast channel (Problem #7). The lag is produced by
+/// the channel itself, not by timing: the receiver skips what exceeded the
+/// channel's capacity before `forward_room_event` ever sees it.
+#[tokio::test]
+async fn a_socket_that_falls_behind_room_events_is_told_to_resync_and_keeps_receiving() {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    type ClientEnd = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+    async fn read(client: &mut ClientEnd) -> Value {
+        let frame = wait::guarded("a frame on the socket", client.next())
+            .await
+            .expect("socket open")
+            .expect("socket error");
+        match frame {
+            WsMessage::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other @ (WsMessage::Binary(_)
+            | WsMessage::Ping(_)
+            | WsMessage::Pong(_)
+            | WsMessage::Close(_)
+            | WsMessage::Frame(_)) => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    let (server_side, client_side) = tokio::io::duplex(64 * 1024);
+    let server = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        server_side,
+        tokio_tungstenite::tungstenite::protocol::Role::Server,
+        None,
+    )
+    .await;
+    let mut client = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        client_side,
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    let mut outbound = crate::http::ws::DuplexSink(server.split().0);
+    let room_id = residuum_rooms::RoomId::parse("room_01jcv8k9m2p4q7").unwrap();
+    let (tx, mut room_events) = broadcast::channel::<residuum_rooms::RoomEvent>(4);
+    for _ in 0..6 {
+        tx.send(residuum_rooms::RoomEvent::Deleted {
+            room_id: room_id.clone(),
+        })
+        .unwrap();
+    }
+    let lagged = room_events.recv().await;
+    assert!(
+        matches!(lagged, Err(broadcast::error::RecvError::Lagged(2))),
+        "the receiver must have really skipped events: {lagged:?}"
+    );
+    assert!(
+        crate::http::ws::forward_room_event(&mut outbound, lagged).await,
+        "a lagged connection stays open"
+    );
+    assert_eq!(
+        read(&mut client).await,
+        json!({ "type": "room_resync", "missed": 2 }),
+        "the client is told how many room events it skipped, so it re-reads          instead of trusting a possibly stale turn state"
+    );
+
+    // The same connection keeps forwarding what comes after the gap.
+    let next = room_events.recv().await;
+    assert!(next.is_ok(), "the oldest kept event follows the gap");
+    assert!(crate::http::ws::forward_room_event(&mut outbound, next).await);
+    assert_eq!(
+        read(&mut client).await,
+        json!({ "type": "room_deleted", "room_id": "room_01jcv8k9m2p4q7" })
+    );
+}
+
 #[tokio::test]
 async fn pr1_has_no_capture_notes_route() {
     let h = Harness::new();

@@ -5390,6 +5390,7 @@ dependencies = [
  "residuum-notify",
  "residuum-proactivity",
  "residuum-protocol",
+ "residuum-rooms",
  "residuum-skills",
  "residuum-tools",
  "residuum-tracing-service",

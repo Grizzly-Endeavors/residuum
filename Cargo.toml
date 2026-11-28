@@ -258,6 +258,7 @@ residuum-tools = { workspace = true, features = ["test-support"] }
 residuum-proactivity = { workspace = true, features = ["test-support"] }
 residuum-checkpoints = { workspace = true, features = ["test-support"] }
 residuum-hub = { workspace = true, features = ["test-support"] }
+residuum-rooms = { workspace = true, features = ["test-support"] }
 residuum-gateway = { workspace = true, features = ["test-support"] }
 ctor = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

@@ -209,7 +209,7 @@ async fn resolve_staged_uploads(
     Ok(resolved)
 }
 
-/// Save each staged upload into the room through [`RoomStore::write_attachment`],
+/// Save each staged upload into the room through [`residuum_rooms::RoomStore::write_attachment`],
 /// which sanitizes the id and filename the same way seat attachments are, so
 /// `GET .../attachments/{att_id}` can resolve either through `attachment_path`.
 async fn save_room_attachments(

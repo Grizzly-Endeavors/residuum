@@ -289,6 +289,15 @@ pub enum HubSocketFrame {
         window_cap: u32,
         selector_error: Option<String>,
     },
+    /// This connection fell behind the room event stream and skipped
+    /// `missed` room events. It reads the rooms it shows again over HTTP
+    /// (`GET /api/hub/rooms` and each room's detail) rather than trusting
+    /// its turn state, since a skipped `room_turn_state` would otherwise
+    /// leave a finished turn looking in flight (Bear's review, Problem #7).
+    RoomResync {
+        #[ts(type = "number")]
+        missed: u64,
+    },
     /// A meeting room was permanently deleted.
     RoomDeleted { room_id: residuum_rooms::RoomId },
     /// A seat turn failed, or the room could not persist or read its state.
@@ -608,6 +617,10 @@ mod tests {
             })
             .unwrap(),
             json!({ "type": "room_deleted", "room_id": "room_01jcv8k9m2p4q7" })
+        );
+        assert_eq!(
+            serde_json::to_value(HubSocketFrame::RoomResync { missed: 7 }).unwrap(),
+            json!({ "type": "room_resync", "missed": 7 })
         );
         assert_eq!(
             serde_json::to_value(HubSocketFrame::RoomError {
