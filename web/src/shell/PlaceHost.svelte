@@ -7,12 +7,13 @@
   import Home from "../places/home/Home.svelte";
   import Inbox from "../places/inbox/Inbox.svelte";
   import NotFound from "../places/not-found/NotFound.svelte";
+  import RoomsPlace from "../places/rooms/RoomsPlace.svelte";
   import Schedule from "../places/schedule/Schedule.svelte";
   import Workbench from "../places/workbench/Workbench.svelte";
   import type { ShellActions } from "./shell-actions";
 
   // The main region's place: Home, Inbox, an agent's Chat, Activity, Schedule
-  // or Files, the Workbench, Shared files, or Not Found.
+  // or Files, Rooms, the Workbench, Shared files, or Not Found.
 
   let { actions }: { actions: ShellActions } = $props();
 
@@ -40,6 +41,8 @@
   {#key `${files.scope}:${files.agent ?? ""}`}
     <FilesPlace source={files} />
   {/key}
+{:else if place.kind === "rooms"}
+  <RoomsPlace room={place.room} tab={place.tab} />
 {:else if place.kind === "workbench"}
   <Workbench artifact={place.artifact} />
 {:else if place.kind === "not-found"}
