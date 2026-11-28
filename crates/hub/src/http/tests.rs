@@ -239,6 +239,14 @@ fn running_agent_router(name: &str) -> Router {
             get(|uri: axum::http::Uri| async move { uri.to_string() }),
         )
         .route(
+            "/api/artifacts-origin-probe",
+            get(
+                |marked: Option<
+                    axum::extract::Extension<residuum_net::workbench::ArtifactsOrigin>,
+                >| async move { axum::Json(json!({ "marked": marked.is_some() })) },
+            ),
+        )
+        .route(
             "/api/things/{id}/read",
             get(|axum::extract::Path(id): axum::extract::Path<String>| async move { id }),
         )
@@ -712,6 +720,24 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = self.app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// Serve the app the way a workbench page reaches it: with the artifacts
+    /// listener's marker on every request, for the WebSocket tests.
+    async fn serve_as_workbench_page(&self) -> SocketAddr {
+        let app = self.app.clone().layer(axum::middleware::from_fn(
+            |mut req: Request<Body>, next: axum::middleware::Next| async move {
+                req.extensions_mut()
+                    .insert(residuum_net::workbench::ArtifactsOrigin);
+                next.run(req).await
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });

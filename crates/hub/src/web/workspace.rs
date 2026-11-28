@@ -10,11 +10,12 @@ use axum::response::{IntoResponse, Json, Response};
 use serde::{Deserialize, Serialize};
 
 use residuum_bus::control::ReloadSignal;
-use residuum_workspace::access::{dir_holds_internal_data, is_blocked_path};
+use residuum_workspace::access::dir_holds_internal_data;
 use residuum_workspace::team_files::{TeamFiles, TeamPathGuard};
 use residuum_workspace::version::{modified_unix_ms, version_token};
 
 use super::ConfigApiState;
+use crate::http::artifacts_origin::blocked_for_this_request;
 
 /// Maximum size for a workspace text or raw read or write, in bytes (8 MiB).
 /// The `PUT /api/agents/{name}/workspace/file` and `PUT /api/agents/{name}/workspace/raw` routes' request
@@ -464,7 +465,7 @@ pub(super) async fn api_workspace_files(
 ) -> Result<Json<Vec<WorkspaceEntry>>, (StatusCode, String)> {
     let relative = query.path.unwrap_or_default();
 
-    if is_blocked_path(&relative) {
+    if blocked_for_this_request(&relative) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),
@@ -500,7 +501,7 @@ pub(super) async fn api_workspace_files(
             format!("{relative}/{name}")
         };
 
-        if is_blocked_path(&entry_relative) {
+        if blocked_for_this_request(&entry_relative) {
             continue;
         }
 
@@ -584,7 +585,7 @@ pub(super) async fn api_workspace_file_read(
 ) -> Result<Response, (StatusCode, String)> {
     let relative = &query.path;
 
-    if is_blocked_path(relative) {
+    if blocked_for_this_request(relative) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),
@@ -793,7 +794,7 @@ async fn write_workspace_bytes(
     headers: &HeaderMap,
     undo: UndoRefs,
 ) -> Result<Response, (StatusCode, String)> {
-    if is_blocked_path(relative) {
+    if blocked_for_this_request(relative) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),
@@ -917,7 +918,7 @@ pub(super) async fn api_workspace_raw_read(
 ) -> Result<Response, (StatusCode, String)> {
     let relative = &query.path;
 
-    if is_blocked_path(relative) {
+    if blocked_for_this_request(relative) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),
@@ -1091,7 +1092,7 @@ pub(super) async fn api_workspace_delete(
 ) -> Result<Response, (StatusCode, String)> {
     let relative = &query.path;
 
-    if is_blocked_path(relative) {
+    if blocked_for_this_request(relative) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),
@@ -1184,7 +1185,7 @@ pub(super) async fn api_workspace_mkdir(
 ) -> Result<Response, (StatusCode, String)> {
     let relative = &req.path;
 
-    if is_blocked_path(relative) {
+    if blocked_for_this_request(relative) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),
@@ -1429,7 +1430,7 @@ pub(super) async fn api_workspace_move(
     let from_relative = &req.from;
     let to_relative = &req.to;
 
-    if is_blocked_path(from_relative) || is_blocked_path(to_relative) {
+    if blocked_for_this_request(from_relative) || blocked_for_this_request(to_relative) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),

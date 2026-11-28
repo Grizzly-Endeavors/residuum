@@ -19,6 +19,20 @@ pub use participants::{
 pub use selector::{PickSource, SelectorOutcome, SpeakerSelector, SystemOneSpeakerSelector};
 pub use service::{LocalRoomAgentInfo, RoomEvent, RoomService, RoomServiceError};
 pub use store::{NewRoomMessage, RoomLoadError, RoomStore, RoomStoreError};
+/// Address prefix of the conversation session a meeting room runs in on a
+/// local agent: `external-room-<room_id>`.
+pub const ROOM_SESSION_PREFIX: &str = "external-room-";
+
+/// Whether `address` is the session a meeting room runs in. Surfaces that
+/// keep meeting rooms from a workbench page use it to recognize those
+/// sessions wherever an address can be named.
+#[must_use]
+pub fn is_room_session_address(address: &str) -> bool {
+    address
+        .strip_prefix(ROOM_SESSION_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 pub use types::{
     CreateRoomRequest, MAX_ROOM_NAME_CHARS, MAX_SEAT_TURNS_PER_WINDOW, MarkRoomReadRequest,
     PatchRoomRequest, PostRoomMessageRequest, RoomActiveTurn, RoomAttachment,
@@ -27,3 +41,18 @@ pub use types::{
     RoomServiceLimits, RoomStatus, RoomSummary, RoomValidationError, RoomWindowState,
     generate_room_id, validate_room_id, validate_room_name, window_cap_for_roster,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_session_addresses_are_recognized_by_prefix_only() {
+        assert!(is_room_session_address("external-room-room_01jcv8k9m2p4q7"));
+        assert!(is_room_session_address("external-room-anything"));
+        assert!(!is_room_session_address("external-room-"), "no room id");
+        assert!(!is_room_session_address("spawned-external-room-x"));
+        assert!(!is_room_session_address("external-room"));
+        assert!(!is_room_session_address(""));
+    }
+}

@@ -418,7 +418,6 @@
         <Button size="sm" icon="users" onclick={() => (rosterOpen = true)}>
           Roster ({openRoom.roster.length})
         </Button>
-        <Button size="sm" icon="edit" onclick={() => (rosterOpen = true)}>Edit</Button>
         {#if openRoom.status === "active"}
           <Button size="sm" icon="archive" onclick={() => (confirmArchiveOpen = true)}>
             Archive room
@@ -708,12 +707,14 @@
         </div>
       {/if}
 
-      <RoomComposer
-        room={openRoom}
-        turnActive={turnBusy}
-        {reopening}
-        onreopen={() => void handleReopen()}
-      />
+      {#key openRoom.id}
+        <RoomComposer
+          room={openRoom}
+          turnActive={turnBusy}
+          {reopening}
+          onreopen={() => void handleReopen()}
+        />
+      {/key}
     </footer>
 
     <RoomRosterDrawer bind:open={rosterOpen} room={openRoom} candidates={roomsStore.candidates} />

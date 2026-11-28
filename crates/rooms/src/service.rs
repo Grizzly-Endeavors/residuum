@@ -152,7 +152,11 @@ struct ActiveRun {
 }
 
 enum StepAction {
-    RunSeat(RoomSeat),
+    /// Speak in the window whose generation is `window_gen`.
+    RunSeat {
+        seat: RoomSeat,
+        window_gen: u64,
+    },
     ConsultSelector {
         consult: SelectorConsult,
         eligible: Vec<RoomSeat>,
@@ -166,7 +170,20 @@ struct SelectorConsult {
     room_name: String,
     room_topic: Option<String>,
     trigger_seq: u64,
+    /// Generation of the turn window the question is about.
+    window_gen: u64,
     at_cap: bool,
+}
+
+/// How a speaker consultation resolved.
+enum ConsultStep {
+    /// Speak in the window whose generation is `window_gen`.
+    Run { seat: RoomSeat, window_gen: u64 },
+    /// Nobody speaks; the loop ends.
+    Stop,
+    /// The owner posted while the selector was thinking: nothing was applied,
+    /// so the loop decides again for the new message.
+    Superseded,
 }
 
 /// Everything a seat turn feeds the bridge besides the room record.
@@ -177,9 +194,26 @@ struct SeatTurnInput {
 }
 
 enum TurnStepOutcome {
-    Completed { speaker_seat_id: String },
+    Completed {
+        speaker_seat_id: String,
+    },
+    /// The turn belonged to a window the owner has since replaced: its reply
+    /// stands, but it spent no budget and passed no batons in the new one.
+    Superseded,
     Cancelled,
     HaltedOnError,
+}
+
+/// How [`RoomService::run_turn_loop`] exited, controlling whether
+/// [`RoomService::finish_run_if_owner`] restarts for messages that landed on
+/// the way out.
+enum LoopExit {
+    Clean,
+    /// A turn failed in window `u64`: never retry that window, but still
+    /// restart if a brand-new owner post bumped the generation before this run
+    /// left `active_runs`.
+    HaltedAtWindow(u64),
+    Stopped,
 }
 
 /// Coordinator service owning room lifecycle, turn loops, and archive/delete.
@@ -674,6 +708,7 @@ impl RoomService {
             .update_record(room_id, |rec| {
                 let mut window = self.fresh_window(rec.roster.len());
                 window.queued_seats = parse_owner_mentions(&message.content, &rec.roster);
+                window.generation = rec.window.generation.wrapping_add(1);
                 rec.window = window;
             })
             .await?;
@@ -881,7 +916,9 @@ impl RoomService {
                 .get(&seat.seat_id)
                 .copied()
                 .unwrap_or(0);
-            let unseen = self.store.read_messages_after(room_id, last_seen).await?;
+            let mut unseen = self.store.read_messages_after(room_id, last_seen).await?;
+            // Same rule as catch-up: a seat's own replies are never replayed to it.
+            unseen.retain(|m| m.seat_id.as_deref() != Some(seat.seat_id.as_str()));
             let formatted = format_flush_transcript(record, &unseen);
             unseen_by_seat.push((seat.clone(), formatted));
         }
@@ -1047,10 +1084,10 @@ impl RoomService {
         active_turn_slot: Arc<StdMutex<Option<RoomActiveTurn>>>,
         mut last_speaker_seat: Option<String>,
     ) {
-        let mut ended_cleanly = true;
+        let mut exit = LoopExit::Clean;
         loop {
             if cancel_token.is_cancelled() {
-                ended_cleanly = false;
+                exit = LoopExit::Stopped;
                 break;
             }
             let step = match self
@@ -1065,43 +1102,55 @@ impl RoomService {
                         "room turn step resolution failed; halting room"
                     );
                     self.emit_step_error(room_id, &err);
-                    ended_cleanly = false;
+                    exit = LoopExit::Stopped;
                     break;
                 }
             };
 
-            let seat = match step {
+            let (seat, window_gen) = match step {
                 StepAction::StopIdle | StepAction::StopPausedAtCap => break,
-                StepAction::RunSeat(seat) => seat,
+                StepAction::RunSeat { seat, window_gen } => (seat, window_gen),
                 StepAction::ConsultSelector { consult, eligible } => {
-                    let Some(picked) = self
+                    match self
                         .consult_selector_step(room_id, consult, &eligible, &cancel_token)
                         .await
-                    else {
-                        break;
-                    };
-                    picked
+                    {
+                        ConsultStep::Run { seat, window_gen } => (seat, window_gen),
+                        ConsultStep::Stop => break,
+                        ConsultStep::Superseded => {
+                            last_speaker_seat = None;
+                            continue;
+                        }
+                    }
                 }
             };
 
             match self
-                .execute_seat_turn(room_id, &seat, &cancel_token, &active_turn_slot)
+                .execute_seat_turn(room_id, &seat, window_gen, &cancel_token, &active_turn_slot)
                 .await
             {
                 TurnStepOutcome::Completed { speaker_seat_id } => {
                     last_speaker_seat = Some(speaker_seat_id);
                 }
-                TurnStepOutcome::Cancelled | TurnStepOutcome::HaltedOnError => {
-                    ended_cleanly = false;
+                TurnStepOutcome::Superseded => {
+                    // Decide again for whatever the owner posted meanwhile.
+                    last_speaker_seat = None;
+                }
+                TurnStepOutcome::Cancelled => {
+                    exit = LoopExit::Stopped;
+                    break;
+                }
+                TurnStepOutcome::HaltedOnError => {
+                    exit = LoopExit::HaltedAtWindow(window_gen);
                     break;
                 }
             }
         }
 
-        // A loop that ended on an error never restarts itself: with the store
-        // failing, a restart could not record progress and would spin.
-        self.finish_run_if_owner(room_id, run_id, ended_cleanly)
-            .await;
+        // A loop that ended on an error never restarts itself for the same
+        // window: with the store failing, a restart could not record progress
+        // and would spin. A newer owner window still gets picked up.
+        self.finish_run_if_owner(room_id, run_id, exit).await;
     }
 
     fn emit_step_error(&self, room_id: &str, err: &RoomServiceError) {
@@ -1129,31 +1178,40 @@ impl RoomService {
     /// Remove this run if it is still the room's, then start a new loop when
     /// messages arrived after the last routing evaluation (an owner post that
     /// landed while this loop was on its way out, Decision 3).
-    async fn finish_run_if_owner(
-        self: &Arc<Self>,
-        room_id: &str,
-        run_id: u64,
-        ended_cleanly: bool,
-    ) {
+    async fn finish_run_if_owner(self: &Arc<Self>, room_id: &str, run_id: u64, exit: LoopExit) {
         let mut runs = self.active_runs.lock().await;
         if runs.get(room_id).is_none_or(|r| r.run_id != run_id) {
             return;
         }
         runs.remove(room_id);
-        let pending = ended_cleanly
-            && match self.store.get_record(room_id).await {
-                Ok(record) => {
-                    let pending = record.status == RoomStatus::Active
-                        && !record.window.paused_at_cap
-                        && (record.last_seq > record.window.evaluated_seq
-                            || !record.window.queued_seats.is_empty());
-                    self.sync_snapshot(&record);
-                    self.emit_turn_state(&record, None);
-                    self.emit_record_updated(&record);
-                    pending
+        let pending = match exit {
+            LoopExit::Stopped => false,
+            LoopExit::Clean | LoopExit::HaltedAtWindow(_) => {
+                match self.store.get_record(room_id).await {
+                    Ok(record) => {
+                        let allowed = match exit {
+                            LoopExit::Clean => true,
+                            LoopExit::HaltedAtWindow(halted_gen) => {
+                                record.window.generation != halted_gen
+                            }
+                            LoopExit::Stopped => false,
+                        };
+                        let pending = allowed
+                            && record.status == RoomStatus::Active
+                            && !record.window.paused_at_cap
+                            && (record.last_seq > record.window.evaluated_seq
+                                || !record.window.queued_seats.is_empty());
+                        if allowed {
+                            self.sync_snapshot(&record);
+                            self.emit_turn_state(&record, None);
+                            self.emit_record_updated(&record);
+                        }
+                        pending
+                    }
+                    Err(_) => false,
                 }
-                Err(_) => false,
-            };
+            }
+        };
         if pending {
             self.spawn_turn_loop_locked(&mut runs, room_id.to_owned(), None);
         }
@@ -1188,7 +1246,10 @@ impl RoomService {
                             1.0,
                             PickSource::Mention,
                         );
-                        return Ok(StepAction::RunSeat(seat));
+                        return Ok(StepAction::RunSeat {
+                            seat,
+                            window_gen: rec.window.generation,
+                        });
                     }
                     // A queued seat is waiting at the cap: stop paused, with the
                     // flag set left intact for `continue`.
@@ -1229,6 +1290,7 @@ impl RoomService {
                         room_name: rec.name.clone(),
                         room_topic: rec.topic.clone(),
                         trigger_seq: rec.last_seq,
+                        window_gen: rec.window.generation,
                         at_cap: rec.window.window_used >= rec.window.window_cap,
                     },
                     eligible,
@@ -1244,13 +1306,7 @@ impl RoomService {
         consult: SelectorConsult,
         eligible: &[RoomSeat],
         cancel_token: &CancellationToken,
-    ) -> Option<RoomSeat> {
-        let SelectorConsult {
-            room_name,
-            room_topic,
-            trigger_seq,
-            at_cap,
-        } = consult;
+    ) -> ConsultStep {
         let recent: Vec<RoomMessage> = match self
             .store
             .read_messages(room_id, RECENT_MESSAGE_LIMIT, None)
@@ -1263,26 +1319,27 @@ impl RoomService {
                     None,
                     "Could not read the room transcript.",
                     &err.to_string(),
+                    None,
                 )
                 .await;
-                return None;
+                return ConsultStep::Stop;
             }
         };
 
         let outcome = tokio::select! {
             biased;
-            () = cancel_token.cancelled() => return None,
+            () = cancel_token.cancelled() => return ConsultStep::Stop,
             outcome = self.selector.select_next(
                 room_id,
-                trigger_seq,
-                &room_name,
-                room_topic.as_deref(),
+                consult.trigger_seq,
+                &consult.room_name,
+                consult.room_topic.as_deref(),
                 &recent,
                 eligible,
             ) => outcome,
         };
         if cancel_token.is_cancelled() {
-            return None;
+            return ConsultStep::Stop;
         }
 
         match outcome {
@@ -1292,43 +1349,63 @@ impl RoomService {
                 // (Decision 2).
                 tracing::debug!(
                     room_id,
-                    trigger_seq,
+                    trigger_seq = consult.trigger_seq,
                     "no decision model configured for an auto-routed room; waiting for @mentions"
                 );
-                None
+                ConsultStep::Stop
             }
             SelectorOutcome::Failed(reason) => {
-                tracing::warn!(room_id, trigger_seq, error = %reason, "room speaker selection failed; room stays idle this round");
-                self.record_selector_outcome(room_id, Some(reason)).await;
-                None
+                tracing::warn!(room_id, trigger_seq = consult.trigger_seq, error = %reason, "room speaker selection failed; room stays idle this round");
+                self.record_selector_outcome(room_id, &consult, Some(reason))
+                    .await;
+                ConsultStep::Stop
             }
             SelectorOutcome::NoSpeaker => {
-                self.record_selector_outcome(room_id, None).await;
-                None
+                self.record_selector_outcome(room_id, &consult, None).await;
+                ConsultStep::Stop
             }
-            SelectorOutcome::Pick(picked_id) => self.apply_pick(room_id, &picked_id, at_cap).await,
+            SelectorOutcome::Pick(picked_id) => {
+                self.apply_pick(room_id, &consult, &picked_id).await
+            }
         }
     }
 
-    async fn record_selector_outcome(&self, room_id: &str, selector_error: Option<String>) {
-        if let Ok((rec, ())) = self
+    async fn record_selector_outcome(
+        &self,
+        room_id: &str,
+        consult: &SelectorConsult,
+        selector_error: Option<String>,
+    ) {
+        let recorded = self
             .store
             .update_record(room_id, |rec| {
-                rec.window.selector_error = selector_error;
-                rec.window.paused_at_cap = false;
+                let current = window_answers(rec, consult);
+                if current {
+                    rec.window.selector_error = selector_error;
+                    rec.window.paused_at_cap = false;
+                }
+                current
             })
-            .await
-        {
+            .await;
+        if let Ok((rec, true)) = recorded {
             self.sync_snapshot(&rec);
             self.emit_record_updated(&rec);
         }
     }
 
-    async fn apply_pick(&self, room_id: &str, picked_id: &str, at_cap: bool) -> Option<RoomSeat> {
+    async fn apply_pick(
+        &self,
+        room_id: &str,
+        consult: &SelectorConsult,
+        picked_id: &str,
+    ) -> ConsultStep {
         let max_seat_turns = self.limits.max_seat_turns_per_window;
         let res = self
             .store
             .try_update_record(room_id, |rec| {
+                if !window_answers(rec, consult) {
+                    return Ok::<_, RoomStoreError>(None);
+                }
                 rec.window.selector_error = None;
                 let seat = rec.roster.iter().find(|s| s.seat_id == picked_id).cloned();
                 let used = rec
@@ -1339,34 +1416,38 @@ impl RoomService {
                     .unwrap_or(0);
                 match seat {
                     Some(seat) if used < max_seat_turns => {
-                        if at_cap || rec.window.window_used >= rec.window.window_cap {
+                        if consult.at_cap || rec.window.window_used >= rec.window.window_cap {
                             if !rec.window.queued_seats.contains(&seat.seat_id) {
                                 rec.window.queued_seats.push(seat.seat_id.clone());
                             }
                             rec.window.paused_at_cap = true;
-                            Ok::<_, RoomStoreError>(None)
+                            Ok(Some(ConsultStep::Stop))
                         } else {
-                            Ok(Some(seat))
+                            Ok(Some(ConsultStep::Run {
+                                seat,
+                                window_gen: consult.window_gen,
+                            }))
                         }
                     }
                     _ => {
                         rec.window.paused_at_cap = false;
-                        Ok(None)
+                        Ok(Some(ConsultStep::Stop))
                     }
                 }
             })
             .await;
         match res {
-            Ok((rec, maybe_seat)) => {
+            Ok((rec, Some(step))) => {
                 self.sync_snapshot(&rec);
-                if maybe_seat.is_none() {
+                if matches!(step, ConsultStep::Stop) {
                     self.emit_record_updated(&rec);
                 }
-                maybe_seat
+                step
             }
+            Ok((_, None)) => ConsultStep::Superseded,
             Err(err) => {
                 tracing::warn!(room_id, error = %err, "could not record the room speaker pick");
-                None
+                ConsultStep::Stop
             }
         }
     }
@@ -1375,6 +1456,7 @@ impl RoomService {
         &self,
         room_id: &str,
         seat: &RoomSeat,
+        window_gen: u64,
         cancel_token: &CancellationToken,
         active_turn_slot: &Arc<StdMutex<Option<RoomActiveTurn>>>,
     ) -> TurnStepOutcome {
@@ -1388,24 +1470,29 @@ impl RoomService {
             .unwrap_or(0);
         // A transcript read failure is never papered over with an empty
         // history: the turn is aborted and the room told (Bear's review, Bug #1).
-        let missed: Vec<RoomMessage> = match self
-            .store
-            .read_messages_after(room_id, last_seen)
-            .await
-        {
+        let read = match self.store.read_messages_after(room_id, last_seen).await {
             Ok(messages) => messages,
             Err(err) => {
                 tracing::error!(room_id, seat_id = %seat.seat_id, error = %err, "could not read the room transcript for a seat turn; halting room");
-                self.fail_turn(
-                    room_id,
-                    Some(&seat.seat_id),
-                    "Could not read the room transcript.",
-                    &err.to_string(),
-                )
-                .await;
-                return TurnStepOutcome::HaltedOnError;
+                return self
+                    .fail_seat_step(
+                        room_id,
+                        Some(seat),
+                        "Could not read the room transcript.",
+                        &err.to_string(),
+                        window_gen,
+                    )
+                    .await;
             }
         };
+        // The cursor records what this turn was handed, before the model runs:
+        // an owner post that lands meanwhile stays unseen and triggers the
+        // seat's next turn. The seat's own earlier replies are not catch-up.
+        let seen_through_seq = read.last().map_or(last_seen, |m| m.seq);
+        let missed: Vec<RoomMessage> = read
+            .into_iter()
+            .filter(|m| m.seat_id.as_deref() != Some(seat.seat_id.as_str()))
+            .collect();
         let missed_attachments: Vec<RoomAttachment> = missed
             .iter()
             .flat_map(|m| m.attachments.iter().cloned())
@@ -1448,20 +1535,12 @@ impl RoomService {
 
         match turn_result {
             Ok(output) => {
-                if self
-                    .record_turn_reply(room_id, seat, record.last_seq, output)
+                self.record_turn_reply(room_id, seat, seen_through_seq, window_gen, output)
                     .await
-                {
-                    TurnStepOutcome::Completed {
-                        speaker_seat_id: seat.seat_id.clone(),
-                    }
-                } else {
-                    TurnStepOutcome::HaltedOnError
-                }
             }
             Err(err) => {
-                self.handle_turn_error(room_id, seat, &err).await;
-                TurnStepOutcome::HaltedOnError
+                self.handle_turn_error(room_id, seat, window_gen, &err)
+                    .await
             }
         }
     }
@@ -1526,137 +1605,111 @@ impl RoomService {
         }
     }
 
-    /// Persist a completed reply (or record a decline), returning `false` when
-    /// the room must halt because the reply could not be stored.
+    /// Persist a completed reply (or record a decline) and settle the turn.
+    /// The seat's read cursor advances to what the turn read; budget and baton
+    /// mentions count only while the turn's window is still the current one.
     async fn record_turn_reply(
         &self,
         room_id: &str,
         seat: &RoomSeat,
         seen_through_seq: u64,
+        window_gen: u64,
         output: RoomTurnOutput,
-    ) -> bool {
+    ) -> TurnStepOutcome {
         let declined = output.content.trim().is_empty() && output.attachments.is_empty();
-        let (updated, message) = if declined {
-            // An empty reply is a decline (Decision 5): nothing is written to
-            // the transcript and the seat is not offered the same messages again.
-            match self
-                .store
-                .update_record(room_id, |rec| {
-                    rec.last_seen_seq
-                        .insert(seat.seat_id.clone(), rec.last_seq.max(seen_through_seq));
-                })
-                .await
-            {
-                Ok((rec, ())) => (rec, None),
-                Err(err) => {
-                    tracing::error!(room_id, seat_id = %seat.seat_id, error = %err, "could not record a declined room turn; halting room");
-                    self.fail_store(
-                        room_id,
-                        seat,
-                        "The room could not save a turn's state.",
-                        &err,
-                    )
-                    .await;
-                    return false;
-                }
-            }
+        let failure_message = if declined {
+            "The room could not save a turn's state."
         } else {
-            let appended = self
-                .store
-                .append_message(
-                    room_id,
-                    NewRoomMessage {
-                        kind: RoomMessageKind::Agent,
-                        seat_id: Some(seat.seat_id.clone()),
-                        author_name: seat.display_name.clone(),
-                        seat_kind: Some(seat.kind),
-                        content: output.content.clone(),
-                        attachments: output.attachments.clone(),
-                        timestamp: None,
-                    },
-                )
-                .await;
-            match appended {
-                Ok((rec, msg)) => (rec, Some(msg)),
-                Err(err) => {
-                    // Never drop a reply silently (Bear's review, Bug #1).
-                    tracing::error!(room_id, seat_id = %seat.seat_id, error = %err, "could not append an agent reply to the room transcript; halting room");
-                    self.fail_store(
+            "The room could not save an agent's reply."
+        };
+        // An empty reply is a decline (Decision 5): nothing is written to the
+        // transcript and the seat is not offered the same messages again.
+        // Errors carry the user-facing message for the step that failed.
+        let persisted: Result<(RoomRecord, bool, Option<RoomMessage>), (RoomStoreError, &str)> =
+            if declined {
+                self.store
+                    .update_record(room_id, |rec| {
+                        mark_seen(rec, &seat.seat_id, seen_through_seq);
+                        rec.window.generation == window_gen
+                    })
+                    .await
+                    .map(|(rec, current)| (rec, current, None))
+                    .map_err(|err| (err, failure_message))
+            } else {
+                let appended = self
+                    .store
+                    .append_message(
                         room_id,
-                        seat,
-                        "The room could not save an agent's reply.",
-                        &err,
+                        NewRoomMessage {
+                            kind: RoomMessageKind::Agent,
+                            seat_id: Some(seat.seat_id.clone()),
+                            author_name: seat.display_name.clone(),
+                            seat_kind: Some(seat.kind),
+                            content: output.content.clone(),
+                            attachments: output.attachments.clone(),
+                            timestamp: None,
+                        },
                     )
                     .await;
-                    return false;
+                match appended {
+                    Err(err) => Err((err, failure_message)),
+                    Ok((_, message)) => self
+                        .store
+                        .update_record(room_id, |rec| {
+                            settle_reply(
+                                rec,
+                                seat,
+                                &message.content,
+                                window_gen,
+                                seen_through_seq,
+                                self.limits.max_seat_turns_per_window,
+                            )
+                        })
+                        .await
+                        .map(|(rec, current)| (rec, current, Some(message)))
+                        .map_err(|err| (err, "The room could not update its turn budget.")),
                 }
+            };
+        let (updated, window_is_current, message) = match persisted {
+            Ok(persisted) => persisted,
+            Err((err, failed_message)) => {
+                // Never drop a reply silently (Bear's review, Bug #1).
+                tracing::error!(room_id, seat_id = %seat.seat_id, error = %err, "could not record a room turn; halting room");
+                return self
+                    .fail_store(room_id, seat, failed_message, &err, window_gen)
+                    .await;
             }
         };
-
-        let Some(message) = message else {
-            self.sync_snapshot(&updated);
-            return true;
-        };
-
-        let result = self
-            .store
-            .update_record(room_id, |rec| {
-                rec.window.window_used = rec.window.window_used.saturating_add(1);
-                let count = rec
-                    .window
-                    .per_seat_used
-                    .entry(seat.seat_id.clone())
-                    .or_insert(0);
-                *count = count.saturating_add(1);
-
-                let batons =
-                    parse_agent_baton_mentions(&message.content, &seat.seat_id, &rec.roster);
-                for target_id in batons {
-                    self.queue_baton(rec, &target_id);
+        let outcome = |speaker: String| {
+            if window_is_current {
+                TurnStepOutcome::Completed {
+                    speaker_seat_id: speaker,
                 }
-            })
-            .await;
-        match result {
-            Ok((current, ())) => {
-                self.sync_snapshot(&current);
-                self.emit_message(&current, &message);
-                self.emit_turn_state(&current, None);
-                self.emit_record_updated(&current);
-                true
+            } else {
+                TurnStepOutcome::Superseded
             }
-            Err(err) => {
-                tracing::error!(room_id, seat_id = %seat.seat_id, error = %err, "reply saved but the turn window could not be updated; halting room");
-                self.fail_store(
-                    room_id,
-                    seat,
-                    "The room could not update its turn budget.",
-                    &err,
-                )
-                .await;
-                false
+        };
+        self.sync_snapshot(&updated);
+        match message {
+            None => outcome(seat.seat_id.clone()),
+            Some(message) => {
+                self.emit_message(&updated, &message);
+                self.emit_turn_state(&updated, None);
+                self.emit_record_updated(&updated);
+                outcome(seat.seat_id.clone())
             }
-        }
-    }
-
-    fn queue_baton(&self, rec: &mut RoomRecord, target_id: &str) {
-        let target_used = rec
-            .window
-            .per_seat_used
-            .get(target_id)
-            .copied()
-            .unwrap_or(0);
-        let on_roster = rec.roster.iter().any(|s| s.seat_id == target_id);
-        if on_roster
-            && target_used < self.limits.max_seat_turns_per_window
-            && !rec.window.queued_seats.iter().any(|q| q == target_id)
-        {
-            rec.window.queued_seats.push(target_id.to_owned());
         }
     }
 
     /// Describe a failed seat turn for the user and tell the room, keeping
     /// raw error text out of the transcript (Bear's review, Bug #8).
-    async fn handle_turn_error(&self, room_id: &str, seat: &RoomSeat, err: &anyhow::Error) {
+    async fn handle_turn_error(
+        &self,
+        room_id: &str,
+        seat: &RoomSeat,
+        window_gen: u64,
+        err: &anyhow::Error,
+    ) -> TurnStepOutcome {
         let described = residuum_inference::describe_turn_failure(err);
         tracing::warn!(
             room_id,
@@ -1668,25 +1721,81 @@ impl RoomService {
             "{} could not reply: {}",
             seat.display_name, described.message
         );
-        self.fail_turn(room_id, Some(&seat.seat_id), &message, &described.details)
-            .await;
+        self.fail_seat_step(
+            room_id,
+            Some(seat),
+            &message,
+            &described.details,
+            window_gen,
+        )
+        .await
     }
 
-    async fn fail_turn(&self, room_id: &str, seat_id: Option<&str>, message: &str, details: &str) {
-        if let Ok(record) = self.store.get_record(room_id).await {
-            self.emit_error(&record.id, seat_id, message, details);
-            if let Ok((updated, ())) = self
-                .store
-                .update_record(room_id, |rec| {
+    /// Report a failed seat step; `HaltedOnError` unless the owner has
+    /// replaced the window the failed step belonged to, in which case the loop
+    /// goes on to whatever the owner posted.
+    async fn fail_seat_step(
+        &self,
+        room_id: &str,
+        seat: Option<&RoomSeat>,
+        message: &str,
+        details: &str,
+        window_gen: u64,
+    ) -> TurnStepOutcome {
+        if self
+            .fail_turn(
+                room_id,
+                seat.map(|s| s.seat_id.as_str()),
+                message,
+                details,
+                Some(window_gen),
+            )
+            .await
+        {
+            TurnStepOutcome::Superseded
+        } else {
+            TurnStepOutcome::HaltedOnError
+        }
+    }
+
+    /// Tell the room a step failed and stop its chaining. A failure that
+    /// belongs to a window the owner has replaced leaves the newer window's
+    /// queue alone. Returns `true` in exactly that case.
+    async fn fail_turn(
+        &self,
+        room_id: &str,
+        seat_id: Option<&str>,
+        message: &str,
+        details: &str,
+        window_gen: Option<u64>,
+    ) -> bool {
+        let Ok(record) = self.store.get_record(room_id).await else {
+            return false;
+        };
+        self.emit_error(&record.id, seat_id, message, details);
+        let settled = self
+            .store
+            .update_record(room_id, |rec| {
+                let superseded =
+                    window_gen.is_some_and(|turn_gen| turn_gen != rec.window.generation);
+                if !superseded {
                     rec.window.queued_seats.clear();
                     rec.window.paused_at_cap = false;
                     rec.window.evaluated_seq = rec.window.evaluated_seq.max(rec.last_seq);
-                })
-                .await
-            {
+                }
+                superseded
+            })
+            .await;
+        match settled {
+            Ok((updated, superseded)) => {
                 self.sync_snapshot(&updated);
                 self.emit_turn_state(&updated, None);
                 self.emit_record_updated(&updated);
+                superseded
+            }
+            Err(err) => {
+                tracing::error!(room_id, error = %err, "could not record a failed room step");
+                false
             }
         }
     }
@@ -1697,10 +1806,69 @@ impl RoomService {
         seat: &RoomSeat,
         message: &str,
         err: &RoomStoreError,
-    ) {
-        self.fail_turn(room_id, Some(&seat.seat_id), message, &err.to_string())
-            .await;
+        window_gen: u64,
+    ) -> TurnStepOutcome {
+        self.fail_seat_step(room_id, Some(seat), message, &err.to_string(), window_gen)
+            .await
     }
+}
+
+/// Whether `rec` still holds the window a speaker consultation asked about:
+/// no owner post has replaced the window or appended a message since.
+fn window_answers(rec: &RoomRecord, consult: &SelectorConsult) -> bool {
+    rec.window.generation == consult.window_gen && rec.last_seq == consult.trigger_seq
+}
+
+/// Advance a seat's read cursor to `seen_through_seq`, never backwards.
+fn mark_seen(rec: &mut RoomRecord, seat_id: &str, seen_through_seq: u64) {
+    let previous = rec.last_seen_seq.get(seat_id).copied().unwrap_or(0);
+    rec.last_seen_seq
+        .insert(seat_id.to_owned(), previous.max(seen_through_seq));
+}
+
+/// Queue a seat an agent's reply `@mentions`, once, within its per-window cap.
+fn queue_baton(rec: &mut RoomRecord, target_id: &str, max_seat_turns: u32) {
+    let target_used = rec
+        .window
+        .per_seat_used
+        .get(target_id)
+        .copied()
+        .unwrap_or(0);
+    let on_roster = rec.roster.iter().any(|s| s.seat_id == target_id);
+    if on_roster
+        && target_used < max_seat_turns
+        && !rec.window.queued_seats.iter().any(|q| q == target_id)
+    {
+        rec.window.queued_seats.push(target_id.to_owned());
+    }
+}
+
+/// Charge a stored reply to its window (only while that window is still the
+/// current one) and advance the replying seat's read cursor. Returns whether
+/// the window is current.
+fn settle_reply(
+    rec: &mut RoomRecord,
+    seat: &RoomSeat,
+    reply: &str,
+    window_gen: u64,
+    seen_through_seq: u64,
+    max_seat_turns: u32,
+) -> bool {
+    let current = rec.window.generation == window_gen;
+    if current {
+        rec.window.window_used = rec.window.window_used.saturating_add(1);
+        let count = rec
+            .window
+            .per_seat_used
+            .entry(seat.seat_id.clone())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        for target_id in parse_agent_baton_mentions(reply, &seat.seat_id, &rec.roster) {
+            queue_baton(rec, &target_id, max_seat_turns);
+        }
+    }
+    mark_seen(rec, &seat.seat_id, seen_through_seq);
+    current
 }
 
 /// Most recent transcript messages the speaker selector sees.
@@ -1957,10 +2125,29 @@ mod tests {
     }
 
     fn bridge_with_gate(gate: Arc<Gate>) -> Arc<HoldingBridge> {
+        gated_bridge(gate, Vec::new())
+    }
+
+    /// A bridge that holds every turn at `gate` and answers from `replies`.
+    fn gated_bridge(gate: Arc<Gate>, replies: Vec<Result<String, String>>) -> Arc<HoldingBridge> {
         Arc::new(HoldingBridge {
-            inner: MockBridge::default(),
+            inner: MockBridge {
+                replies: Mutex::new(VecDeque::from(replies)),
+                ..MockBridge::default()
+            },
             gate,
         })
+    }
+
+    /// The `(prompt, trigger seq)` of each recorded turn on `bridge`.
+    fn prompts_and_triggers(bridge: &MockBridge) -> Vec<(String, Option<u64>)> {
+        bridge
+            .turns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(prompt, _, trigger)| (prompt.clone(), trigger.as_ref().map(|t| t.seq)))
+            .collect()
     }
 
     fn limits(per_window: u32) -> RoomServiceLimits {
@@ -2983,5 +3170,306 @@ mod tests {
         assert_eq!(message.first().unwrap().attachments, vec![att.clone()]);
 
         assert_eq!(service.load_errors(), Vec::new(), "no rooms failed to load");
+    }
+
+    #[tokio::test]
+    async fn mid_turn_owner_post_reaches_the_same_seat_after_it_replies() {
+        let temp = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::closed("scout-turn"));
+        let scout = gated_bridge(
+            Arc::clone(&gate),
+            vec![
+                Ok("first answer".to_owned()),
+                Ok("second answer".to_owned()),
+            ],
+        );
+        let service = setup(
+            &temp,
+            MockSelector::new(false, Vec::new()),
+            RoomServiceLimits::default(),
+            vec![(
+                "scout",
+                "Scout",
+                Arc::clone(&scout) as Arc<dyn RoomParticipantBridge>,
+            )],
+        )
+        .await;
+        let room_id = create_room(&service, RoomRoutingMode::MentionsOnly, &["agent:scout"]).await;
+
+        let first = post(&service, &room_id, "@Scout one").await;
+        gate.until_held(1).await;
+        let second = post(&service, &room_id, "@Scout two").await;
+        gate.open_all();
+        until_idle(&service, &room_id).await;
+
+        let turns = prompts_and_triggers(&scout);
+        let [turn_one, turn_two] = turns.as_slice() else {
+            panic!("Scout answers both posts: {turns:?}")
+        };
+        assert_eq!(
+            turn_one.1,
+            Some(first.seq),
+            "turn 1 is triggered by the first post"
+        );
+        assert_eq!(
+            turn_two.1,
+            Some(second.seq),
+            "turn 2 is triggered by the post that landed mid-turn"
+        );
+        assert!(
+            turn_two.0.contains("@Scout two") && !turn_two.0.contains("first answer"),
+            "turn 2 catches up on the mid-turn post without re-reading Scout's own reply: {}",
+            turn_two.0
+        );
+        let history = transcript(&service, &room_id).await;
+        let texts: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["@Scout one", "@Scout two", "first answer", "second answer"]
+        );
+        // Turn 2 read through Scout's own reply (seq 3); its second reply (seq 4)
+        // is the seat's own, so the cursor need not jump over anything unseen.
+        assert_eq!(
+            service
+                .store()
+                .get_record(&room_id)
+                .await
+                .unwrap()
+                .last_seen_seq
+                .get("agent:scout"),
+            Some(&3),
+            "the cursor tracks what the seat was handed, never the store's last_seq"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_turn_owner_post_reaches_the_same_seat_after_it_declines() {
+        let temp = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::closed("scout-turn"));
+        let scout = gated_bridge(
+            Arc::clone(&gate),
+            vec![Ok(String::new()), Ok("now I can answer".to_owned())],
+        );
+        let service = setup(
+            &temp,
+            MockSelector::new(false, Vec::new()),
+            RoomServiceLimits::default(),
+            vec![(
+                "scout",
+                "Scout",
+                Arc::clone(&scout) as Arc<dyn RoomParticipantBridge>,
+            )],
+        )
+        .await;
+        let room_id = create_room(&service, RoomRoutingMode::MentionsOnly, &["agent:scout"]).await;
+
+        post(&service, &room_id, "@Scout one").await;
+        gate.until_held(1).await;
+        let second = post(&service, &room_id, "@Scout two").await;
+        gate.open_all();
+        until_idle(&service, &room_id).await;
+
+        let turns = prompts_and_triggers(&scout);
+        let [_, turn_two] = turns.as_slice() else {
+            panic!("Scout takes a second turn: {turns:?}")
+        };
+        assert_eq!(
+            turn_two.1,
+            Some(second.seq),
+            "a decline must not mark a later mid-turn post as seen"
+        );
+        let history = transcript(&service, &room_id).await;
+        let texts: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, ["@Scout one", "@Scout two", "now I can answer"]);
+    }
+
+    #[tokio::test]
+    async fn stale_turn_reply_leaks_nothing_into_the_new_owner_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::closed("slow-turn"));
+        let slow = gated_bridge(
+            Arc::clone(&gate),
+            vec![Ok("stale: @Beta your take?".to_owned())],
+        );
+        let beta = MockBridge::with_replies(vec![Ok("should not run".to_owned())]);
+        let selector = MockSelector::new(
+            true,
+            vec![
+                SelectorOutcome::Pick("agent:slow".to_owned()),
+                SelectorOutcome::NoSpeaker,
+            ],
+        );
+        let service = setup(
+            &temp,
+            Arc::clone(&selector),
+            RoomServiceLimits::default(),
+            vec![
+                (
+                    "slow",
+                    "Slow",
+                    Arc::clone(&slow) as Arc<dyn RoomParticipantBridge>,
+                ),
+                (
+                    "beta",
+                    "Beta",
+                    Arc::clone(&beta) as Arc<dyn RoomParticipantBridge>,
+                ),
+            ],
+        )
+        .await;
+        let room_id = create_room(
+            &service,
+            RoomRoutingMode::Auto,
+            &["agent:slow", "agent:beta"],
+        )
+        .await;
+
+        post(&service, &room_id, "kick things off").await;
+        gate.until_held(1).await;
+        post(&service, &room_id, "changed my mind, hold on").await;
+        gate.open_all();
+        until_idle(&service, &room_id).await;
+
+        assert_eq!(slow.turn_count(), 1);
+        assert_eq!(beta.turn_count(), 0, "a stale baton never queues a seat");
+        let detail = service.get_room(&room_id, 50, None).await.unwrap();
+        assert_eq!(
+            detail.room.window.window_used, 0,
+            "a stale reply spends none of the new window's budget"
+        );
+        assert_eq!(detail.room.window.queued_seats, Vec::<String>::new());
+        let calls = selector.calls();
+        let [_, second_step] = calls.as_slice() else {
+            panic!("the new owner message gets its own routing step: {calls:?}")
+        };
+        assert_eq!(
+            second_step.1, 3,
+            "the second routing step comes after the stale reply (seq 3) landed"
+        );
+        assert!(
+            second_step.2.contains(&"agent:slow".to_owned()),
+            "a stale speaker is not excluded from the new window: {:?}",
+            second_step.2
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_turn_failure_keeps_the_new_owner_posts_mentions() {
+        let temp = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::closed("slow-turn"));
+        let slow = gated_bridge(
+            Arc::clone(&gate),
+            vec![Err("provider exploded: 503".to_owned())],
+        );
+        let beta = MockBridge::with_replies(vec![Ok("beta here".to_owned())]);
+        let service = setup(
+            &temp,
+            MockSelector::new(false, Vec::new()),
+            RoomServiceLimits::default(),
+            vec![
+                (
+                    "slow",
+                    "Slow",
+                    Arc::clone(&slow) as Arc<dyn RoomParticipantBridge>,
+                ),
+                (
+                    "beta",
+                    "Beta",
+                    Arc::clone(&beta) as Arc<dyn RoomParticipantBridge>,
+                ),
+            ],
+        )
+        .await;
+        let room_id = create_room(
+            &service,
+            RoomRoutingMode::MentionsOnly,
+            &["agent:slow", "agent:beta"],
+        )
+        .await;
+        let mut rx = service.subscribe_events();
+
+        post(&service, &room_id, "@Slow start").await;
+        gate.until_held(1).await;
+        let second = post(&service, &room_id, "@Beta help instead").await;
+        gate.open_all();
+
+        let errors = error_events(&mut rx).await;
+        until_idle(&service, &room_id).await;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors.first().unwrap().0.as_deref(),
+            Some("agent:slow"),
+            "the failed turn is still reported"
+        );
+        assert!(errors.first().unwrap().2.contains("provider exploded"));
+        let turns = prompts_and_triggers(&beta);
+        assert_eq!(
+            turns.iter().map(|t| t.1).collect::<Vec<_>>(),
+            vec![Some(second.seq)],
+            "the stale failure does not drop the new owner post's mention"
+        );
+        assert!(turns.first().unwrap().0.contains("@Beta help instead"));
+        let history = transcript(&service, &room_id).await;
+        let texts: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, ["@Slow start", "@Beta help instead", "beta here"]);
+    }
+
+    #[tokio::test]
+    async fn stale_selector_pick_is_discarded_after_a_mid_turn_owner_post() {
+        let temp = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::closed("selector"));
+        let slow = MockBridge::with_replies(vec![Ok("should not run".to_owned())]);
+        let analyst = MockBridge::with_replies(Vec::new());
+        let selector = MockSelector::gated(
+            true,
+            vec![
+                SelectorOutcome::Pick("agent:slow".to_owned()),
+                SelectorOutcome::NoSpeaker,
+            ],
+            Some(Arc::clone(&gate)),
+        );
+        let service = setup(
+            &temp,
+            Arc::clone(&selector),
+            RoomServiceLimits::default(),
+            vec![
+                (
+                    "slow",
+                    "Slow",
+                    Arc::clone(&slow) as Arc<dyn RoomParticipantBridge>,
+                ),
+                (
+                    "analyst",
+                    "Analyst",
+                    Arc::clone(&analyst) as Arc<dyn RoomParticipantBridge>,
+                ),
+            ],
+        )
+        .await;
+        let room_id = create_room(
+            &service,
+            RoomRoutingMode::Auto,
+            &["agent:slow", "agent:analyst"],
+        )
+        .await;
+
+        post(&service, &room_id, "who is on this?").await;
+        gate.until_held(1).await;
+        let second = post(&service, &room_id, "@Analyst please").await;
+        gate.open_all();
+        until_idle(&service, &room_id).await;
+
+        assert_eq!(slow.turn_count(), 0, "the stale pick is discarded");
+        let analyst_turns = prompts_and_triggers(&analyst);
+        assert_eq!(
+            analyst_turns.iter().map(|t| t.1).collect::<Vec<_>>(),
+            vec![Some(second.seq)],
+            "the new owner message's mention runs instead"
+        );
+        assert!(analyst_turns.first().unwrap().0.contains("@Analyst please"));
+        let history = transcript(&service, &room_id).await;
+        let texts: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts.len(), 3, "owner, owner, analyst: {texts:?}");
+        assert_eq!(texts.get(2).copied(), Some("reply 1"));
     }
 }

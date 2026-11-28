@@ -158,6 +158,7 @@ async fn serve(socket: WebSocket, state: HubWsState, allow_room_events: bool) {
                     &mut watch_set,
                     &mut sessions,
                     &presence,
+                    allow_room_events,
                     frame,
                 )
                 .await
@@ -407,6 +408,7 @@ async fn handle_client_frame(
     watch_set: &mut WatchSet,
     sessions: &mut SessionRelay,
     presence: &PresenceConnection,
+    allow_room_events: bool,
     frame: Option<Result<Message, axum::Error>>,
 ) -> bool {
     let text = match frame {
@@ -447,6 +449,23 @@ async fn handle_client_frame(
             true
         }
         HubClientMessage::SubscribeSession { agent, address } => {
+            // A workbench page is kept from meeting rooms altogether, and a
+            // room's turns run in this session: following it would stream them.
+            if !allow_room_events && residuum_rooms::is_room_session_address(&address) {
+                tracing::warn!(
+                    agent,
+                    address,
+                    "refused a workbench page's subscription to a meeting room session"
+                );
+                return send_frame(
+                    outbound,
+                    &notice_frame(
+                        "warn",
+                        "Pages opened from the workbench can't follow meeting room sessions.",
+                    ),
+                )
+                .await;
+            }
             sessions
                 .subscribe_session(outbound, directory, agent, address)
                 .await

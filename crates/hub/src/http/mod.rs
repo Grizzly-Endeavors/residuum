@@ -25,7 +25,7 @@
 //! here are refused on the routes in `artifacts_origin`.
 
 mod artifact_events;
-mod artifacts_origin;
+pub(crate) mod artifacts_origin;
 mod dispatch;
 mod error;
 mod events;

@@ -145,14 +145,14 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
     // archive flush always uses the current `SpawnContext`.
     register_room_participant(
         &runtime,
-        crate::rooms::GatewayRoomParticipant {
-            agent_messenger: Arc::clone(&runtime.agent_messenger),
-            session_registry: Arc::clone(&runtime.session_registry),
-            bus_handle: runtime.bus_handle.clone(),
-            spawn_context_rx: runtime.spawn_context_tx.subscribe(),
-            rooms: Arc::clone(&runtime.services.rooms),
-            tz: runtime.tz,
-        },
+        crate::rooms::GatewayRoomParticipant::new(
+            Arc::clone(&runtime.agent_messenger),
+            Arc::clone(&runtime.session_registry),
+            runtime.bus_handle.clone(),
+            runtime.spawn_context_tx.subscribe(),
+            Arc::clone(&runtime.services.rooms),
+            runtime.tz,
+        ),
     );
     Ok(StartedAgent {
         control,

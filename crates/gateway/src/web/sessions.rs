@@ -20,10 +20,11 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::sessions::{
     SessionCommandError, SessionMessageAuthor, send_session_message, stop_session,
@@ -43,7 +44,7 @@ use residuum_hub::web::HistoryMessage;
 use residuum_inference::Message;
 use residuum_memory::recent_messages::RecentMessage;
 use residuum_memory::types::Visibility;
-use residuum_net::workbench::is_valid_artifact_name;
+use residuum_net::workbench::{ArtifactsOrigin, is_valid_artifact_name};
 use residuum_protocol::frames::summary_from_live;
 use residuum_protocol::{
     SessionCommandErrorCode, SessionDeliveryOutcome, SessionListResponse, SessionSummary,
@@ -99,6 +100,29 @@ pub(crate) fn sessions_api_router(state: SessionsApiState) -> axum::Router {
 /// An API failure: a status code and a plain-language explanation.
 type ApiError = (StatusCode, String);
 
+/// What a workbench page is told when it names a meeting room's session.
+const ROOM_SESSIONS_REFUSED: &str = "Pages opened from the workbench can't read, stop, or post to meeting room sessions. Do that \
+     from the Residuum app.";
+
+/// Whether a request that came through the artifacts origin names the session
+/// a meeting room runs in, which such a page is kept away from.
+fn hides(hide: bool, address: &str) -> bool {
+    hide && residuum_rooms::is_room_session_address(address)
+}
+
+/// The `403` for a session command on a room session from a workbench page.
+fn room_sessions_refused(address: &str) -> Response {
+    tracing::warn!(
+        address,
+        "refused a workbench page's session command on a meeting room session"
+    );
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": ROOM_SESSIONS_REFUSED, "address": address })),
+    )
+        .into_response()
+}
+
 /// Query parameters for `GET /api/agents/{name}/sessions`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct SessionListQuery {
@@ -138,7 +162,9 @@ pub(crate) struct SessionListQuery {
 pub(crate) async fn api_sessions_list(
     State(state): State<SessionsApiState>,
     Query(query): Query<SessionListQuery>,
+    through_artifacts_origin: Option<Extension<ArtifactsOrigin>>,
 ) -> Result<Json<SessionListResponse>, ApiError> {
+    let hide_room_sessions = through_artifacts_origin.is_some();
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
     if limit == 0 {
         return Err((
@@ -180,7 +206,8 @@ pub(crate) async fn api_sessions_list(
 
     let mut live_infos = state.registry.list_live();
     live_infos.retain(|info| {
-        category.is_none_or(|c| info.category == c)
+        !hides(hide_room_sessions, info.address.as_ref())
+            && category.is_none_or(|c| info.category == c)
             && query
                 .address
                 .as_deref()
@@ -215,6 +242,9 @@ pub(crate) async fn api_sessions_list(
     let completed = page
         .runs
         .iter()
+        // Room runs are left out after paging, so a page can come up short;
+        // `next_cursor` still points where it did.
+        .filter(|record| !hides(hide_room_sessions, record.address.as_str()))
         .filter(|record| !live.iter().any(|l| l.run_id == record.run_id))
         .filter_map(summary_from_record)
         .collect();
@@ -248,12 +278,21 @@ pub(crate) struct SessionTranscriptResponse {
 pub(crate) async fn api_session_transcript(
     State(state): State<SessionsApiState>,
     Path(run_id): Path<String>,
+    through_artifacts_origin: Option<Extension<ArtifactsOrigin>>,
 ) -> Result<Json<SessionTranscriptResponse>, ApiError> {
     if !is_valid_run_id(&run_id) {
         return Err((StatusCode::BAD_REQUEST, "invalid run id".to_string()));
     }
+    let hide_room_sessions = through_artifacts_origin.is_some();
+    let room_refusal = |address: &str| {
+        (hides(hide_room_sessions, address))
+            .then(|| (StatusCode::FORBIDDEN, ROOM_SESSIONS_REFUSED.to_owned()))
+    };
 
     let (session, transcript) = if let Some(info) = state.registry.get_by_run_id(&run_id) {
+        if let Some(refusal) = room_refusal(info.address.as_ref()) {
+            return Err(refusal);
+        }
         let transcript = state
             .store
             .read_incremental_transcript(&info.run_id, info.started_at)
@@ -270,6 +309,9 @@ pub(crate) async fn api_session_transcript(
         let Some((record, transcript)) = found else {
             return Err((StatusCode::NOT_FOUND, format!("no run {run_id}")));
         };
+        if let Some(refusal) = room_refusal(record.address.as_str()) {
+            return Err(refusal);
+        }
         let summary = summary_from_record(&record).ok_or_else(|| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -606,7 +648,11 @@ pub(crate) struct SessionStopResponse {
 pub(crate) async fn api_session_stop(
     State(state): State<SessionsApiState>,
     Path(address): Path<String>,
+    through_artifacts_origin: Option<Extension<ArtifactsOrigin>>,
 ) -> Response {
+    if hides(through_artifacts_origin.is_some(), &address) {
+        return room_sessions_refused(&address);
+    }
     match stop_session(&state.registry, &address) {
         Ok(()) => (StatusCode::ACCEPTED, Json(SessionStopResponse { address })).into_response(),
         Err(e) => command_error_response(e),
@@ -649,8 +695,12 @@ pub(crate) async fn api_session_message(
     State(state): State<SessionsApiState>,
     Path(address): Path<String>,
     headers: HeaderMap,
+    through_artifacts_origin: Option<Extension<ArtifactsOrigin>>,
     body: Result<Json<SessionMessageRequest>, JsonRejection>,
 ) -> Response {
+    if hides(through_artifacts_origin.is_some(), &address) {
+        return room_sessions_refused(&address);
+    }
     let invalid = |message: String| {
         command_error_response(SessionCommandError {
             code: SessionCommandErrorCode::InvalidRequest,
@@ -686,8 +736,11 @@ pub(crate) async fn api_session_message(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::Method;
     use chrono::{Duration, TimeZone, Utc};
     use residuum_bus::testing::{bus_barrier, next_event};
+    use residuum_net::workbench::ArtifactsOrigin;
+    use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -782,6 +835,7 @@ mod tests {
                 before,
                 limit,
             }),
+            None,
         )
         .await
         .map(|Json(body)| body)
@@ -930,6 +984,7 @@ mod tests {
                 before: None,
                 limit: None,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -958,9 +1013,10 @@ mod tests {
         let run = info("spawned-t-0001", "run-t", EventTrigger::Agent, 0);
         complete(&state, &run).await;
 
-        let Json(body) = api_session_transcript(State(state.clone()), Path("run-t".to_string()))
-            .await
-            .unwrap();
+        let Json(body) =
+            api_session_transcript(State(state.clone()), Path("run-t".to_string()), None)
+                .await
+                .unwrap();
         assert_eq!(body.session.run_id, "run-t");
         assert_eq!(body.session.state, SessionState::Completed);
         assert_eq!(
@@ -999,9 +1055,10 @@ mod tests {
             .await
             .unwrap();
 
-        let Json(body) = api_session_transcript(State(state.clone()), Path("run-i".to_string()))
-            .await
-            .unwrap();
+        let Json(body) =
+            api_session_transcript(State(state.clone()), Path("run-i".to_string()), None)
+                .await
+                .unwrap();
 
         let wire = serde_json::to_value(&body.messages).unwrap();
         assert!(
@@ -1035,9 +1092,10 @@ mod tests {
             .await
             .unwrap();
 
-        let Json(body) = api_session_transcript(State(state.clone()), Path("run-c".to_string()))
-            .await
-            .unwrap();
+        let Json(body) =
+            api_session_transcript(State(state.clone()), Path("run-c".to_string()), None)
+                .await
+                .unwrap();
 
         let wire = serde_json::to_value(&body.messages).unwrap();
         assert_eq!(
@@ -1080,9 +1138,10 @@ mod tests {
             .await
             .unwrap();
 
-        let Json(body) = api_session_transcript(State(state.clone()), Path("run-r".to_string()))
-            .await
-            .unwrap();
+        let Json(body) =
+            api_session_transcript(State(state.clone()), Path("run-r".to_string()), None)
+                .await
+                .unwrap();
 
         let wire = serde_json::to_value(&body.messages).unwrap();
         assert_eq!(
@@ -1107,9 +1166,10 @@ mod tests {
             .register(run, CancellationToken::new())
             .unwrap();
 
-        let Json(body) = api_session_transcript(State(state.clone()), Path("run-l".to_string()))
-            .await
-            .unwrap();
+        let Json(body) =
+            api_session_transcript(State(state.clone()), Path("run-l".to_string()), None)
+                .await
+                .unwrap();
         assert_eq!(body.session.state, SessionState::Idle);
         assert_eq!(body.messages.len(), 1);
         assert_eq!(body.messages.first().unwrap().message.content, "hello");
@@ -1118,14 +1178,16 @@ mod tests {
     #[tokio::test]
     async fn transcript_rejects_unsafe_ids_and_reports_missing_runs() {
         let (state, _dir) = state();
-        let unsafe_id = api_session_transcript(State(state.clone()), Path("../x".to_string()))
-            .await
-            .unwrap_err();
+        let unsafe_id =
+            api_session_transcript(State(state.clone()), Path("../x".to_string()), None)
+                .await
+                .unwrap_err();
         assert_eq!(unsafe_id.0, StatusCode::BAD_REQUEST);
 
-        let missing = api_session_transcript(State(state.clone()), Path("run-nope".to_string()))
-            .await
-            .unwrap_err();
+        let missing =
+            api_session_transcript(State(state.clone()), Path("run-nope".to_string()), None)
+                .await
+                .unwrap_err();
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
     }
 
@@ -1196,7 +1258,7 @@ mod tests {
     }
 
     async fn stop(state: &SessionsApiState, address: &str) -> Answer {
-        answer(api_session_stop(State(state.clone()), Path(address.to_string())).await).await
+        answer(api_session_stop(State(state.clone()), Path(address.to_string()), None).await).await
     }
 
     async fn message(
@@ -1210,6 +1272,7 @@ mod tests {
                 State(state.clone()),
                 Path(address.to_string()),
                 headers,
+                None,
                 Ok(Json(SessionMessageRequest {
                     id: None,
                     content: content.to_string(),
@@ -1557,6 +1620,7 @@ mod tests {
                         State(state),
                         Path("artifact-wiki-0001".to_string()),
                         HeaderMap::new(),
+                        None,
                         Ok(Json(request)),
                     )
                     .await,
@@ -1733,7 +1797,7 @@ mod tests {
             before: None,
             limit: None,
         };
-        let Json(wiki) = api_sessions_list(State(state.clone()), Query(query("wiki", None)))
+        let Json(wiki) = api_sessions_list(State(state.clone()), Query(query("wiki", None)), None)
             .await
             .unwrap();
         let live: Vec<&str> = wiki.live.iter().map(|s| s.run_id.as_str()).collect();
@@ -1750,12 +1814,13 @@ mod tests {
         let Json(mismatched) = api_sessions_list(
             State(state.clone()),
             Query(query("wiki", Some(SessionCategory::Spawned))),
+            None,
         )
         .await
         .unwrap();
         assert!(mismatched.live.is_empty() && mismatched.completed.is_empty());
 
-        let err = api_sessions_list(State(state.clone()), Query(query("../x", None)))
+        let err = api_sessions_list(State(state.clone()), Query(query("../x", None)), None)
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -1837,5 +1902,244 @@ mod tests {
             StatusCode::NOT_FOUND,
             "the transcript route still resolves beside the address routes"
         );
+    }
+
+    /// A `GET` as a workbench page sends it: the sessions API sees the
+    /// artifacts origin's marker on the request.
+    fn from_a_workbench_page(uri: &str) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(ArtifactsOrigin);
+        request
+    }
+
+    /// `POST uri` with `body`, as a workbench page when `page` and as the
+    /// Residuum app otherwise; `(status, JSON body)`.
+    async fn post_json(
+        state: &SessionsApiState,
+        uri: &str,
+        body: Value,
+        page: bool,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        if page {
+            request.extensions_mut().insert(ArtifactsOrigin);
+        }
+        send(state, request).await
+    }
+
+    /// `GET uri`, likewise.
+    async fn get_json(state: &SessionsApiState, uri: &str, page: bool) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        if page {
+            request.extensions_mut().insert(ArtifactsOrigin);
+        }
+        send(state, request).await
+    }
+
+    /// Send `request` to the sessions API router and return `(status, JSON body)`.
+    async fn send(state: &SessionsApiState, request: Request<Body>) -> (StatusCode, Value) {
+        let response = sessions_api_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// `key` of each entry of `body`'s `field` list, in order.
+    fn listed(body: &Value, field: &str, key: &str) -> Vec<String> {
+        body.get(field)
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.get(key))
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const ROOM: &str = "external-room-room_01jcv8k9m2p4q7";
+
+    #[tokio::test]
+    async fn a_workbench_page_cannot_stop_or_message_a_room_session() {
+        let (state, _dir) = state();
+        let refused_stop = post_json(
+            &state,
+            &format!("/api/sessions/{ROOM}/stop"),
+            json!({ "content": "hi" }),
+            true,
+        )
+        .await;
+        assert_eq!(refused_stop.0, StatusCode::FORBIDDEN, "{}", refused_stop.1);
+        let refused_message = post_json(
+            &state,
+            &format!("/api/sessions/{ROOM}/messages"),
+            json!({ "content": "hi" }),
+            true,
+        )
+        .await;
+        assert_eq!(
+            refused_message.0,
+            StatusCode::FORBIDDEN,
+            "{}",
+            refused_message.1
+        );
+        for reply in [refused_stop, refused_message] {
+            assert!(
+                reply
+                    .1
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .contains("meeting room"),
+                "{}",
+                reply.1
+            );
+        }
+
+        // An ordinary session is refused nothing: only the endpoint's own
+        // not-live answer.
+        let ordinary = post_json(&state, "/api/sessions/spawned-other/stop", json!({}), true).await;
+        assert_eq!(ordinary.0, StatusCode::NOT_FOUND, "{}", ordinary.1);
+        let not_a_room = post_json(
+            &state,
+            "/api/sessions/external-room/messages",
+            json!({ "content": "hi" }),
+            true,
+        )
+        .await;
+        assert_ne!(
+            not_a_room.0,
+            StatusCode::FORBIDDEN,
+            "not a room address: {}",
+            not_a_room.1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_still_stop_and_message_a_room_session() {
+        let (state, _dir) = state();
+        // Not live, so there is nothing to stop: the endpoint's own answer.
+        let stop = post_json(
+            &state,
+            &format!("/api/sessions/{ROOM}/stop"),
+            json!({}),
+            false,
+        )
+        .await;
+        assert_eq!(stop.0, StatusCode::NOT_FOUND, "{}", stop.1);
+        let message = post_json(
+            &state,
+            &format!("/api/sessions/{ROOM}/messages"),
+            json!({ "content": "hi" }),
+            false,
+        )
+        .await;
+        assert_ne!(message.0, StatusCode::FORBIDDEN, "{}", message.1);
+    }
+
+    #[tokio::test]
+    async fn a_workbench_page_cannot_read_a_room_sessions_transcript() {
+        let (state, _dir) = state();
+        complete(&state, &info(ROOM, "run-room", EventTrigger::Agent, 0)).await;
+        complete(
+            &state,
+            &info("spawned-open", "run-open", EventTrigger::Agent, 5),
+        )
+        .await;
+
+        let room = send(
+            &state,
+            from_a_workbench_page("/api/sessions/runs/run-room/transcript"),
+        )
+        .await;
+        assert_eq!(room.0, StatusCode::FORBIDDEN, "{}", room.1);
+        assert!(
+            room.1.get("messages").is_none(),
+            "no transcript leaks: {}",
+            room.1
+        );
+
+        let open = send(
+            &state,
+            from_a_workbench_page("/api/sessions/runs/run-open/transcript"),
+        )
+        .await;
+        assert_eq!(open.0, StatusCode::OK, "an ordinary transcript: {}", open.1);
+        assert_eq!(listed(&open.1, "messages", "role").len(), 2);
+
+        // No marker: the Residuum app reads the room's.
+        let app = get_json(&state, "/api/sessions/runs/run-room/transcript", false).await;
+        assert_eq!(app.0, StatusCode::OK, "{}", app.1);
+        assert_eq!(listed(&app.1, "messages", "role"), ["user", "assistant"]);
+    }
+
+    #[tokio::test]
+    async fn a_workbench_pages_session_list_leaves_room_sessions_out() {
+        let (state, _dir) = state();
+        let room = info(ROOM, "run-room-live", EventTrigger::Agent, 10);
+        let _room_rx = state
+            .registry
+            .register(room, CancellationToken::new())
+            .unwrap();
+        let open = info("spawned-open", "run-open", EventTrigger::Agent, 20);
+        let _open_rx = state
+            .registry
+            .register(open, CancellationToken::new())
+            .unwrap();
+        complete(&state, &info(ROOM, "run-room-done", EventTrigger::Agent, 0)).await;
+        complete(
+            &state,
+            &info("spawned-done", "run-done", EventTrigger::Agent, 1),
+        )
+        .await;
+
+        let page = get_json(&state, "/api/sessions", true).await;
+        assert_eq!(page.0, StatusCode::OK, "{}", page.1);
+        assert_eq!(
+            listed(&page.1, "live", "address"),
+            ["spawned-open"],
+            "the room's live session is left out"
+        );
+        assert_eq!(
+            listed(&page.1, "completed", "run_id"),
+            ["run-done"],
+            "the room's completed run is left out"
+        );
+
+        // Asking for the room by name yields nothing rather than an error.
+        let named = get_json(&state, &format!("/api/sessions?address={ROOM}"), true).await;
+        assert_eq!(named.0, StatusCode::OK, "{}", named.1);
+        assert_eq!(listed(&named.1, "live", "address"), Vec::<String>::new());
+        assert_eq!(
+            listed(&named.1, "completed", "run_id"),
+            Vec::<String>::new()
+        );
+
+        // No marker: the Residuum app sees the room's session.
+        let app = get_json(&state, "/api/sessions", false).await;
+        let live = listed(&app.1, "live", "address");
+        assert_eq!(live.len(), 2, "{live:?}");
+        assert!(live.contains(&ROOM.to_owned()), "{live:?}");
+        assert!(live.contains(&"spawned-open".to_owned()), "{live:?}");
     }
 }

@@ -623,7 +623,7 @@ describe("RoomsPlace (PR 1)", () => {
       expect(headerSwitch).toHaveAttribute("aria-checked", "true");
       expect(document.querySelector(".room-routing-label")).toHaveTextContent("Auto replies");
 
-      await user.click(screen.getByRole("button", { name: "Edit" }));
+      await user.click(screen.getByRole("button", { name: "Roster (2)" }));
       const drawer = await screen.findByRole("dialog", { name: /Room roster/i });
       const drawerSwitch = within(drawer).getByRole("switch", { name: /Auto replies/ });
       expect(drawerSwitch).toHaveAttribute("aria-checked", "true");
@@ -1131,7 +1131,7 @@ describe("RoomsPlace (PR 1)", () => {
       render(RoomsPlace, { room: ROOM_ID, tab: "active" });
       await screen.findByText("Message 1");
 
-      await user.click(screen.getByRole("button", { name: "Edit" }));
+      await user.click(screen.getByRole("button", { name: "Roster (2)" }));
       await screen.findByRole("dialog", { name: /Room roster/i });
 
       const nameField = screen.getByLabelText("Room name");
@@ -1151,6 +1151,115 @@ describe("RoomsPlace (PR 1)", () => {
         await screen.findByRole("heading", { level: 1, name: "Design Sync" }),
       ).toBeInTheDocument();
       expect(roomsStore.currentRoom?.topic).toBeNull();
+    });
+
+    it("keeps unsaved name and topic edits when the room updates live while the drawer is open", async () => {
+      const user = userEvent.setup();
+      serveRoom(() => ({ room: makeDetail(ROOM_ID), messages: [makeMessage(1)] }));
+      render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+      await screen.findByText("Message 1");
+
+      await user.click(screen.getByRole("button", { name: "Roster (2)" }));
+      const drawer = await screen.findByRole("dialog", { name: /Room roster/i });
+      await user.clear(within(drawer).getByLabelText("Room name"));
+      await user.type(within(drawer).getByLabelText("Room name"), "Draft name");
+      await user.clear(within(drawer).getByLabelText("Topic (optional)"));
+      await user.type(within(drawer).getByLabelText("Topic (optional)"), "Draft topic");
+
+      // A message arrives, a seat is added, and a turn starts: none of these touch the form.
+      roomsStore.handleFrame({
+        type: "room_message",
+        room_id: ROOM_ID,
+        message: makeMessage(2),
+        unread_count: 0,
+      });
+      await tick();
+      roomsStore.handleFrame(turnFrame({ active_turn: SCOUT_TYPING }));
+      await tick();
+      adopt(makeDetail(ROOM_ID, { roster: [SCOUT], active_turn: SCOUT_TYPING }));
+
+      expect(within(drawer).getByLabelText("Room name")).toHaveValue("Draft name");
+      expect(within(drawer).getByLabelText("Topic (optional)")).toHaveValue("Draft topic");
+    });
+
+    it("discards unsaved name and topic edits when the drawer is closed without saving", async () => {
+      const user = userEvent.setup();
+      serveRoom(() => ({
+        room: makeDetail(ROOM_ID, { topic: "Saved topic" }),
+        messages: [makeMessage(1)],
+      }));
+      render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+      await screen.findByText("Message 1");
+
+      await user.click(screen.getByRole("button", { name: "Roster (2)" }));
+      let drawer = await screen.findByRole("dialog", { name: /Room roster/i });
+      await user.type(within(drawer).getByLabelText("Room name"), " Draft");
+      await user.clear(within(drawer).getByLabelText("Topic (optional)"));
+      await user.type(within(drawer).getByLabelText("Topic (optional)"), "Unsaved");
+      await user.keyboard("{Escape}");
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).toBeNull();
+      });
+
+      await user.click(screen.getByRole("button", { name: "Roster (2)" }));
+      drawer = await screen.findByRole("dialog", { name: /Room roster/i });
+      expect(within(drawer).getByLabelText("Room name")).toHaveValue("Architecture Sync");
+      expect(within(drawer).getByLabelText("Topic (optional)")).toHaveValue("Saved topic");
+    });
+
+    it("starts with an empty composer and no Room A state after switching rooms", async () => {
+      const user = userEvent.setup();
+      mockFetch((url) => {
+        if (url === "/api/hub/rooms/candidates") return jsonResponse({ candidates: CANDIDATES });
+        if (url.endsWith("/read")) return new Response(null, { status: 204 });
+        for (const id of [ROOM_ID, ROOM_B]) {
+          if (url === `/api/hub/rooms/${id}?limit=200`) {
+            return jsonResponse(
+              detailResponse(makeDetail(id, { name: id === ROOM_B ? "Room B" : "Room A" }), [
+                makeMessage(1, { room_id: id, id: `rmsg_${id}` }),
+              ]),
+            );
+          }
+        }
+        return jsonResponse({}, 404);
+      });
+      let uploadSignal: AbortSignal | undefined;
+      vi.spyOn(roomsStore, "uploadAttachment").mockImplementation((_file, _name, options) => {
+        uploadSignal = options?.signal;
+        return new Promise(() => {});
+      });
+      const postSpy = vi.spyOn(roomsStore, "postMessage").mockImplementation(() => {
+        roomsStore.error = "Couldn't send the message. Hub said no.";
+        return Promise.resolve(null);
+      });
+      const { rerender } = render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+      await screen.findByRole("heading", { level: 1, name: "Room A" });
+
+      // Room A: a draft, a failed post, and an upload still in flight.
+      const boxA = screen.getByRole("combobox", { name: /Message Room A/ });
+      await user.type(boxA, "draft for A{Enter}");
+      expect(await screen.findByRole("alert")).toHaveTextContent(/Hub said no/);
+      expect(boxA).toHaveValue("draft for A");
+      await user.upload(
+        document.querySelector<HTMLInputElement>('input[type="file"]') as HTMLInputElement,
+        new File(["data"], "pending.txt", { type: "text/plain" }),
+      );
+      await waitFor(() => {
+        expect(uploadSignal).toBeDefined();
+      });
+      expect(uploadSignal?.aborted).toBe(false);
+      expect(screen.getByRole("list", { name: "Attached files" })).toHaveTextContent("pending.txt");
+
+      await rerender({ room: ROOM_B, tab: "active" });
+      await screen.findByRole("heading", { level: 1, name: "Room B" });
+
+      expect(screen.getByRole("combobox", { name: /Message Room B/ })).toHaveValue("");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("list", { name: "Attached files" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Try again/ })).toBeNull();
+      // The upload Room A started didn't ride along.
+      expect(uploadSignal?.aborted).toBe(true);
+      expect(postSpy).toHaveBeenCalledTimes(1);
     });
 
     it("archives with confirmation, then reopens", async () => {

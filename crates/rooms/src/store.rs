@@ -342,11 +342,11 @@ impl RoomStore {
                 updated.last_read_seq = seq;
                 updated.unread_count = 0;
             }
+            // `last_seen_seq` stays untouched: the room service alone records
+            // what a seat was shown, and an agent's own reply must not hide an
+            // owner post that landed while that seat was replying.
             RoomMessageKind::Agent => {
                 updated.unread_count = updated.unread_count.saturating_add(1);
-                if let Some(seat_id) = &message.seat_id {
-                    updated.last_seen_seq.insert(seat_id.clone(), seq);
-                }
             }
             RoomMessageKind::System => {}
         }
@@ -433,12 +433,15 @@ impl RoomStore {
         atomic_write(&path, bytes)
             .await
             .map_err(|err| RoomStoreError::Write(err.to_string()))?;
+        // The URL matches the hub's real download route, which stops at the
+        // attachment id and ignores anything after it.
+        let url = format!("/api/hub/rooms/{room_id}/attachments/{safe_id}");
         Ok(RoomAttachment {
             id: safe_id,
             filename: safe_name,
             mime_type: mime_type.to_owned(),
             size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            url: format!("/api/hub/rooms/{room_id}/attachments/{attachment_id}/{filename}"),
+            url,
         })
     }
 
@@ -679,7 +682,11 @@ mod tests {
             .unwrap();
         assert_eq!(msg2.seq, 3, "seqs count every kind of message");
         assert_eq!(rec2.unread_count, 1, "only the agent reply is unread");
-        assert_eq!(rec2.last_seen_seq.get("agent:scout").copied(), Some(3));
+        assert_eq!(
+            rec2.last_seen_seq.get("agent:scout"),
+            None,
+            "appending a reply never moves a seat's read cursor"
+        );
 
         let reloaded = RoomStore::open(rooms_root).await.unwrap();
         let rec = reloaded.get_record(&room_id).await.unwrap();
@@ -808,6 +815,11 @@ mod tests {
             .unwrap();
         assert_eq!(att.size, 5);
         assert_eq!(att.filename, "notes.txt");
+        assert_eq!(
+            att.url,
+            format!("/api/hub/rooms/{room_id}/attachments/{}", att.id),
+            "the URL is the hub's real download route, by attachment id only"
+        );
         let path = store.attachment_path(&room_id, &att).await.unwrap();
         assert_eq!(tokio::fs::read(path).await.unwrap(), b"hello");
 

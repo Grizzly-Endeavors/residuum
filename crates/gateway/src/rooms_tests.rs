@@ -145,6 +145,7 @@ async fn build_harness(main_provider_specs: Vec<ProviderSpec>) -> Harness {
         spawn_context_rx,
         rooms: Arc::clone(&rooms),
         tz: chrono_tz::UTC,
+        cancel_requested: Arc::default(),
     };
     Harness {
         _rooms_dir: rooms_dir,
@@ -834,4 +835,121 @@ async fn close_local_session_stops_the_room_session_without_a_flush() {
     })
     .await;
     h.listener_handle.abort();
+}
+
+/// A model that answers with nothing is not a decline in this runtime: the
+/// agent loop rejects an empty response (`turn.rs`, after one retry), so the
+/// turn fails and the room gets an error with that cause. A decline is a
+/// turn that completes with nothing to say, which `TurnTracker` resolves at
+/// `TurnEnded` (see `turn_tracker_tells_an_empty_completion_from_a_canceled_turn`).
+#[tokio::test]
+async fn an_empty_model_reply_is_a_failed_turn_that_keeps_its_cause() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "" } }]
+        })))
+        .mount(&server)
+        .await;
+    let h = build_harness(vec![mock_provider_spec(&server.uri())]).await;
+
+    let (req, _tool_status) = turn_request("[Owner]: Anything to add?", None);
+    let err = wait::guarded(
+        "an empty room turn returns",
+        h.participant.run_room_turn(req),
+    )
+    .await
+    .expect_err("an empty model response fails the turn");
+    let described = residuum_inference::describe_turn_failure(&err);
+    assert!(
+        described.details.contains("model returned empty response"),
+        "the cause reaches the room's error banner: {}",
+        described.details
+    );
+    h.listener_handle.abort();
+}
+
+fn started_tracker() -> (TurnTracker, mpsc::UnboundedSender<Option<String>>) {
+    started_tracker_with(std::sync::Mutex::new(HashSet::new()))
+}
+
+fn started_tracker_with(
+    requested: std::sync::Mutex<HashSet<SessionAddress>>,
+) -> (TurnTracker, mpsc::UnboundedSender<Option<String>>) {
+    let mut tracker = TurnTracker::new(false, Arc::new(requested), room_session_address(ROOM_ID));
+    let (tool_status_tx, _tool_status_rx) = mpsc::unbounded_channel();
+    assert!(
+        tracker
+            .on_event(
+                SessionEventKind::TurnStarted {
+                    turn_id: "run-1-t1".to_owned(),
+                },
+                &tool_status_tx,
+            )
+            .is_none()
+    );
+    (tracker, tool_status_tx)
+}
+
+#[test]
+fn turn_tracker_tells_an_empty_completion_from_a_canceled_turn() {
+    // Neither reports a reply or an error before `TurnEnded`, and no later
+    // event resolves either while the session sits idle; what tells them
+    // apart is whether this bridge asked for the cancel.
+    let ended = SessionEventKind::TurnEnded {
+        turn_id: "run-1-t1".to_owned(),
+    };
+    for requested in [false, true] {
+        let mut requests = HashSet::new();
+        if requested {
+            requests.insert(room_session_address(ROOM_ID));
+        }
+        let (mut tracker, tool_status_tx) = started_tracker_with(std::sync::Mutex::new(requests));
+        let outcome = tracker
+            .on_event(ended.clone(), &tool_status_tx)
+            .expect("a reply-less turn ends the wait at `TurnEnded`");
+        assert_eq!(outcome.is_err(), requested, "{outcome:?}");
+        if !requested {
+            assert_eq!(outcome.unwrap(), RoomTurnOutput::default());
+        }
+    }
+}
+
+#[test]
+fn turn_tracker_preserves_error_details_for_the_room_error_banner() {
+    let (mut tracker, tool_status_tx) = started_tracker();
+    assert!(
+        tracker
+            .on_event(
+                SessionEventKind::Error {
+                    message: "turn failed: the model provider request failed".to_owned(),
+                    details: Some("upstream 503: overloaded".to_owned()),
+                },
+                &tool_status_tx,
+            )
+            .is_none()
+    );
+    let err = tracker
+        .on_event(
+            SessionEventKind::TurnEnded {
+                turn_id: "run-1-t1".to_owned(),
+            },
+            &tool_status_tx,
+        )
+        .expect("the error ends the turn")
+        .expect_err("a failed turn is an error");
+    let described = residuum_inference::describe_turn_failure(&err);
+    assert!(
+        described.details.contains("upstream 503: overloaded"),
+        "the cause chain reaches the banner's details: {}",
+        described.details
+    );
+    assert!(
+        described
+            .details
+            .contains("the model provider request failed"),
+        "the message is kept too: {}",
+        described.details
+    );
 }

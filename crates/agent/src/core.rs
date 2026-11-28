@@ -217,7 +217,9 @@ impl Agent {
             Ok(identity) => self.apply_rosters(identity),
             Err(e) => {
                 tracing::error!(error = %e, "identity reload failed; using last-known-good snapshot from previous turn");
-                self.identity.clone()
+                // The rosters are rebuilt at every turn entry, so the fallback
+                // snapshot gets them too.
+                self.apply_rosters(self.identity.clone())
             }
         }
     }
@@ -2278,6 +2280,68 @@ mod tests {
         assert!(
             calls[0][0].content.contains("cached soul"),
             "system prompt should fall back to the cached soul snapshot"
+        );
+    }
+
+    /// The last-known-good fallback must still carry the live `<TEAM>` and
+    /// `<ROOMS>` rosters: a transient identity read failure must not quietly
+    /// hide an agent's teammates or its rooms for that turn.
+    #[tokio::test]
+    async fn identity_read_failure_fallback_keeps_team_and_room_rosters() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = residuum_config::WorkspaceLayout::new(dir.path());
+        tokio::fs::create_dir(layout.soul_md()).await.unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider =
+            CapturingProvider::new(vec![InferenceResponse::new("ok".to_string(), vec![])], tx);
+        let captured = Arc::clone(&provider.captured);
+
+        let mut agent = Agent::new(
+            Box::new(provider),
+            ToolRegistry::new(),
+            empty_mcp(),
+            IdentityFiles {
+                soul: Some("cached soul".to_string()),
+                ..IdentityFiles::default()
+            },
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: Some(layout),
+            },
+            crate::HopCounter::new(0),
+        );
+        agent.set_team(Arc::new(StubTeamRoster(Some(
+            "TEAM-BLOCK-MARKER".to_string(),
+        ))));
+        agent.set_rooms(Arc::new(DynamicRoomRoster(std::sync::Mutex::new(Some(
+            "ROOMS-BLOCK-MARKER".to_string(),
+        )))) as Arc<dyn crate::RoomRoster>);
+
+        let (publisher, ep) = test_bus();
+        agent
+            .process_message(
+                "hi",
+                &publisher,
+                Some(&ep),
+                "",
+                None,
+                &PromptContext::default(),
+                &mut rx,
+                &[],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let calls = captured.lock().await;
+        let system = &calls[0][0].content;
+        assert!(system.contains("cached soul"), "the cached soul is used");
+        assert!(
+            system.contains("TEAM-BLOCK-MARKER") && system.contains("ROOMS-BLOCK-MARKER"),
+            "rosters survive an identity read failure: {system}"
         );
     }
 

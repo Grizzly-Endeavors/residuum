@@ -193,20 +193,25 @@ export class RoomsStore {
   private openRequest = 0;
   private resyncRequest = 0;
 
-  /** Fetch all rooms. Never rejects, so background callers stay safe. */
-  async refreshList(): Promise<void> {
+  /**
+   * Fetch all rooms. Never rejects, so background callers stay safe.
+   * Resolves `false` when the fetch failed or a newer request superseded this one.
+   */
+  async refreshList(): Promise<boolean> {
     const request = ++this.listRequest;
     try {
       const response = await fetchRooms();
-      if (request !== this.listRequest) return;
+      if (request !== this.listRequest) return false;
       this.rooms = response.rooms
         .map((room) => (room.id === this.viewingRoomId ? { ...room, unread_count: 0 } : room))
         .sort(byUpdatedDesc);
       this.loaded = true;
       this.error = null;
+      return true;
     } catch (err) {
-      if (request !== this.listRequest) return;
+      if (request !== this.listRequest) return false;
       this.error = userErrorMessage(err, { action: "Couldn't load meeting rooms." });
+      return false;
     }
   }
 
@@ -228,26 +233,33 @@ export class RoomsStore {
    * current state (idle clears a stale turn). Rooms that aren't open get an
    * idle snapshot, since a live turn this client never saw end can't be
    * trusted; their `paused_at_cap` comes from the list. Loaded older pages of
-   * the open transcript are kept and merged.
+   * the open transcript are kept and merged. If the list refetch fails,
+   * turn states and error banners are left as they are (a stale list is no
+   * basis to judge them) and the list error stays visible.
    */
   async resync(): Promise<void> {
     const request = ++this.resyncRequest;
     this.resyncing = true;
     try {
-      await this.refreshList();
+      const listOk = await this.refreshList();
       if (request !== this.resyncRequest) return;
-      const known = this.rooms.map((room) => room.id);
-      this.turnStates = Object.fromEntries(
-        this.rooms.map((room) => [room.id, { ...IDLE_TURN, pausedAtCap: room.paused_at_cap }]),
-      );
-      this.errors = Object.fromEntries(
-        Object.entries(this.errors).filter(([knownId]) => known.includes(knownId)),
-      );
+      if (listOk) {
+        const known = this.rooms.map((room) => room.id);
+        this.turnStates = Object.fromEntries(
+          this.rooms.map((room) => [room.id, { ...IDLE_TURN, pausedAtCap: room.paused_at_cap }]),
+        );
+        this.errors = Object.fromEntries(
+          Object.entries(this.errors).filter(([knownId]) => known.includes(knownId)),
+        );
+      }
       if (this.viewingRoomId === null) return;
       const id = this.viewingRoomId;
+      const listError = listOk ? null : this.error;
       const open = this.openRoom(id, RESYNC_PAGE_SIZE);
       await open;
       if (request !== this.resyncRequest) return;
+      // Opening the room clears `error`; a failed list refetch must stay visible.
+      if (listError !== null && this.error === null) this.error = listError;
     } finally {
       if (request === this.resyncRequest) this.resyncing = false;
     }

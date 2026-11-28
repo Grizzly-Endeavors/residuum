@@ -25,17 +25,18 @@
   let name = $state("");
   let topic = $state("");
 
-  $effect(() => {
-    const current = room;
-    untrack(() => {
-      name = current.name;
-      topic = current.topic ?? "";
-    });
-  });
+  // The form loads from the saved room only when the drawer opens or switches
+  // room. Live updates to `room` while it's open must not clobber unsaved edits,
+  // so this tracks the room's id (by value), not the `room` object.
+  const roomId = $derived(room.id);
 
   $effect(() => {
     if (!open) return;
+    void roomId;
     untrack(() => {
+      const current = room;
+      name = current.name;
+      topic = current.topic ?? "";
       busySeatId = null;
       saving = false;
       actionError = null;

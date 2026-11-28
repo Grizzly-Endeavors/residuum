@@ -776,6 +776,46 @@ describe("RoomsStore", () => {
       expect(store.error).toContain("That meeting room no longer exists.");
     });
 
+    it("keeps turn states, error banners, and the list error when the list refetch fails", async () => {
+      const detail = makeDetail(ROOM);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === "/api/hub/rooms") {
+            return Promise.resolve(new Response("boom", { status: 500 }));
+          }
+          if (url.startsWith(`/api/hub/rooms/${ROOM}`)) {
+            return Promise.resolve(jsonResponse(detailResponse(detail, [makeMessage(1)])));
+          }
+          return Promise.resolve(new Response("not found", { status: 404 }));
+        }),
+      );
+      const store = new RoomsStore();
+      store.rooms = [makeSummary(ROOM), makeSummary(OTHER)];
+      store.currentRoom = detail;
+      // ROOM is open, so its own refetch vouches for it; OTHER's live turn can't be judged off a failed list.
+      store.turnStates = { [ROOM]: { ...LIVE_TURN, activeTurn: null }, [OTHER]: { ...LIVE_TURN } };
+      const banner = { roomId: ROOM, message: "kept", details: "", seatId: null };
+      store.errors = { [ROOM]: banner };
+      store.setViewingRoom(ROOM);
+
+      await store.resync();
+
+      expect(store.turnStates[OTHER]).toEqual({ ...LIVE_TURN });
+      expect(store.turnStates[ROOM]).toEqual({
+        activeTurn: null,
+        queuedSeatIds: [],
+        pausedAtCap: false,
+        windowUsed: 1,
+        windowCap: 3,
+        selectorError: null,
+      });
+      expect(store.rooms.map((r) => r.id)).toEqual([ROOM, OTHER]);
+      expect(store.errors[ROOM]).toEqual(banner);
+      expect(store.error).toContain("Couldn't load meeting rooms.");
+      expect(store.resyncing).toBe(false);
+    });
+
     it("reports a failed resync through error without throwing", async () => {
       vi.stubGlobal(
         "fetch",

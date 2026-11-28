@@ -52,7 +52,7 @@ Each local seat speaks from a session of its own on its agent, addressed `extern
 
 ## Unread count
 
-Each room keeps `last_read_seq`, the newest sequence number the owner has seen, sent by the client as `POST /api/hub/rooms/{id}/read` while the room is open. The unread count is the messages after it that are not the owner's own posts and not system notices: only what agents said counts. It is shown as a quiet dot beside **Rooms** in the Team rail's rooms list, and goes away when the room is opened.
+Each room keeps `last_read_seq`, the newest sequence number the owner has seen, sent by the client as `POST /api/hub/rooms/{id}/read` while the room is open. The unread count is the messages after it that are not the owner's own posts and not system notices: only what agents said counts. The Team rail's **Rooms** row shows the total of these counts across active rooms as a numeric badge (archived rooms are not counted), and each room's count goes away when the room is opened.
 
 ## Archive and delete
 
@@ -76,11 +76,11 @@ Failures are surfaced, not logged away. A turn that fails to start, a reply that
 
 | Route | Purpose |
 |---|---|
-| `GET /api/hub/rooms` | Every active and archived room, newest first, and whether the decision model is configured |
+| `GET /api/hub/rooms` | Every active and archived room, newest first |
 | `POST /api/hub/rooms` | Create a room (`201 Created`) |
 | `GET /api/hub/rooms/candidates` | Local agents that can be added as seats, with whether they are running |
 | `GET /api/hub/rooms/{id}` | A room's metadata, roster, recent transcript, unread count and active turn |
-| `PATCH /api/hub/rooms/{id}` | Rename, change the topic, add or remove seats |
+| `PATCH /api/hub/rooms/{id}` | Rename, change the topic or routing mode (`mentions_only` / `auto`), add or remove seats |
 | `POST /api/hub/rooms/{id}/messages` | The owner's post, with upload ids from `/api/hub/uploads`. `202 Accepted` with the stored message; the turns it starts arrive on the socket |
 | `GET /api/hub/rooms/{id}/attachments/{att_id}` | The bytes of one attachment on a message in the room |
 | `POST /api/hub/rooms/{id}/read` | Mark everything up to `seq` as read |

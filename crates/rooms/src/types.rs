@@ -365,6 +365,12 @@ pub struct RoomWindowState {
     /// Latest per-room speaker-selection failure, cleared once selection succeeds.
     #[serde(default)]
     pub selector_error: Option<String>,
+    /// Process-local counter bumped by every owner post, so a turn or speaker
+    /// consultation that was already under way can tell it no longer speaks
+    /// for the current window. Neither persisted nor part of the wire contract.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub generation: u64,
 }
 
 impl RoomWindowState {
@@ -381,6 +387,7 @@ impl RoomWindowState {
             paused_at_cap: false,
             evaluated_seq: 0,
             selector_error: None,
+            generation: 0,
         }
     }
 }

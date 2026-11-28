@@ -509,3 +509,41 @@ async fn subscriptions_end_with_the_connection() {
         assert_eq!(next_frame(&mut second).await["type"], "notice");
     }
 }
+
+#[tokio::test]
+async fn a_workbench_page_cannot_follow_a_meeting_room_session() {
+    const ROOM: &str = "external-room-room_01jcv8k9m2p4q7";
+    let h = Harness::new();
+
+    // The owner's socket follows the room's session like any other.
+    let mut owner = connect_ready(&h).await;
+    assert_eq!(
+        subscribe_session(&mut owner, "scout", ROOM).await,
+        json!({ "type": "subscribed", "kind": "session", "agent": "scout", "address": ROOM })
+    );
+
+    // A workbench page's socket is told why, and is not subscribed.
+    let mut page = connect_hub(h.serve_as_workbench_page().await).await;
+    assert_eq!(next_frame(&mut page).await["type"], "agents_snapshot");
+    let refused = subscribe_session(&mut page, "scout", ROOM).await;
+    assert_eq!(refused["type"], "notice", "{refused}");
+    assert_eq!(refused["level"], "warn", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("meeting room")
+    );
+    send_client(&mut page, &json!({ "type": "ping" })).await;
+    assert_eq!(
+        next_frame(&mut page).await["type"],
+        "pong",
+        "no `subscribed` frame follows the refusal"
+    );
+
+    // Anything that isn't a room's session it may still follow.
+    assert_eq!(
+        subscribe_session(&mut page, "scout", "spawned-a").await,
+        json!({ "type": "subscribed", "kind": "session", "agent": "scout", "address": "spawned-a" })
+    );
+}

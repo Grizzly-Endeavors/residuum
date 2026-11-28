@@ -5,8 +5,9 @@
 //! `external-room-<room_id>` conversation session on [`ModelSelector::MAIN`],
 //! so the agent's 1:1 conversation is never touched.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
@@ -36,7 +37,7 @@ use residuum_workspace::inbox::attachment::{
 /// requires of a conversation session.
 #[must_use]
 pub(crate) fn room_session_address(room_id: &str) -> SessionAddress {
-    SessionAddress::from(format!("external-room-{room_id}"))
+    SessionAddress::from(format!("{}{room_id}", residuum_rooms::ROOM_SESSION_PREFIX))
 }
 
 /// Where a room turn's message came from: the room endpoint, with the
@@ -97,9 +98,35 @@ pub(crate) struct GatewayRoomParticipant {
     /// The hub's room service, whose store resolves attachment paths.
     pub(crate) rooms: Arc<RoomService>,
     pub(crate) tz: chrono_tz::Tz,
+    /// Room sessions whose in-flight turn this bridge asked to cancel and is
+    /// still waiting on. The runtime reports a turn-only cancel exactly like
+    /// a turn that completed with nothing to say, so this is what tells them
+    /// apart. Shared across clones, like every other handle.
+    pub(crate) cancel_requested: Arc<StdMutex<HashSet<SessionAddress>>>,
 }
 
 impl GatewayRoomParticipant {
+    /// Assemble the bridge from an agent's live handles; every one is
+    /// shared, so the bridge clones cheaply.
+    pub(crate) fn new(
+        agent_messenger: Arc<AgentMessenger>,
+        session_registry: Arc<SessionRegistry>,
+        bus_handle: BusHandle,
+        spawn_context_rx: watch::Receiver<Arc<SpawnContext>>,
+        rooms: Arc<RoomService>,
+        tz: chrono_tz::Tz,
+    ) -> Self {
+        Self {
+            agent_messenger,
+            session_registry,
+            bus_handle,
+            spawn_context_rx,
+            rooms,
+            tz,
+            cancel_requested: Arc::default(),
+        }
+    }
+
     /// Append the `[Attachment saved at ...]` note for every attachment and
     /// inline the supported images among them. Paths come from
     /// [`residuum_rooms::RoomStore::attachment_path`] so they stay
@@ -163,8 +190,11 @@ impl GatewayRoomParticipant {
         start_failed: &mut Subscriber<SessionStartFailedEvent>,
         tool_status_tx: &mpsc::UnboundedSender<Option<String>>,
     ) -> Result<RoomTurnOutput, anyhow::Error> {
-        let mut tracker =
-            TurnTracker::new(matches!(outcome, ConversationDeliveryOutcome::Queued(_)));
+        let mut tracker = TurnTracker::new(
+            matches!(outcome, ConversationDeliveryOutcome::Queued(_)),
+            Arc::clone(&self.cancel_requested),
+            address.clone(),
+        );
         let mut start_failed_open = true;
         loop {
             tokio::select! {
@@ -179,7 +209,7 @@ impl GatewayRoomParticipant {
                     }
                     if let Some(result) = tracker.on_event(ev.kind, tool_status_tx) {
                         tool_status_tx.send(None).ok();
-                        return result.map_err(anyhow::Error::msg);
+                        return result;
                     }
                 }
                 failed = start_failed.recv(), if start_failed_open => match failed {
@@ -207,16 +237,46 @@ struct TurnTracker {
     await_new_run: bool,
     own_turn_id: Option<String>,
     final_text: Option<String>,
-    error_msg: Option<String>,
+    /// The turn's failure with its detail chain intact, for the room's
+    /// error banner.
+    error: Option<anyhow::Error>,
+    /// Where `cancel_local_turn` records its requests, and the session this
+    /// turn runs in.
+    cancel_requested: Arc<StdMutex<HashSet<SessionAddress>>>,
+    address: SessionAddress,
 }
 
 impl TurnTracker {
-    fn new(await_new_run: bool) -> Self {
+    fn new(
+        await_new_run: bool,
+        cancel_requested: Arc<StdMutex<HashSet<SessionAddress>>>,
+        address: SessionAddress,
+    ) -> Self {
         Self {
             await_new_run,
             own_turn_id: None,
             final_text: None,
-            error_msg: None,
+            error: None,
+            cancel_requested,
+            address,
+        }
+    }
+
+    /// Resolve a turn that ended with neither a reply nor an error: a turn
+    /// this bridge asked to cancel is reported as canceled, and anything
+    /// else completed cleanly with nothing to say, which is a decline
+    /// (Decision 5). The runtime publishes no later event for either while
+    /// the session sits idle, so the answer is final here.
+    fn finish_unanswered(&self) -> Result<RoomTurnOutput, anyhow::Error> {
+        let requested = self
+            .cancel_requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&self.address);
+        if requested {
+            Err(anyhow::anyhow!("turn canceled"))
+        } else {
+            Ok(RoomTurnOutput::default())
         }
     }
 
@@ -225,7 +285,7 @@ impl TurnTracker {
         &mut self,
         kind: SessionEventKind,
         tool_status_tx: &mpsc::UnboundedSender<Option<String>>,
-    ) -> Option<Result<RoomTurnOutput, String>> {
+    ) -> Option<Result<RoomTurnOutput, anyhow::Error>> {
         match kind {
             SessionEventKind::Started(_) => {
                 self.await_new_run = false;
@@ -256,9 +316,17 @@ impl TurnTracker {
                 }
                 None
             }
-            SessionEventKind::Error { message, .. } => {
+            SessionEventKind::Error { message, details } => {
                 if self.own_turn_id.is_some() {
-                    self.error_msg = Some(message);
+                    // The human-readable message outermost, the cause chain
+                    // beneath it: `describe_turn_failure` flattens both.
+                    let err = match details {
+                        Some(details) if !details.is_empty() => {
+                            anyhow::Error::msg(details).context(message)
+                        }
+                        _ => anyhow::Error::msg(message),
+                    };
+                    self.error = Some(err);
                 }
                 None
             }
@@ -266,23 +334,25 @@ impl TurnTracker {
                 if self.own_turn_id.as_deref() != Some(&turn_id) {
                     return None;
                 }
-                // The turn is over whatever it reported, so a canceled turn
-                // (whose session returns to `Idle` without completing) ends
-                // the wait here rather than on a `Completed` that never comes.
-                self.finish()
-                    .or_else(|| Some(Err("turn ended without a reply".to_owned())))
+                // The turn is over whatever it reported; a canceled turn's
+                // session returns to `Idle` and its run stays open, so no
+                // `Completed` follows to resolve it.
+                Some(self.finish().unwrap_or_else(|| self.finish_unanswered()))
             }
             SessionEventKind::Completed { status, .. } => {
                 if self.await_new_run {
                     return None;
                 }
                 match status {
-                    AgentResultStatus::Cancelled => Some(Err("turn canceled".to_owned())),
-                    AgentResultStatus::Failed { error, .. } => Some(Err(error)),
-                    AgentResultStatus::Completed if self.own_turn_id.is_some() => Some(
-                        self.finish()
-                            .unwrap_or_else(|| Err("session completed without a reply".to_owned())),
-                    ),
+                    AgentResultStatus::Cancelled => Some(Err(anyhow::anyhow!("turn canceled"))),
+                    AgentResultStatus::Failed { error, details } => {
+                        Some(Err(self.error.take().unwrap_or_else(|| {
+                            anyhow::Error::msg(error.clone()).context(details.unwrap_or(error))
+                        })))
+                    }
+                    AgentResultStatus::Completed if self.own_turn_id.is_some() => {
+                        Some(self.finish().unwrap_or_else(|| self.finish_unanswered()))
+                    }
                     AgentResultStatus::Completed => None,
                 }
             }
@@ -295,8 +365,8 @@ impl TurnTracker {
     }
 
     /// Resolve this turn from what it reported before it ended.
-    fn finish(&mut self) -> Option<Result<RoomTurnOutput, String>> {
-        if let Some(err) = self.error_msg.take() {
+    fn finish(&mut self) -> Option<Result<RoomTurnOutput, anyhow::Error>> {
+        if let Some(err) = self.error.take() {
             return Some(Err(err));
         }
         self.final_text.take().map(|content| {
@@ -315,6 +385,11 @@ impl RoomParticipantBridge for GatewayRoomParticipant {
         req: LocalRoomTurnRequest,
     ) -> Result<RoomTurnOutput, anyhow::Error> {
         let address = room_session_address(&req.room_id);
+        // A stale request from an earlier turn must not label this one.
+        self.cancel_requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&address);
         let mut events: Subscriber<SessionEvent> = self
             .bus_handle
             .subscribe(topics::Sessions)
@@ -362,6 +437,10 @@ impl RoomParticipantBridge for GatewayRoomParticipant {
     /// stops and the session returns to `Idle`, staying open (Decision 6).
     async fn cancel_local_turn(&self, room_id: &str) -> Result<(), String> {
         let address = room_session_address(room_id);
+        self.cancel_requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(address.clone());
         self.session_registry.cancel_current_turn(&address);
         Ok(())
     }
