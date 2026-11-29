@@ -13,4 +13,8 @@ room: RoomDetail,
 /**
  * Transcript slice, oldest-to-newest.
  */
-messages: Array<RoomMessage>, };
+messages: Array<RoomMessage>, 
+/**
+ * Latest meeting minutes, when the room has any (capture and archive).
+ */
+minutes_markdown: string | null, };

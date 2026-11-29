@@ -284,14 +284,22 @@ impl HubServices {
                     hub_dir.display()
                 ))
             })?;
-        let rooms = residuum_rooms::RoomService::new(room_store, Arc::clone(&system_one))
-            .await
-            .map_err(|e| {
-                FatalError::Config(format!(
-                    "failed to start the room service under {}: {e}",
-                    hub_dir.display()
-                ))
-            })?;
+        // Created here, bound to the directory once agents are hosted below:
+        // the room service only needs to look mailboxes up by agent name.
+        let mailboxes = residuum_workspace::inbox::mail::MailboxDirectoryHandle::unbound();
+        let rooms = residuum_rooms::RoomService::new(
+            room_store,
+            Arc::clone(&system_one),
+            team.clone(),
+            Arc::new(mailboxes.clone()),
+        )
+        .await
+        .map_err(|e| {
+            FatalError::Config(format!(
+                "failed to start the room service under {}: {e}",
+                hub_dir.display()
+            ))
+        })?;
         for err in rooms.load_errors() {
             tracing::warn!(
                 room_id = %err.room_id,
@@ -319,7 +327,7 @@ impl HubServices {
             sibling_fanout,
             team_router: residuum_background::team::TeamRouter::new_shared(directory.clone()),
             directory,
-            mailboxes: residuum_workspace::inbox::mail::MailboxDirectoryHandle::unbound(),
+            mailboxes,
             pairing,
             remote_access,
             uploads,

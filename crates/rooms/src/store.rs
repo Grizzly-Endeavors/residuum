@@ -519,6 +519,11 @@ impl RoomStore {
     /// # Errors
     /// Returns [`RoomStoreError::InvalidRoomId`] (also for an invalid
     /// `meeting_id`), [`RoomStoreError::NotFound`], or I/O errors.
+    ///
+    /// Nothing in the workspace reads one slice back yet: a room's latest
+    /// minutes come from [`Self::read_minutes`], and earlier slices are read
+    /// from `team/minutes/`. Kept for the tests that pin the on-disk format.
+    #[cfg(test)]
     pub async fn read_meeting_minutes(
         &self,
         room_id: &str,

@@ -58,10 +58,12 @@ use residuum::remote_access::status::{
     RemoteAccessState, RemoteAccessStatus, RemoteHosts, SiblingInfo,
 };
 use residuum::rooms::{
-    CreateRoomRequest, MarkRoomReadRequest, PatchRoomRequest, PostRoomMessageRequest,
-    RoomActiveTurn, RoomAttachment, RoomCandidatesResponse, RoomDetail, RoomDetailResponse, RoomId,
-    RoomListResponse, RoomMessage, RoomMessageKind, RoomRecord, RoomRosterCandidate,
-    RoomRoutingMode, RoomSeat, RoomSeatKind, RoomStatus, RoomSummary, RoomWindowState,
+    CaptureRoomNotesMode, CaptureRoomNotesRequest, CreateRoomRequest, MarkRoomReadRequest,
+    PatchRoomRequest, PostRoomMessageRequest, RoomActiveTurn, RoomAttachment,
+    RoomCandidatesResponse, RoomDetail, RoomDetailResponse, RoomId, RoomListResponse,
+    RoomMeetingRecord, RoomMessage, RoomMessageKind, RoomMinutesMeta, RoomRecord,
+    RoomRosterCandidate, RoomRoutingMode, RoomSeat, RoomSeatKind, RoomStatus, RoomSummary,
+    RoomWindowState,
 };
 use residuum_net::workbench::ArtifactSummary;
 
@@ -278,8 +280,10 @@ fn export_protocol_types() {
     // `PostRoomMessageRequest` and `MarkRoomReadRequest`. `RoomId`,
     // `RoomStatus`, `RoomRoutingMode`, `RoomSeatKind`, `RoomSeat` and
     // `RoomMessageKind` ride along on the hub WebSocket's `room_*` frames
-    // (exported with `HubSocketFrame`), as does `RoomActiveTurn`. PR 1 has
-    // no minutes or capture-notes types.
+    // (exported with `HubSocketFrame`), as does `RoomActiveTurn`. Captured
+    // notes ride on `RoomSummary`, `RoomDetail` and `RoomRecord` as
+    // `RoomMinutesMeta` and `RoomMeetingRecord`, and the body of
+    // `POST /api/hub/rooms/{id}/capture-notes` is `CaptureRoomNotesRequest`.
     RoomListResponse::export_all(&cfg).unwrap();
     RoomDetailResponse::export_all(&cfg).unwrap();
     RoomCandidatesResponse::export_all(&cfg).unwrap();
@@ -301,6 +305,10 @@ fn export_protocol_types() {
     RoomAttachment::export_all(&cfg).unwrap();
     RoomMessage::export_all(&cfg).unwrap();
     RoomRosterCandidate::export_all(&cfg).unwrap();
+    RoomMinutesMeta::export_all(&cfg).unwrap();
+    RoomMeetingRecord::export_all(&cfg).unwrap();
+    CaptureRoomNotesMode::export_all(&cfg).unwrap();
+    CaptureRoomNotesRequest::export_all(&cfg).unwrap();
 
     // Verify the generated files exist
     assert!(
@@ -354,6 +362,10 @@ fn export_protocol_types() {
         "RoomAttachment",
         "RoomMessage",
         "RoomRosterCandidate",
+        "RoomMinutesMeta",
+        "RoomMeetingRecord",
+        "CaptureRoomNotesMode",
+        "CaptureRoomNotesRequest",
         "RoomListResponse",
         "RoomCandidatesResponse",
         "CreateRoomRequest",
@@ -365,12 +377,13 @@ fn export_protocol_types() {
         let path = std::path::Path::new(&out_dir).join(format!("{room_type}.ts"));
         assert!(path.exists(), "{} should be generated", path.display());
     }
-    // PR 1 has no minutes or capture-notes: nothing of the sort is exported.
+    // Minutes are `RoomMinutesMeta` on the room types; no standalone
+    // `RoomMinutes*` / `CaptureNotesRequest` response type exists.
     for absent in ["RoomMinutes", "CaptureNotesRequest", "RoomMinutesResponse"] {
         let path = std::path::Path::new(&out_dir).join(format!("{absent}.ts"));
         assert!(
             !path.exists(),
-            "PR 1 must not export {}: {}",
+            "no standalone {} type is exported: {}",
             absent,
             path.display()
         );

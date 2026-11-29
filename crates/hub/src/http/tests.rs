@@ -503,6 +503,18 @@ struct Harness {
     _restart_rx: mpsc::Receiver<()>,
 }
 
+/// One mailbox per agent the harness hosts, each in its own workspace under
+/// `root`, for inbox items written to those agents.
+fn test_mailboxes(root: &Path) -> residuum_workspace::testing::StaticMailboxDirectory {
+    residuum_workspace::testing::StaticMailboxDirectory::new(["scout", "quiet"].map(|agent| {
+        residuum_workspace::inbox::mail::Mailbox {
+            agent: agent.to_owned(),
+            dir: root.join(agent),
+            timezone: chrono_tz::UTC,
+        }
+    }))
+}
+
 impl Harness {
     fn new() -> Self {
         Self::over_team_bus(residuum_bus::spawn_broker())
@@ -540,11 +552,17 @@ impl Harness {
         let pairing = residuum_net::pairing::DevicePairing::open(&hub_dir);
         let uploads = crate::uploads::UploadStore::open(&hub_dir).unwrap();
         let system_one = residuum_inference::system_one::SystemOneService::new(None);
-        // PR 1 rooms: local seats only, no decision model, so a test that
-        // registers a participant decides who speaks through `@mentions`.
+        // Rooms: local seats only, no decision model, so a test that registers
+        // a participant decides who speaks through `@mentions`. Minutes go to
+        // the same team directory the router serves, and inbox items to each
+        // agent's workspace under the harness root.
         let room_store = residuum_rooms::RoomStore::open_empty_sync(hub_dir.join("rooms")).unwrap();
-        let rooms =
-            residuum_rooms::RoomService::new_empty_sync(room_store, Arc::clone(&system_one));
+        let rooms = residuum_rooms::RoomService::new_empty_sync(
+            room_store,
+            Arc::clone(&system_one),
+            TeamWriteCoordinator::new(&TeamPaths::new(root.path().join("team"))),
+            Arc::new(test_mailboxes(root.path())),
+        );
         let hub = HubHttpState {
             assets: crate::testing::fixture_assets,
             hub_dir: hub_dir.clone(),
