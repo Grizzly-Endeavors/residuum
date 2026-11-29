@@ -194,6 +194,99 @@ describe("RoomsStore", () => {
     expect(store.candidates).toEqual(candidates);
   });
 
+  it("an older, slower refreshCandidates() never overwrites a newer one", async () => {
+    const slow: RoomRosterCandidate[] = [
+      {
+        seat_id: "a2a:slow/agent",
+        kind: "sibling_a2a",
+        display_name: "Slow",
+        role: null,
+        instance: "slow",
+        online: true,
+      },
+    ];
+    const fast: RoomRosterCandidate[] = [
+      {
+        seat_id: "agent:scout",
+        kind: "local",
+        display_name: "Scout",
+        role: "Researcher",
+        online: true,
+      },
+    ];
+    let releaseSlow: (() => void) | undefined;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url !== "/api/hub/rooms/candidates") {
+          return Promise.resolve(new Response("not found", { status: 404 }));
+        }
+        call += 1;
+        if (call === 1) {
+          return slowGate.then(() => jsonResponse({ candidates: slow }));
+        }
+        return Promise.resolve(jsonResponse({ candidates: fast }));
+      }),
+    );
+
+    const store = new RoomsStore();
+    const older = store.refreshCandidates();
+    // The newer call starts (and here finishes) while the older one is still in flight.
+    const newer = store.refreshCandidates();
+    await newer;
+    expect(store.candidates).toEqual(fast);
+    expect(store.candidatesLoading).toBe(false);
+
+    // The older response lands last: it must not overwrite the newer result
+    // nor flip any loading state.
+    releaseSlow?.();
+    await older;
+    expect(store.candidates).toEqual(fast);
+    expect(store.candidatesLoading).toBe(false);
+    expect(store.error).toBeNull();
+  });
+
+  it("an older refreshCandidates() cannot clear the loading flag of a newer in-flight call", async () => {
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let releaseSecond: (() => void) | undefined;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url !== "/api/hub/rooms/candidates") {
+          return Promise.resolve(new Response("not found", { status: 404 }));
+        }
+        call += 1;
+        const gate = call === 1 ? firstGate : secondGate;
+        return gate.then(() => jsonResponse({ candidates: [] }));
+      }),
+    );
+
+    const store = new RoomsStore();
+    const older = store.refreshCandidates();
+    const newer = store.refreshCandidates();
+    expect(store.candidatesLoading).toBe(true);
+
+    // The older call finishes first while the newer one is still loading.
+    releaseFirst?.();
+    await older;
+    expect(store.candidatesLoading).toBe(true);
+
+    releaseSecond?.();
+    await newer;
+    expect(store.candidatesLoading).toBe(false);
+  });
+
   it("opens a room and loads older messages", async () => {
     const fetchMock = vi.fn((url: string) => {
       if (url === `/api/hub/rooms/${ROOM}?limit=200`) {

@@ -249,9 +249,9 @@ impl A2aClientHub {
                 }
             }
         }
-        for name in to_refresh {
-            self.refresh_card(&name).await;
-        }
+        // One unreachable remote must not hold every other new card hostage:
+        // the fetches run concurrently.
+        self.refresh_cards(to_refresh).await;
     }
 
     /// Register (or update) one externally-sourced agent — e.g. a relay
@@ -423,9 +423,7 @@ impl A2aClientHub {
                     return;
                 };
                 let due = hub.due_for_refresh(OK_CARD_REFRESH_INTERVAL).await;
-                for name in due {
-                    hub.refresh_card(&name).await;
-                }
+                hub.refresh_cards(due).await;
             }
         });
     }
@@ -595,6 +593,90 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A card server that holds each request until a second one is in flight
+    /// too (or `give_up` elapses), and records the most requests it ever saw
+    /// in flight at once.
+    async fn spawn_barrier_card_server(
+        give_up: std::time::Duration,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let arrivals = Arc::new(tokio::sync::Semaphore::new(0));
+        let served_peak = Arc::clone(&peak);
+        residuum_core::util::spawn_in_span(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let in_flight = Arc::clone(&in_flight);
+                let served = Arc::clone(&served_peak);
+                let arrivals = Arc::clone(&arrivals);
+                residuum_core::util::spawn_in_span(async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    served.fetch_max(now, Ordering::SeqCst);
+                    let _read_result = socket.read(&mut [0_u8; 4096]).await;
+                    arrivals.add_permits(1);
+                    // Proceed once another request has also arrived (both then
+                    // take a permit), or when `give_up` passes for a lone one.
+                    drop(tokio::time::timeout(give_up, arrivals.acquire()).await);
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let body = format!(
+                        r#"{{"name":"partner","description":"a test agent","version":"1.0",
+                            "supportedInterfaces":[{{"url":"http://{addr}/","protocolBinding":"JSONRPC","protocolVersion":"1.0"}}],
+                            "capabilities":{{"streaming":true}},"defaultInputModes":["text/plain"],
+                            "defaultOutputModes":["text/plain"],"skills":[]}}"#
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body,
+                    );
+                    socket.write_all(response.as_bytes()).await.ok();
+                });
+            }
+        });
+        (format!("http://{addr}"), peak)
+    }
+
+    #[tokio::test]
+    async fn set_config_agents_fetches_new_cards_concurrently() {
+        use std::sync::atomic::Ordering;
+
+        let hub = A2aClientHub::new();
+        let (url, peak) = spawn_barrier_card_server(std::time::Duration::from_secs(4)).await;
+        let desired: HashMap<String, A2aAgentEntry> = ["alpha", "beta"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    A2aAgentEntry {
+                        name: name.to_owned(),
+                        url: url.clone(),
+                        headers: HashMap::new(),
+                    },
+                )
+            })
+            .collect();
+
+        hub.set_config_agents(desired).await;
+
+        assert!(
+            matches!(hub.snapshot().await.as_slice(), [a, b]
+                if matches!(a.status, AgentStatus::Ok(_)) && matches!(b.status, AgentStatus::Ok(_))),
+            "both cards resolve"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "the two card fetches must overlap instead of queueing one behind the other"
+        );
     }
 
     #[tokio::test]

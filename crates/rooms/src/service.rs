@@ -754,12 +754,37 @@ impl RoomService {
         // is told its session is over right away. Local sessions keep their
         // PR 2 lifecycle (closed on wrap-up or delete).
         if let Some(remove_ids) = &req.remove_seats {
+            self.cancel_removed_remote_turn(&updated, remove_ids).await;
             for seat_id in remove_ids.iter().filter(|id| id.starts_with("a2a:")) {
                 self.close_one_seat_session(&updated, seat_id).await;
             }
         }
         let active_turn = self.current_active_turn(room_id).await;
         Ok(RoomDetail::from_record(&updated, active_turn))
+    }
+
+    /// Stop the turn a just-removed remote seat is running, so the loop is
+    /// not left waiting on a reply for a room the seat has left. The turn
+    /// then ends as superseded rather than as a failure to report.
+    async fn cancel_removed_remote_turn(&self, record: &RoomRecord, remove_ids: &[String]) {
+        let Some(active) = self.current_active_turn(record.id.as_str()).await else {
+            return;
+        };
+        if !active.seat_kind.is_remote() || !remove_ids.contains(&active.seat_id) {
+            return;
+        }
+        if let Err(err) = self
+            .remote()
+            .cancel_remote_turn(record.id.as_str(), &active.seat_id)
+            .await
+        {
+            tracing::warn!(
+                room_id = record.id.as_str(),
+                seat_id = %active.seat_id,
+                error = %err,
+                "failed to cancel the turn of a removed remote seat"
+            );
+        }
     }
 
     /// Advance the owner's read cursor (`last_read_seq`); the unread count
@@ -1590,12 +1615,17 @@ Saved to `{shared_path}`."
     }
 
     async fn close_removed_historical_seats(&self, record: &RoomRecord) {
-        for seat_id in &record.historical_participants {
-            if record.roster.iter().any(|seat| &seat.seat_id == seat_id) {
-                continue;
-            }
-            self.close_one_seat_session(record, seat_id).await;
-        }
+        // One unreachable sibling must not hold every other close hostage.
+        let removed: Vec<String> = record
+            .historical_participants
+            .iter()
+            .filter(|seat_id| !record.roster.iter().any(|seat| &seat.seat_id == *seat_id))
+            .cloned()
+            .collect();
+        let closes = removed
+            .iter()
+            .map(|seat_id| self.close_one_seat_session(record, seat_id));
+        join_all(closes).await;
     }
 
     /// Close one seat's room session with no flush: local sessions through
@@ -1666,9 +1696,13 @@ Saved to `{shared_path}`."
         let _room_guard = room_mutex.lock().await;
         let record = self.store.get_record(room_id).await?;
         let _ = self.stop_room_internal(room_id).await?;
-        for seat_id in &record.historical_participants {
-            self.close_one_seat_session(&record, seat_id).await;
-        }
+        // Every seat's session closes at once: one slow sibling must not hold
+        // the rest (and the delete) hostage.
+        let closes = record
+            .historical_participants
+            .iter()
+            .map(|seat_id| self.close_one_seat_session(&record, seat_id));
+        join_all(closes).await;
         self.store.delete_room(room_id).await?;
         self.remove_snapshot(room_id);
         self.room_locks.lock().await.remove(room_id);
@@ -2179,10 +2213,34 @@ Saved to `{shared_path}`."
                     .await
             }
             Err(err) => {
-                self.handle_turn_error(room_id, seat, window_gen, &err)
+                self.end_failed_seat_turn(room_id, seat, window_gen, &err)
                     .await
             }
         }
+    }
+
+    /// End a remote seat turn that failed. A seat the owner removed while it
+    /// was running did not fail: its turn was cut short on purpose, so the
+    /// loop goes on with no error banner and nothing to halt.
+    async fn end_failed_seat_turn(
+        &self,
+        room_id: &str,
+        seat: &RoomSeat,
+        window_gen: u64,
+        err: &anyhow::Error,
+    ) -> TurnStepOutcome {
+        let still_seated = self.store.get_record(room_id).await.map_or(true, |rec| {
+            rec.roster.iter().any(|s| s.seat_id == seat.seat_id)
+        });
+        if seat.kind.is_remote() && !still_seated {
+            tracing::info!(
+                room_id,
+                seat_id = %seat.seat_id,
+                "remote seat turn ended after its seat was removed; nothing to report"
+            );
+            return TurnStepOutcome::Superseded;
+        }
+        self.handle_turn_error(room_id, seat, window_gen, err).await
     }
 
     /// Run one remote (A2A) seat turn. The prompt already carries the escaped
@@ -5346,6 +5404,26 @@ mod tests {
         turn_gate: StdMutex<Option<Arc<Gate>>>,
         /// Times the service asked the driver for a refreshed candidate list.
         candidate_refreshes: AtomicU64,
+        /// When set, remote session closes rendezvous and record how many
+        /// were in flight at once (tests for concurrent close-out).
+        close_overlap: StdMutex<Option<Arc<CloseOverlap>>>,
+    }
+
+    /// Records the most remote session closes ever in flight together.
+    struct CloseOverlap {
+        in_flight: AtomicU64,
+        peak: AtomicU64,
+        arrived: tokio::sync::Notify,
+    }
+
+    impl CloseOverlap {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                in_flight: AtomicU64::new(0),
+                peak: AtomicU64::new(0),
+                arrived: tokio::sync::Notify::new(),
+            })
+        }
     }
 
     impl MockRemoteDriver {
@@ -5359,6 +5437,7 @@ mod tests {
                 fail_wrap_up: StdMutex::new(Vec::new()),
                 turn_gate: StdMutex::new(None),
                 candidate_refreshes: AtomicU64::new(0),
+                close_overlap: StdMutex::new(None),
             })
         }
 
@@ -5478,6 +5557,31 @@ mod tests {
                 .lock()
                 .await
                 .push((room_id.to_owned(), seat_id.to_owned()));
+            let overlap = self
+                .close_overlap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(overlap) = overlap {
+                // Register for the next arrival before counting ourselves in,
+                // so a close that arrives meanwhile cannot be missed.
+                let arrived = overlap.arrived.notified();
+                tokio::pin!(arrived);
+                let _ = arrived.as_mut().enable();
+                let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                overlap.peak.fetch_max(now, Ordering::SeqCst);
+                if now >= 2 {
+                    // Not alone: wake whoever was waiting for company (an
+                    // arrival of one must not wake itself).
+                    overlap.arrived.notify_waiters();
+                }
+                if now == 1 {
+                    // Alone so far: return once another close arrives, or
+                    // after a bounded wait when this one is on its own.
+                    drop(tokio::time::timeout(Duration::from_secs(3), arrived).await);
+                }
+                overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
             Ok(())
         }
 
@@ -5983,6 +6087,143 @@ mod tests {
                 .contains(&(room_id.clone(), "a2a:ops/planner".to_owned())),
             "delete closes the remaining sibling seat too: {:?}",
             remote.closes().await
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_remote_seat_mid_turn_is_not_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let slow = MockRemoteDriver::with_turns(
+            both_remote(),
+            vec![
+                Err("canceled by the peer".to_owned()),
+                Ok("Partner here.".to_owned()),
+            ],
+        );
+        let gate = Arc::new(Gate::closed("remote turn"));
+        slow.turn_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(Arc::clone(&gate));
+        let service = setup_remote(&temp, &slow, vec![]).await;
+        let room_id = remote_room(
+            &service,
+            "Remove Mid-Turn",
+            &["a2a:ops/planner", "a2a:partner"],
+        )
+        .await;
+        let mut rx = service.subscribe_events();
+
+        post(&service, &room_id, "@Planner: go").await;
+        wait::until("the remote turn starts", || async {
+            service
+                .current_active_turn(&room_id)
+                .await
+                .and_then(|turn| (turn.seat_id == "a2a:ops/planner").then_some(turn))
+        })
+        .await;
+
+        service
+            .patch_room(
+                &room_id,
+                PatchRoomRequest {
+                    remove_seats: Some(vec!["a2a:ops/planner".to_owned()]),
+                    ..PatchRoomRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        // Let the in-flight turn finish (a cancel would; so does this).
+        gate.open_all();
+        until_idle(&service, &room_id).await;
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            events.iter().all(|event| {
+                !matches!(
+                    event,
+                    RoomEvent::Error {
+                        seat_id: Some(seat),
+                        ..
+                    } if seat == "a2a:ops/planner"
+                )
+            }),
+            "removing a seat mid-turn is not a failure to banner: {events:?}"
+        );
+        assert!(
+            slow.closes()
+                .await
+                .iter()
+                .any(|(what, seat)| what == "cancel" && seat == "a2a:ops/planner"),
+            "removing a remote seat cancels its in-flight turn: {:?}",
+            slow.closes().await
+        );
+        assert_eq!(
+            transcript(&service, &room_id).await.len(),
+            1,
+            "nothing is written for the removed seat"
+        );
+
+        // The loop was not halted: the room still runs the next turn (two
+        // owner posts, then the remaining seat's reply).
+        post(&service, &room_id, "@Partner: your turn").await;
+        until_idle(&service, &room_id).await;
+        let transcript = transcript(&service, &room_id).await;
+        assert_eq!(transcript.len(), 3, "{transcript:?}");
+        assert_eq!(
+            at(&transcript, 2).author_name,
+            "Partner",
+            "the remaining seat still gets its turn"
+        );
+        assert!(
+            transcript
+                .iter()
+                .all(|m| m.seat_id.as_deref() != Some("a2a:ops/planner")),
+            "the removed seat wrote nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_room_closes_remote_seats_concurrently() {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = MockRemoteDriver::new(vec![
+            remote_candidate("a2a:ops/planner", RoomSeatKind::SiblingA2a, "Planner", true),
+            remote_candidate(
+                "a2a:ventures/sloane",
+                RoomSeatKind::SiblingA2a,
+                "Sloane",
+                true,
+            ),
+        ]);
+        let overlap = CloseOverlap::new();
+        remote
+            .close_overlap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(Arc::clone(&overlap));
+        let service = setup_remote(&temp, &remote, vec![]).await;
+        let room_id = remote_room(
+            &service,
+            "Fan Out Close",
+            &["a2a:ops/planner", "a2a:ventures/sloane"],
+        )
+        .await;
+
+        service.delete_room(&room_id).await.unwrap();
+
+        assert_eq!(
+            overlap.peak.load(Ordering::SeqCst),
+            2,
+            "both sibling sessions close at once instead of one after the other: {:?}",
+            remote.closes().await
+        );
+        assert_eq!(
+            remote.closes().await.len(),
+            2,
+            "every seat is still told exactly once"
         );
     }
 

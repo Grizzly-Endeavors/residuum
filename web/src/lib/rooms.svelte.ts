@@ -219,6 +219,7 @@ export class RoomsStore {
 
   private listRequest = 0;
   private openRequest = 0;
+  private candidatesRequest = 0;
   private resyncRequest = 0;
 
   /**
@@ -243,18 +244,25 @@ export class RoomsStore {
     }
   }
 
-  /** Fetch the running local agents a room can seat. */
+  /**
+   * Fetch the running local agents a room can seat. Overlapping calls race
+   * (New Room and the roster both ask): only the newest may write state or
+   * clear the loading flag, so a slow older response lands nowhere.
+   */
   async refreshCandidates(): Promise<void> {
+    const request = ++this.candidatesRequest;
     this.candidatesLoading = true;
     try {
       const response = await fetchRoomCandidates();
+      if (request !== this.candidatesRequest) return;
       this.candidates = response.candidates;
       this.candidatesLoaded = true;
       this.error = null;
     } catch (err) {
+      if (request !== this.candidatesRequest) return;
       this.error = userErrorMessage(err, { action: "Couldn't load eligible room participants." });
     } finally {
-      this.candidatesLoading = false;
+      if (request === this.candidatesRequest) this.candidatesLoading = false;
     }
   }
 

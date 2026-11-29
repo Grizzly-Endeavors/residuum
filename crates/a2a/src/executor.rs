@@ -620,6 +620,10 @@ async fn handle_session_event(
     match kind {
         SessionEventKind::TurnStarted { turn_id } => {
             state.own_turns.insert(turn_id);
+            // A new turn is a fresh attempt: an error recorded by an earlier
+            // turn of this session (left open on a live child) must not fail
+            // this one when it ends without its own error.
+            state.last_error = None;
             // `SessionEvent` is a lossless bus route (`bus::topics::Carries`
             // for `Sessions`), so both this and the `StateChanged(Running)`
             // arm below are guaranteed delivery — neither can be dropped
@@ -639,6 +643,7 @@ async fn handle_session_event(
                 return false;
             }
             state.last_final_text.clone_from(&content);
+            state.last_error = None;
             state.sent_working = true;
             let update = status_update(
                 stream.task_id,
@@ -1645,6 +1650,85 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn room_turn_error_from_an_earlier_turn_does_not_fail_the_next_turn() {
+        use futures_util::StreamExt as _;
+        use residuum_bus::SessionAddress;
+        use tokio_util::sync::CancellationToken;
+
+        let (executor, registry, mut spawn_sub) = test_executor_setup().await;
+        let publisher = executor.bus_handle.publisher();
+        let caller = "sibling:team-b";
+        let context_id = "room-room_01jcv8k9m2p4q7";
+        let address = SessionExecutor::address_for(caller, context_id);
+
+        let mut stream = executor.execute(room_executor_ctx(
+            room_context_msg("First prompt", false),
+            "task-room-stale-error",
+            context_id,
+            caller,
+        ));
+        let spawn_req =
+            residuum_core::testing::wait::guarded("room spawn request", spawn_sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(spawn_req.address, address);
+        let stop_token = CancellationToken::new();
+        let _interrupt_rx =
+            register_idle_room_session(&registry, &address, "run-room-stale-error", stop_token);
+
+        // Turn 1 errors while a child subagent of this session is still live:
+        // the task stays open, waiting on the child.
+        let mut child_info = registry.get(&address).unwrap();
+        child_info.spawner = Some(address.clone());
+        child_info.address = SessionAddress::from("child-session");
+        child_info.run_id = "run-child".to_string();
+        let _child_interrupt = registry
+            .register(child_info, CancellationToken::new())
+            .unwrap();
+        for kind in [
+            SessionEventKind::TurnStarted {
+                turn_id: "turn-1".to_string(),
+            },
+            SessionEventKind::Error {
+                message: "tool exploded".to_string(),
+                details: None,
+            },
+            SessionEventKind::TurnEnded {
+                turn_id: "turn-1".to_string(),
+            },
+        ] {
+            publish_session_event(&publisher, &address, "run-room-stale-error", kind).await;
+        }
+        let first = residuum_core::testing::wait::guarded("working status", stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first, StreamResponse::StatusUpdate(ev) if ev.status.state == TaskState::Working),
+            "expected Working status update"
+        );
+
+        // The child finishes; the session runs a second turn that replies.
+        registry.remove(&SessionAddress::from("child-session"), "run-child");
+        publish_room_turn_events(
+            &publisher,
+            &address,
+            "run-room-stale-error",
+            "turn-2",
+            "Second turn reply",
+        )
+        .await;
+
+        let rest: Vec<_> = residuum_core::testing::wait::guarded(
+            "turn 2 stream completion",
+            stream.collect::<Vec<_>>(),
+        )
+        .await;
+        assert_completed_text(rest.last(), "Second turn reply");
     }
 
     #[tokio::test]

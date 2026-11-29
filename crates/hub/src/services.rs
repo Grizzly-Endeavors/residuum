@@ -5,8 +5,10 @@
 //! cheap to clone (an `Arc`, a channel end) or a handle that is already
 //! shared by construction.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tracing::Instrument as _;
@@ -15,6 +17,7 @@ use crate::push::PushService;
 use crate::update::SharedUpdateStatus;
 use crate::uploads::UploadStore;
 use residuum_a2a::SharedA2aKeys;
+use residuum_a2a::client::A2aAgentEntry;
 use residuum_bus::BusHandle;
 use residuum_checkpoints::SharedCheckpointRepos;
 use residuum_config::agent_keys::SharedAgentKeys;
@@ -218,6 +221,10 @@ pub struct HubServices {
     /// registry, separate from each agent's, so a room seat never depends on
     /// which agent happened to register a remote.
     pub rooms_a2a: Arc<residuum_a2a::A2aClientHub>,
+    /// The last successfully parsed entries of every `a2a.json` that feeds
+    /// `rooms_a2a`, per file. A file that later fails to parse keeps its seats
+    /// listed from here until it parses again.
+    rooms_a2a_sources: Arc<StdMutex<RoomsA2aSources>>,
     /// Multi-agent meeting room coordinator and store (`<hub_dir>/rooms`):
     /// local hub seats plus the `rooms_a2a` remote seats.
     pub rooms: Arc<residuum_rooms::RoomService>,
@@ -317,6 +324,7 @@ impl HubServices {
             remote_access,
             uploads,
             rooms_a2a,
+            rooms_a2a_sources: Arc::new(StdMutex::new(RoomsA2aSources::new())),
             rooms,
         };
         // An `a2a.json` that names agents is read once here; later changes
@@ -392,7 +400,7 @@ impl HubServices {
     /// same sources each agent's own client hub reads. Sibling hubs are left
     /// alone: only the fanout changes those. A file that is missing is empty;
     /// one that cannot be read or parsed is skipped with a warning and its
-    /// previous entries stand.
+    /// last successfully parsed entries stand.
     pub async fn sync_rooms_a2a(&self) {
         let snapshot = match self.agent_keys.snapshot().await {
             Ok(s) => s,
@@ -404,34 +412,23 @@ impl HubServices {
                 return;
             }
         };
-        let mut desired = std::collections::HashMap::new();
-        let hub_a2a = self.hub_dir.join("a2a.json");
-        match residuum_a2a::client::load_a2a_agents_map(&hub_a2a, &snapshot.store) {
-            Ok(map) => desired.extend(map),
-            Err(err) => tracing::warn!(
-                error = %err,
-                path = %hub_a2a.display(),
-                "failed to read the hub a2a.json for rooms"
-            ),
+        // The cache lock is released before anything is awaited.
+        let desired = {
+            let mut sources = self
+                .rooms_a2a_sources
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sync_rooms_a2a_sources(&self.hub_dir, &self.root, &snapshot.store, &mut sources)
+        };
+        for collision in &desired.collisions {
+            tracing::warn!(
+                agent = %collision.agent,
+                kept = %collision.kept.display(),
+                replaced = %collision.replaced.display(),
+                "two a2a.json files define the same external agent with different urls or headers for rooms; the agent's own file wins"
+            );
         }
-        if let Ok(agent_names) = residuum_config::discover_agents(&self.root) {
-            for name in agent_names {
-                let path = residuum_config::WorkspaceLayout::new(
-                    residuum_config::paths::agent_dir(&self.root, &name),
-                )
-                .a2a_agents_json();
-                match residuum_a2a::client::load_a2a_agents_map(&path, &snapshot.store) {
-                    Ok(map) => desired.extend(map),
-                    Err(err) => tracing::warn!(
-                        agent = %name,
-                        error = %err,
-                        path = %path.display(),
-                        "failed to read an agent a2a.json for rooms"
-                    ),
-                }
-            }
-        }
-        self.rooms_a2a.set_config_agents(desired).await;
+        self.rooms_a2a.set_config_agents(desired.agents).await;
     }
 
     /// Shared services over a throwaway hub rooted at `root`, with a
@@ -465,5 +462,220 @@ impl HubServices {
         )
         .await
         .unwrap()
+    }
+}
+
+/// The last successfully parsed entries of each `a2a.json` feeding the rooms'
+/// A2A client hub, keyed by file.
+#[derive(Debug, Default)]
+struct RoomsA2aSources {
+    per_file: HashMap<PathBuf, HashMap<String, A2aAgentEntry>>,
+}
+
+impl RoomsA2aSources {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// One `a2a.json` claiming an external agent another file already defines
+/// with a different URL or headers: the later file wins, the other seat is
+/// silently replaced, so it is reported for a warning.
+#[derive(Debug, PartialEq, Eq)]
+struct RoomsA2aCollision {
+    agent: String,
+    kept: PathBuf,
+    replaced: PathBuf,
+}
+
+/// What the rooms' A2A client hub should carry after a sync, and which
+/// file each agent came from (for collision reports).
+#[derive(Debug, Default)]
+struct RoomsA2aDesired {
+    agents: HashMap<String, A2aAgentEntry>,
+    origins: HashMap<String, PathBuf>,
+    collisions: Vec<RoomsA2aCollision>,
+}
+
+/// Read every `a2a.json` the rooms' remote seats come from (the hub's own,
+/// then each local agent's, in name order) and merge them. `sources` keeps
+/// the last good parse per file: a file that fails to parse contributes its
+/// cached entries instead of none, a valid one replaces them, and files of
+/// agents that no longer exist are dropped. Missing files are empty.
+fn sync_rooms_a2a_sources(
+    hub_dir: &Path,
+    root: &Path,
+    agent_keys: &residuum_config::agent_keys::AgentKeyStore,
+    sources: &mut RoomsA2aSources,
+) -> RoomsA2aDesired {
+    let agent_names = residuum_config::discover_agents(root).unwrap_or_default();
+    let mut files: Vec<(PathBuf, Option<String>)> = vec![(hub_dir.join("a2a.json"), None)];
+    files.extend(agent_names.iter().map(|name| {
+        (
+            residuum_config::WorkspaceLayout::new(residuum_config::paths::agent_dir(root, name))
+                .a2a_agents_json(),
+            Some(name.clone()),
+        )
+    }));
+    let live: Vec<&PathBuf> = files.iter().map(|(path, _)| path).collect();
+    sources.per_file.retain(|path, _| live.contains(&path));
+
+    let mut desired = RoomsA2aDesired::default();
+    for (path, agent) in files {
+        match residuum_a2a::client::load_a2a_agents_map(&path, agent_keys) {
+            Ok(map) => {
+                // A missing or empty file has nothing worth keeping for a
+                // later broken parse.
+                if map.is_empty() {
+                    sources.per_file.remove(&path);
+                } else {
+                    sources.per_file.insert(path.clone(), map);
+                }
+            }
+            Err(err) => tracing::warn!(
+                agent = agent.as_deref().unwrap_or("hub"),
+                error = %err,
+                path = %path.display(),
+                "failed to read an a2a.json for rooms; keeping its last successfully parsed agents"
+            ),
+        }
+        let Some(entries) = sources.per_file.get(&path) else {
+            continue;
+        };
+        for (name, entry) in entries {
+            if let Some(prev) = desired.agents.get(name)
+                && (prev.url != entry.url || prev.headers != entry.headers)
+            {
+                desired.collisions.push(RoomsA2aCollision {
+                    agent: name.clone(),
+                    kept: path.clone(),
+                    replaced: desired.origins.get(name).cloned().unwrap_or_default(),
+                });
+            }
+            desired.origins.insert(name.clone(), path.clone());
+            desired.agents.insert(name.clone(), entry.clone());
+        }
+    }
+    desired
+}
+
+#[cfg(test)]
+mod rooms_a2a_sync_tests {
+    use super::*;
+
+    fn write(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// A hub dir and one local agent (`vex`) with a `config/a2a.json`.
+    fn install(root: &Path) -> (PathBuf, PathBuf) {
+        let hub_dir = root.join("hub");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let agent = residuum_config::paths::agent_dir(root, "vex");
+        write(&agent.join("config/config.toml"), "");
+        let a2a_json = agent.join("config/a2a.json");
+        write(
+            &a2a_json,
+            r#"{"agents":{"partner":{"url":"http://127.0.0.1:9/"}}}"#,
+        );
+        (hub_dir, a2a_json)
+    }
+
+    async fn keys(root: &Path) -> Arc<residuum_config::agent_keys::AgentKeysSnapshot> {
+        residuum_config::agent_keys::AgentKeys::new_shared(root.join("keys"))
+            .snapshot()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rooms_a2a_sync_keeps_the_last_good_entries_when_an_agents_file_breaks() {
+        let root = tempfile::tempdir().unwrap();
+        let (hub_dir, a2a_json) = install(root.path());
+        let snapshot = keys(root.path()).await;
+        let mut cache = RoomsA2aSources::new();
+
+        let first = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        assert_eq!(
+            first.agents.len(),
+            1,
+            "the partner loads: {:?}",
+            first.agents
+        );
+        assert_eq!(first.collisions.len(), 0, "{:?}", first.collisions);
+
+        // The agent's file becomes invalid JSON: its seat must not vanish.
+        write(&a2a_json, "{ this is not json");
+        let broken = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        assert_eq!(
+            broken.agents.get("partner").map(|e| e.url.as_str()),
+            Some("http://127.0.0.1:9/"),
+            "a file that fails to parse keeps its previously loaded entries"
+        );
+
+        // A valid rewrite replaces the cached entries.
+        write(
+            &a2a_json,
+            r#"{"agents":{"other":{"url":"http://127.0.0.1:10/"}}}"#,
+        );
+        let rewritten = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        assert_eq!(rewritten.agents.len(), 1);
+        assert!(rewritten.agents.contains_key("other"));
+        assert!(!rewritten.agents.contains_key("partner"));
+
+        // A removed file is empty, and goes back to keeping "nothing" cached.
+        std::fs::remove_file(&a2a_json).unwrap();
+        let removed = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        assert!(removed.agents.is_empty(), "{:?}", removed.agents);
+
+        // An agent directory that disappears takes its cached entries with it.
+        write(
+            &a2a_json,
+            r#"{"agents":{"partner":{"url":"http://127.0.0.1:9/"}}}"#,
+        );
+        let _ = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        std::fs::remove_dir_all(residuum_config::paths::agent_dir(root.path(), "vex")).unwrap();
+        let pruned = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        assert!(pruned.agents.is_empty(), "{:?}", pruned.agents);
+        assert!(
+            cache.per_file.is_empty(),
+            "no stale source file lingers in the cache: {cache:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rooms_a2a_sync_reports_external_agents_claimed_twice_with_different_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let (hub_dir, a2a_json) = install(root.path());
+        write(
+            &hub_dir.join("a2a.json"),
+            r#"{"agents":{"partner":{"url":"http://127.0.0.1:1/"},"shared":{"url":"http://127.0.0.1:2/"}}}"#,
+        );
+        let snapshot = keys(root.path()).await;
+
+        // Same name, different URL: a collision, and the agent's file (read
+        // after the hub's) wins.
+        let mut cache = RoomsA2aSources::new();
+        let desired = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        assert_eq!(desired.collisions.len(), 1, "{:?}", desired.collisions);
+        let collision = desired.collisions.first().unwrap();
+        assert_eq!(collision.agent, "partner");
+        assert_eq!(
+            desired.agents.get("partner").map(|e| e.url.as_str()),
+            Some("http://127.0.0.1:9/")
+        );
+        assert_eq!(desired.agents.len(), 2, "shared is unaffected");
+
+        // Same name and same URL: no collision.
+        write(
+            &a2a_json,
+            r#"{"agents":{"shared":{"url":"http://127.0.0.1:2/"}}}"#,
+        );
+        let same = sync_rooms_a2a_sources(&hub_dir, root.path(), &snapshot.store, &mut cache);
+        assert!(same.collisions.is_empty(), "{:?}", same.collisions);
+        assert_eq!(same.agents.len(), 2);
     }
 }
