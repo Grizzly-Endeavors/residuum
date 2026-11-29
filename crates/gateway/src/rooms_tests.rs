@@ -432,6 +432,7 @@ async fn room_with_attachments(h: &Harness) -> (String, RoomAttachment) {
             topic: None,
             seat_ids: vec!["agent:vex".to_owned()],
             routing_mode: RoomRoutingMode::default(),
+            pinned: false,
         })
         .await
         .expect("create the room")

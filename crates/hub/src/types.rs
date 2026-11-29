@@ -583,6 +583,7 @@ mod tests {
             unread_count: 1,
             paused_at_cap: false,
             minutes_shared_path: None,
+            pinned: false,
         };
         assert_eq!(
             serde_json::to_value(HubSocketFrame::RoomUpdated { room: summary })

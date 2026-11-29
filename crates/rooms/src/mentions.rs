@@ -159,18 +159,21 @@ mod tests {
                 kind: RoomSeatKind::Local,
                 display_name: "Scout".to_owned(),
                 role: Some("Research".to_owned()),
+                instance: None,
             },
             RoomSeat {
                 seat_id: "agent:analyst".to_owned(),
                 kind: RoomSeatKind::Local,
                 display_name: "Analyst".to_owned(),
                 role: Some("Data".to_owned()),
+                instance: None,
             },
             RoomSeat {
                 seat_id: "agent:builder".to_owned(),
                 kind: RoomSeatKind::Local,
                 display_name: "Ops Builder".to_owned(),
                 role: Some("Engineering".to_owned()),
+                instance: None,
             },
         ]
     }

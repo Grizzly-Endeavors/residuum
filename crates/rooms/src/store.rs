@@ -710,6 +710,7 @@ mod tests {
                 kind: RoomSeatKind::Local,
                 display_name: "Scout".to_owned(),
                 role: Some("Research".to_owned()),
+                instance: None,
             }],
             historical_participants: vec!["agent:scout".to_owned()],
             last_seq: 0,
@@ -720,6 +721,7 @@ mod tests {
             minutes: RoomMinutesMeta::default(),
             meetings: Vec::new(),
             last_captured_seq: 0,
+            pinned: false,
         }
     }
 

@@ -268,6 +268,9 @@ pub(crate) async fn build_agent_a2a(
         skill_state: deps.skill_state,
         sessions_ready: deps.sessions_ready,
         tunnel_status_rx: deps.tunnel_status_rx,
+        // Rooms PR 3 wires the hub's spawn context here so sibling room
+        // closes can flush a session; until then closes only stop it.
+        spawn_context: None,
     })
     .await
     {

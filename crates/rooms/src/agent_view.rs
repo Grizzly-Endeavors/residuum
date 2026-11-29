@@ -193,6 +193,7 @@ mod tests {
                     kind: RoomSeatKind::Local,
                     display_name: format!("S{i}"),
                     role: None,
+                    instance: None,
                 })
                 .collect(),
             historical_participants: Vec::new(),
@@ -204,6 +205,7 @@ mod tests {
             minutes: RoomMinutesMeta::default(),
             meetings: Vec::new(),
             last_captured_seq: 0,
+            pinned: false,
         }
     }
 

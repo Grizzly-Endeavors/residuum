@@ -279,9 +279,10 @@ async fn rooms_start_empty_and_validate_the_create_request() {
     .await;
     let list = h.get_expect("/api/hub/rooms", StatusCode::OK).await;
     assert_eq!(list["rooms"].as_array().map(Vec::len), Some(1));
-    assert!(
-        list["rooms"][0].get("pinned").is_none(),
-        "PR 1 has no pinned field: {list}"
+    assert_eq!(
+        list["rooms"][0].get("pinned"),
+        Some(&Value::Bool(true)),
+        "the create request's pinned flag is stored and returned: {list}"
     );
     assert_eq!(
         list["rooms"][0]["minutes_shared_path"],

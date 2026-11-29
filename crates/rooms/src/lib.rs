@@ -1,7 +1,11 @@
-//! Multi-agent meeting rooms (PR 1: local hub seats only): wire types,
-//! validation, mention and budget math, on-disk persistence
-//! (`<hub_dir>/rooms/<room_id>/`), the turn coordinator, the System 1 speaker
-//! selector, and the agent room view.
+//! Multi-agent meeting rooms: wire types, validation, mention and budget
+//! math, on-disk persistence (`<hub_dir>/rooms/<room_id>/`), the turn
+//! coordinator, the System 1 speaker selector, the local and A2A participant
+//! drivers, and the agent room view.
+
+#[cfg(test)]
+#[path = "../../core/src/testing/crypto.rs"]
+mod crypto;
 
 pub mod agent_view;
 pub mod mentions;
