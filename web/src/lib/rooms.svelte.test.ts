@@ -4,6 +4,7 @@ import { RoomsStore, type RoomTurnStateSnapshot } from "./rooms.svelte";
 import type {
   RoomDetail,
   RoomDetailResponse,
+  RoomMeetingRecord,
   RoomMessage,
   RoomRosterCandidate,
   RoomSeat,
@@ -1086,5 +1087,81 @@ describe("RoomsStore", () => {
     expect(store.currentRoom?.minutes.shared_path).toBe(
       "team/minutes/2026-11-14-architecture-sync.md",
     );
+  });
+
+  it("discards a stale in-flight openRoom response when captureNotes finishes first", async () => {
+    const id = "room_01jcv8k9m2p4q7";
+    const initial = detailResponse(makeDetail(id, { last_seq: 1 }), [makeMessage(1)]);
+    const meeting: RoomMeetingRecord = {
+      id: "rmtg_01jcv8k9m2p4q7",
+      start_seq: 1,
+      end_seq: 1,
+      divider_seq: 2,
+      shared_path: "team/minutes/2026-11-14-architecture-sync.md",
+      inbox_ref: "atlas/user/20261114_meeting_minutes_architecture_sync",
+      created_at: "2026-11-14T10:05:00Z",
+      updated_at: "2026-11-14T10:05:00Z",
+    };
+    const captured = detailResponse(
+      makeDetail(id, {
+        last_seq: 2,
+        last_captured_seq: 2,
+        meetings: [meeting],
+        minutes: {
+          shared_path: meeting.shared_path,
+          archived_at_seq: 2,
+          inbox_ref: meeting.inbox_ref,
+          updated_at: meeting.updated_at,
+        },
+      }),
+      [
+        makeMessage(1),
+        makeMessage(2, {
+          kind: "system",
+          seat_id: null,
+          author_name: "System",
+          seat_kind: null,
+          content: `Notes captured — saved to \`${meeting.shared_path}\`.`,
+        }),
+      ],
+    );
+    captured.minutes_markdown = "# Captured notes";
+
+    const staleOpen = Promise.withResolvers<Response>();
+    let openCalls = 0;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === `/api/hub/rooms/${id}?limit=200` && (!init?.method || init.method === "GET")) {
+        openCalls += 1;
+        if (openCalls === 1) return Promise.resolve(jsonResponse(initial));
+        return staleOpen.promise;
+      }
+      if (url === `/api/hub/rooms/${id}/capture-notes` && init?.method === "POST") {
+        return Promise.resolve(jsonResponse(captured));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const store = new RoomsStore();
+    await store.openRoom(id);
+    // Start a slow refresh (e.g. reconnect resync) while the user clicks Capture notes.
+    const slowOpen = store.openRoom(id);
+    expect(store.loading).toBe(true);
+
+    const ok = await store.captureNotes(id);
+    expect(ok).toBe(true);
+    expect(store.loading).toBe(false);
+    expect(store.currentRoom?.meetings).toEqual([meeting]);
+    expect(store.minutesMarkdown).toBe("# Captured notes");
+
+    // Now the stale openRoom resolves with pre-capture state.
+    staleOpen.resolve(jsonResponse(initial));
+    expect(await slowOpen).toBeNull();
+
+    // The newer capture state must stay intact.
+    expect(store.loading).toBe(false);
+    expect(store.currentRoom?.meetings).toEqual([meeting]);
+    expect(store.currentRoom?.last_captured_seq).toBe(2);
+    expect(store.minutesMarkdown).toBe("# Captured notes");
   });
 });

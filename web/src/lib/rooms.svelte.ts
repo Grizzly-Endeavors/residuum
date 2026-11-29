@@ -344,6 +344,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const response = await apiCreateRoom(full);
+      this.supersedePendingOpen(response.room.id);
       this.applyDetailResponse(response);
       if (this.viewingRoomId === response.room.id) {
         this.hasMoreMessages = false;
@@ -359,6 +360,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiPatchRoom(id, request);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -398,6 +400,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiContinueRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -410,6 +413,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiStopRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -427,6 +431,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const response = await apiCaptureRoomNotes(id, { mode: "new" });
+      this.supersedePendingOpen(id);
       this.applyDetailResponse(response);
       return true;
     } catch (err) {
@@ -439,6 +444,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const response = await apiArchiveRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetailResponse(response);
       return response;
     } catch (err) {
@@ -451,6 +457,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiReopenRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -623,6 +630,16 @@ export class RoomsStore {
     this.messages = [];
     this.minutesMarkdown = null;
     this.hasMoreMessages = false;
+  }
+
+  /**
+   * Drop any earlier in-flight `openRoom` for the currently viewed room so its
+   * stale response cannot overwrite a fresher mutation answer.
+   */
+  private supersedePendingOpen(roomId: string): void {
+    if (this.viewingRoomId !== roomId) return;
+    this.openRequest += 1;
+    this.loading = false;
   }
 
   /** Adopt a detail+messages answer. The open room keeps pages it already loaded. */

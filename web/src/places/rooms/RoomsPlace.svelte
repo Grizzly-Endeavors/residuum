@@ -622,18 +622,22 @@
         {#if roomsStore.minutesMarkdown !== null || minutesPanelPath !== null}
           <section class="room-minutes-card" aria-label="Meeting minutes">
             <div class="room-minutes-bar">
-              <button
-                type="button"
-                class="room-minutes-toggle"
-                aria-expanded={minutesExpanded}
-                aria-controls={minutesBodyId}
-                onclick={() => (minutesExpanded = !minutesExpanded)}
-              >
-                <span class="room-minutes-chevron" data-open={minutesExpanded || undefined}>
-                  <Icon name="chevron-right" size={15} />
-                </span>
-                <span>Meeting minutes</span>
-              </button>
+              {#if roomsStore.minutesMarkdown !== null}
+                <button
+                  type="button"
+                  class="room-minutes-toggle"
+                  aria-expanded={minutesExpanded}
+                  aria-controls={minutesBodyId}
+                  onclick={() => (minutesExpanded = !minutesExpanded)}
+                >
+                  <span class="room-minutes-chevron" data-open={minutesExpanded || undefined}>
+                    <Icon name="chevron-right" size={15} />
+                  </span>
+                  <span>Meeting minutes</span>
+                </button>
+              {:else}
+                <span class="room-minutes-title">Meeting minutes</span>
+              {/if}
               {#if minutesPanelPath !== null}
                 <Button
                   size="sm"
@@ -1150,6 +1154,16 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--space-10);
+  }
+
+  .room-minutes-title {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 0 var(--space-8) 0 var(--space-4);
+    color: var(--color-text);
+    font-size: var(--font-size-sm);
+    font-weight: var(--font-weight-semibold);
   }
 
   .room-minutes-toggle {

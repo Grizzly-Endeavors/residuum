@@ -1388,7 +1388,7 @@ Saved to `{shared_path}`."
     }
 
     /// Flush and close every active roster seat's room session, recording
-    /// that each seat has now seen through `record.last_seq`.
+    /// that each flushed seat has now seen through `record.last_seq`.
     async fn flush_and_close_roster_seats(
         &self,
         record: &RoomRecord,
@@ -1396,16 +1396,21 @@ Saved to `{shared_path}`."
     ) -> Result<RoomRecord, RoomServiceError> {
         let room_id = record.id.as_str();
         let end_seq = record.last_seq;
+        let watermark = record.effective_captured_seq();
+        let divider_seqs: Vec<u64> = record
+            .meetings
+            .iter()
+            .filter_map(|m| m.divider_seq)
+            .collect();
         let mut unseen_by_seat: Vec<(RoomSeat, u64, Option<String>)> = Vec::new();
         for seat in &record.roster {
-            let last_seen = record
-                .last_seen_seq
-                .get(&seat.seat_id)
-                .copied()
-                .unwrap_or(0);
+            let last_seen = seat_last_seen(record, &seat.seat_id).max(watermark);
             let mut unseen = self.store.read_messages_after(room_id, last_seen).await?;
-            // Same rule as catch-up: a seat's own replies are never replayed to it.
-            unseen.retain(|m| m.seat_id.as_deref() != Some(seat.seat_id.as_str()));
+            // Same rule as catch-up: skip a seat's own replies and capture dividers.
+            unseen.retain(|m| {
+                m.seat_id.as_deref() != Some(seat.seat_id.as_str())
+                    && !is_capture_divider(m, &divider_seqs)
+            });
             let formatted = format_flush_transcript(record, &unseen);
             unseen_by_seat.push((seat.clone(), last_seen, formatted));
         }
@@ -1422,14 +1427,12 @@ Saved to `{shared_path}`."
                     shared_minutes_path,
                 )
             });
-        join_all(futures).await;
+        let flushed_seats: Vec<String> = join_all(futures).await.into_iter().flatten().collect();
 
         let (updated, ()) = self
             .store
             .update_record(room_id, |rec| {
-                for seat in &rec.roster {
-                    rec.last_seen_seq.insert(seat.seat_id.clone(), end_seq);
-                }
+                rec.mark_seats_seen(end_seq, &flushed_seats);
             })
             .await?;
         self.sync_snapshot(&updated);
@@ -2638,6 +2641,8 @@ mod tests {
         minutes_text: Mutex<Option<String>>,
         /// When set, `generate_minutes` fails with this message.
         minutes_error: Mutex<Option<String>>,
+        /// When set, `flush_and_close_local_session` fails with this message.
+        flush_error: Mutex<Option<String>>,
         recorded_minutes_prompts: Mutex<Vec<String>>,
         announced_inbox_items: Mutex<Vec<String>>,
     }
@@ -2826,6 +2831,9 @@ mod tests {
             req: LocalRoomFlushRequest,
         ) -> Result<(), String> {
             self.flushes.lock().unwrap().push(req);
+            if let Some(err) = self.flush_error.lock().unwrap().clone() {
+                return Err(err);
+            }
             Ok(())
         }
 
@@ -5014,5 +5022,142 @@ mod tests {
             .unwrap_or_else(|| panic!("agent entry present"));
         let (_, after_agent) = prompt.split_at(agent_entry);
         assert!(!after_agent.contains("<room_message "), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn capture_notes_only_advances_last_seen_for_flushed_seats() {
+        let temp = must(tempfile::tempdir());
+        let mira = MockBridge::with_replies(vec![Ok("mira reply".to_owned())]);
+        let offline = MockBridge::with_replies(Vec::new());
+        let failing = MockBridge::with_replies(Vec::new());
+        *failing.flush_error.lock().unwrap() = Some("flush disk full".to_owned());
+
+        let (_hub, service) = setup_with_hub(
+            &temp,
+            MockSelector::new(false, Vec::new()),
+            RoomServiceLimits::default(),
+            vec![
+                (
+                    "mira",
+                    "Mira",
+                    Arc::clone(&mira) as Arc<dyn RoomParticipantBridge>,
+                ),
+                (
+                    "offline",
+                    "Offline",
+                    Arc::clone(&offline) as Arc<dyn RoomParticipantBridge>,
+                ),
+                (
+                    "failing",
+                    "Failing",
+                    Arc::clone(&failing) as Arc<dyn RoomParticipantBridge>,
+                ),
+            ],
+        )
+        .await;
+        let room_id = create_room(
+            &service,
+            RoomRoutingMode::MentionsOnly,
+            &["agent:mira", "agent:offline", "agent:failing"],
+        )
+        .await;
+        talk(&service, &room_id, "@Mira status check").await;
+        service.unregister_local_agent("offline");
+
+        let resp = must(service.capture_notes(&room_id, capture_req()).await);
+        let divider_seq = resp.room.last_captured_seq;
+        assert_eq!(divider_seq, 3);
+
+        let rec = room_record(&service, &room_id).await;
+        assert_eq!(
+            rec.last_seen_seq.get("agent:mira"),
+            Some(&divider_seq),
+            "flushed seat advances to the divider"
+        );
+        assert_eq!(
+            rec.last_seen_seq.get("agent:offline").copied().unwrap_or(0),
+            0,
+            "offline seat must keep its pre-capture cursor so unseen messages are not lost"
+        );
+        assert_eq!(
+            rec.last_seen_seq.get("agent:failing").copied().unwrap_or(0),
+            0,
+            "failed-flush seat must keep its pre-capture cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_without_new_messages_skips_pre_capture_history_and_offline_seats() {
+        let temp = must(tempfile::tempdir());
+        let mira = MockBridge::with_replies(vec![Ok("captured reply".to_owned())]);
+        let offline = MockBridge::with_replies(Vec::new());
+        let newcomer = MockBridge::with_replies(Vec::new());
+
+        let (_hub, service) = setup_with_hub(
+            &temp,
+            MockSelector::new(false, Vec::new()),
+            RoomServiceLimits::default(),
+            vec![
+                (
+                    "mira",
+                    "Mira",
+                    Arc::clone(&mira) as Arc<dyn RoomParticipantBridge>,
+                ),
+                (
+                    "offline",
+                    "Offline",
+                    Arc::clone(&offline) as Arc<dyn RoomParticipantBridge>,
+                ),
+                (
+                    "newcomer",
+                    "Newcomer",
+                    Arc::clone(&newcomer) as Arc<dyn RoomParticipantBridge>,
+                ),
+            ],
+        )
+        .await;
+        let room_id = create_room(
+            &service,
+            RoomRoutingMode::MentionsOnly,
+            &["agent:mira", "agent:offline"],
+        )
+        .await;
+        talk(&service, &room_id, "@Mira first slice").await;
+        service.unregister_local_agent("offline");
+
+        let captured = must(service.capture_notes(&room_id, capture_req()).await);
+        assert_eq!(captured.room.last_captured_seq, 3);
+
+        // Add newcomer after capture, post zero new messages, then archive.
+        must(
+            service
+                .patch_room(
+                    &room_id,
+                    PatchRoomRequest {
+                        name: None,
+                        topic: None,
+                        routing_mode: None,
+                        add_seats: Some(vec!["agent:newcomer".to_owned()]),
+                        remove_seats: None,
+                    },
+                )
+                .await,
+        );
+        must(service.archive_room(&room_id).await);
+
+        let newcomer_flush = flush_for(&newcomer, 0);
+        assert_eq!(
+            newcomer_flush.unseen_transcript, None,
+            "newcomer added after capture must not receive already-captured messages or dividers"
+        );
+
+        let rec = room_record(&service, &room_id).await;
+        assert_eq!(rec.last_seen_seq.get("agent:mira"), Some(&3));
+        assert_eq!(rec.last_seen_seq.get("agent:newcomer"), Some(&3));
+        assert_eq!(
+            rec.last_seen_seq.get("agent:offline").copied().unwrap_or(0),
+            0,
+            "offline seat must not advance on empty-tail archive"
+        );
     }
 }

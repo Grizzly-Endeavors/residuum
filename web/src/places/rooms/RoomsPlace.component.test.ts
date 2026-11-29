@@ -1577,7 +1577,10 @@ describe("RoomsPlace (PR 1)", () => {
           const messages = showMinutes
             ? [makeMessage(1), makeMessage(2)]
             : [makeMessage(1), makeMessage(2), divider(3, meeting1.shared_path)];
-          return jsonResponse(detailResponse(room, messages));
+          return jsonResponse({
+            ...detailResponse(room, messages),
+            minutes_markdown: "# Architecture Sync\n\nSummary body.",
+          });
         }
         if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
         return jsonResponse({ error: "not found" }, 404);
@@ -1650,6 +1653,44 @@ describe("RoomsPlace (PR 1)", () => {
 
       // No minutes were written, so there is still no card.
       expect(screen.queryByRole("button", { name: "Meeting minutes" })).toBeNull();
+    });
+
+    it("omits the collapsible toggle when minutes_markdown is null but a minutes file path exists", async () => {
+      const archivedWithMissingCache = makeDetail(ROOM_ID, {
+        status: "archived",
+        archived_at: "2026-11-14T10:15:00Z",
+        last_seq: 2,
+        last_read_seq: 2,
+        last_captured_seq: 2,
+        meetings: [meeting1],
+        minutes: {
+          shared_path: meeting1.shared_path,
+          archived_at_seq: 2,
+          inbox_ref: meeting1.inbox_ref,
+          updated_at: meeting1.updated_at,
+        },
+      });
+      mockFetch((url, init) => {
+        if (url === "/api/hub/rooms" && (!init?.method || init.method === "GET")) {
+          return jsonResponse({ rooms: [makeSummary(ROOM_ID, { status: "archived" })] });
+        }
+        if (
+          url === `/api/hub/rooms/${ROOM_ID}?limit=200` &&
+          (!init?.method || init.method === "GET")
+        ) {
+          return jsonResponse(
+            detailResponse(archivedWithMissingCache, [makeMessage(1), makeMessage(2)]),
+          );
+        }
+        if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+        return jsonResponse({ error: "not found" }, 404);
+      });
+      render(RoomsPlace, { room: ROOM_ID, tab: "archived" });
+
+      expect(await screen.findByRole("button", { name: "Open minutes file" })).toBeInTheDocument();
+      // No body is rendered when minutes_markdown is null, so there must be no dangling aria-controls toggle.
+      expect(screen.queryByRole("button", { name: "Meeting minutes" })).toBeNull();
+      expect(screen.getByText("Meeting minutes")).toBeInTheDocument();
     });
   });
 });

@@ -430,6 +430,7 @@ pub struct RoomMinutesMeta {
     /// Workspace-relative path under `team/minutes/` of the latest minutes.
     pub shared_path: Option<String>,
     /// Highest message `seq` the latest minutes cover (`0` if never written).
+    #[serde(default)]
     #[ts(type = "number")]
     pub archived_at_seq: u64,
     /// Inbox ref of the owner's inbox item for the latest minutes.
@@ -549,11 +550,10 @@ pub struct RoomRecord {
 }
 
 impl RoomRecord {
-    /// Move each roster seat's `last_seen_seq` to `target` (never backward).
-    /// Seats off the roster move only when named in `extra_seats`.
-    pub(crate) fn mark_seats_seen(&mut self, target: u64, extra_seats: &[String]) {
-        let on_roster: Vec<String> = self.roster.iter().map(|s| s.seat_id.clone()).collect();
-        for seat_id in on_roster.iter().chain(extra_seats) {
+    /// Advance `last_seen_seq` to `target` (never backward) for each seat in
+    /// `seat_ids` — only seats whose sessions were actually flushed.
+    pub(crate) fn mark_seats_seen(&mut self, target: u64, seat_ids: &[String]) {
+        for seat_id in seat_ids {
             let entry = self.last_seen_seq.entry(seat_id.clone()).or_insert(0);
             *entry = (*entry).max(target);
         }
@@ -1206,6 +1206,16 @@ mod tests {
         ));
         assert_eq!(older.divider_seq, None);
         assert_eq!(older.inbox_ref, None);
+
+        // A partial `minutes` block without `archived_at_seq` defaults to 0.
+        let partial_minutes: RoomMinutesMeta = must(serde_json::from_str(
+            r#"{"shared_path":"team/minutes/x.md"}"#,
+        ));
+        assert_eq!(partial_minutes.archived_at_seq, 0);
+        assert_eq!(
+            partial_minutes.shared_path.as_deref(),
+            Some("team/minutes/x.md")
+        );
     }
 
     #[test]

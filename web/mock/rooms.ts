@@ -262,7 +262,11 @@ function getRoom(ctx: RouteContext): void {
   const limit = Math.min(DEFAULT_LIMIT, Math.max(1, Number(rawLimit ?? DEFAULT_LIMIT)));
   const beforeSeq = Number(ctx.query.get("before_seq") ?? Number.POSITIVE_INFINITY);
   const slice = entry.messages.filter((m) => m.seq < beforeSeq).slice(-limit);
-  json(ctx.res, 200, { room: entry.detail, messages: slice });
+  json(ctx.res, 200, {
+    room: entry.detail,
+    messages: slice,
+    minutes_markdown: entry.minutesMarkdown,
+  } satisfies RoomDetailResponse);
 }
 
 /** `PATCH /api/hub/rooms/{id}` → 200 with the updated detail. */
