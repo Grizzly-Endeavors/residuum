@@ -23,8 +23,8 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, State};
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::stream::SplitSink;
@@ -45,6 +45,7 @@ use residuum_bus::{BusHandle, Subscriber, WorkspaceEvent, topics};
 use residuum_inference::system_one::{SystemOneService, SystemOneStatus};
 use residuum_protocol::ServerMessage;
 use residuum_protocol::frames::workspace_frame;
+use residuum_rooms::{RoomEvent, RoomService};
 use residuum_workspace::watch::{LIVE_UPDATES_OFF_MESSAGE, WatchHealth, WatchSet};
 
 /// The namespace prefix of team paths in the change feed.
@@ -64,6 +65,8 @@ pub(super) struct HubWsState {
     /// The System 1 service. Each connection subscribes to its status, sends
     /// the current value after `hub_boot`, and every change after.
     pub system_one: Arc<SystemOneService>,
+    /// Meeting rooms service. Each connection subscribes to live room events.
+    pub rooms: Arc<RoomService>,
 }
 
 /// The route that upgrades to the hub WebSocket.
@@ -73,15 +76,23 @@ pub(super) fn routes(state: HubWsState) -> Router {
         .with_state(state)
 }
 
-async fn upgrade(ws: WebSocketUpgrade, State(state): State<HubWsState>) -> Response {
-    ws.on_upgrade(move |socket| serve(socket, state))
+async fn upgrade(
+    ws: WebSocketUpgrade,
+    State(state): State<HubWsState>,
+    through_artifacts_origin: Option<Extension<residuum_net::workbench::ArtifactsOrigin>>,
+) -> Response {
+    // The workbench's artifacts origin is refused `/api/hub/rooms` outright;
+    // it is denied room events here too, so a workbench page can't read a
+    // transcript over the socket.
+    let allow_room_events = through_artifacts_origin.is_none();
+    ws.on_upgrade(move |socket| serve(socket, state, allow_room_events))
 }
 
 pub(super) type Outbound = SplitSink<WebSocket, Message>;
 
 /// Serve one connection until the client leaves or the hub's event stream
 /// closes.
-async fn serve(socket: WebSocket, state: HubWsState) {
+async fn serve(socket: WebSocket, state: HubWsState, allow_room_events: bool) {
     let (mut outbound, mut inbound) = socket.split();
 
     // Subscribe before reading the list, so a change between the two reaches
@@ -89,6 +100,7 @@ async fn serve(socket: WebSocket, state: HubWsState) {
     let mut events = state.directory.subscribe();
     let mut log_entries = state.team_events.subscribe();
     let mut overviews = state.overview.subscribe();
+    let mut room_events = allow_room_events.then(|| state.rooms.subscribe_events());
     let mut team_feed = subscribe_team_feed(&state.team_bus).await;
     let mut artifacts = ArtifactEvents::subscribe(&state.team_bus).await;
     let mut sessions = SessionRelay::new(&state.agent_changes);
@@ -127,6 +139,9 @@ async fn serve(socket: WebSocket, state: HubWsState) {
             overview = overviews.recv() => {
                 forward_overview(&mut outbound, state.directory.as_ref(), overview).await
             }
+            room_event = next_room_event(&mut room_events) => {
+                forward_room_event(&mut outbound, room_event).await
+            }
             event = next_team_event(&mut team_feed) => {
                 forward_team_event(&mut outbound, &watch_set, &mut team_feed, event).await
             }
@@ -143,6 +158,7 @@ async fn serve(socket: WebSocket, state: HubWsState) {
                     &mut watch_set,
                     &mut sessions,
                     &presence,
+                    allow_room_events,
                     frame,
                 )
                 .await
@@ -174,8 +190,98 @@ async fn next_team_event(
     }
 }
 
+/// The next meeting-room event, or never when room events are suppressed on
+/// this origin.
+async fn next_room_event(
+    events: &mut Option<broadcast::Receiver<RoomEvent>>,
+) -> Result<RoomEvent, broadcast::error::RecvError> {
+    match events {
+        Some(events) => events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The hub frame for one room event. Every [`RoomEvent`] has exactly one
+/// frame, including [`RoomEvent::Error`]: a failed turn reaches the owner as
+/// `room_error` and is never written to the transcript (Bug #8).
+fn room_event_frame(event: RoomEvent) -> HubSocketFrame {
+    match event {
+        RoomEvent::Updated(room) => HubSocketFrame::RoomUpdated { room },
+        RoomEvent::Message {
+            room_id,
+            message,
+            unread_count,
+        } => HubSocketFrame::RoomMessage {
+            room_id,
+            message,
+            unread_count,
+        },
+        RoomEvent::TurnState {
+            room_id,
+            active_turn,
+            queued_seat_ids,
+            paused_at_cap,
+            window_used,
+            window_cap,
+            selector_error,
+        } => HubSocketFrame::RoomTurnState {
+            room_id,
+            active_turn,
+            queued_seat_ids,
+            paused_at_cap,
+            window_used,
+            window_cap,
+            selector_error,
+        },
+        RoomEvent::Deleted { room_id } => HubSocketFrame::RoomDeleted { room_id },
+        RoomEvent::Error {
+            room_id,
+            message,
+            details,
+            seat_id,
+        } => HubSocketFrame::RoomError {
+            room_id,
+            message,
+            details,
+            seat_id,
+        },
+    }
+}
+
+/// Forward one meeting-room event onto the hub WebSocket. A connection that
+/// fell behind is told so with `room_resync`: a skipped `room_turn_state`
+/// would otherwise leave a finished turn looking in flight until the next
+/// turn (Bear's review, Problem #7), so the client re-reads its rooms.
+pub(super) async fn forward_room_event<S: FrameSink>(
+    outbound: &mut S,
+    event: Result<RoomEvent, broadcast::error::RecvError>,
+) -> bool {
+    match event {
+        Ok(room_event) => send_frame(outbound, &room_event_frame(room_event)).await,
+        Err(broadcast::error::RecvError::Lagged(missed)) => {
+            tracing::warn!(missed, "hub websocket fell behind room events");
+            send_frame(outbound, &HubSocketFrame::RoomResync { missed }).await
+        }
+        Err(broadcast::error::RecvError::Closed) => false,
+    }
+}
+
 /// Send `frame` as a JSON text message. `false` when the client is gone.
-pub(super) async fn send_frame(outbound: &mut Outbound, frame: &impl Serialize) -> bool {
+/// Where the hub socket writes its frames: the upgraded axum connection in
+/// production, so the forwarding arms can also be driven by an in-process
+/// socket pair in tests.
+pub(super) trait FrameSink: Unpin {
+    /// Send one text frame. `false` when the client is gone.
+    async fn send_text(&mut self, text: String) -> bool;
+}
+
+impl FrameSink for Outbound {
+    async fn send_text(&mut self, text: String) -> bool {
+        self.send(Message::text(text)).await.is_ok()
+    }
+}
+
+pub(super) async fn send_frame<S: FrameSink>(outbound: &mut S, frame: &impl Serialize) -> bool {
     let text = match serde_json::to_string(frame) {
         Ok(text) => text,
         Err(e) => {
@@ -183,7 +289,7 @@ pub(super) async fn send_frame(outbound: &mut Outbound, frame: &impl Serialize) 
             return true;
         }
     };
-    outbound.send(Message::text(text)).await.is_ok()
+    outbound.send_text(text).await
 }
 
 async fn send_system_one_status(
@@ -302,6 +408,7 @@ async fn handle_client_frame(
     watch_set: &mut WatchSet,
     sessions: &mut SessionRelay,
     presence: &PresenceConnection,
+    allow_room_events: bool,
     frame: Option<Result<Message, axum::Error>>,
 ) -> bool {
     let text = match frame {
@@ -342,6 +449,23 @@ async fn handle_client_frame(
             true
         }
         HubClientMessage::SubscribeSession { agent, address } => {
+            // A workbench page is kept from meeting rooms altogether, and a
+            // room's turns run in this session: following it would stream them.
+            if !allow_room_events && residuum_rooms::is_room_session_address(&address) {
+                tracing::warn!(
+                    agent,
+                    address,
+                    "refused a workbench page's subscription to a meeting room session"
+                );
+                return send_frame(
+                    outbound,
+                    &notice_frame(
+                        "warn",
+                        "Pages opened from the workbench can't follow meeting room sessions.",
+                    ),
+                )
+                .await;
+            }
             sessions
                 .subscribe_session(outbound, directory, agent, address)
                 .await
@@ -401,6 +525,26 @@ fn parse_team_prefixes(prefixes: Vec<String>) -> Result<WatchSet, String> {
         }
     }
     WatchSet::parse(prefixes).map_err(|e| format!("Couldn't watch the team files: {e}."))
+}
+
+/// An in-process socket pair with the hub side's sink, for tests that drive
+/// the forwarding arms without an HTTP upgrade.
+#[cfg(test)]
+pub(super) struct DuplexSink(
+    pub(super)  futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+        tokio_tungstenite::tungstenite::Message,
+    >,
+);
+
+#[cfg(test)]
+impl FrameSink for DuplexSink {
+    async fn send_text(&mut self, text: String) -> bool {
+        self.0
+            .send(tokio_tungstenite::tungstenite::Message::text(text))
+            .await
+            .is_ok()
+    }
 }
 
 #[cfg(test)]

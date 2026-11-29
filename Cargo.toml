@@ -39,6 +39,7 @@ residuum-memory = { path = "crates/memory", version = "0.1.0" }
 residuum-net = { path = "crates/net", version = "0.1.0" }
 residuum-mcp = { path = "crates/mcp", version = "0.1.0" }
 residuum-a2a = { path = "crates/a2a", version = "0.1.0" }
+residuum-rooms = { path = "crates/rooms", version = "0.1.0" }
 residuum-tools = { path = "crates/tools", version = "0.1.0" }
 residuum-hub = { path = "crates/hub", version = "0.1.0" }
 residuum-gateway = { path = "crates/gateway", version = "0.1.0" }
@@ -198,6 +199,7 @@ residuum-memory = { workspace = true }
 residuum-net = { workspace = true }
 residuum-mcp = { workspace = true }
 residuum-a2a = { workspace = true }
+residuum-rooms = { workspace = true }
 residuum-tools = { workspace = true }
 residuum-skills = { workspace = true }
 residuum-tracing-service = { workspace = true }
@@ -256,6 +258,7 @@ residuum-tools = { workspace = true, features = ["test-support"] }
 residuum-proactivity = { workspace = true, features = ["test-support"] }
 residuum-checkpoints = { workspace = true, features = ["test-support"] }
 residuum-hub = { workspace = true, features = ["test-support"] }
+residuum-rooms = { workspace = true, features = ["test-support"] }
 residuum-gateway = { workspace = true, features = ["test-support"] }
 ctor = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

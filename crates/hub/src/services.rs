@@ -213,6 +213,9 @@ pub struct HubServices {
     /// The staged uploads, shared by the hub routes and every send that
     /// consumes one.
     pub uploads: UploadStore,
+    /// Multi-agent meeting room coordinator and store (`<hub_dir>/rooms`).
+    /// PR 1: local hub seats only.
+    pub rooms: Arc<residuum_rooms::RoomService>,
 }
 
 impl HubServices {
@@ -272,11 +275,35 @@ impl HubServices {
             Arc::clone(&sibling_fanout),
             remote_access.discovery_receiver(),
         );
+        let system_one = SystemOneService::new(hub.system_one.as_ref());
+        let room_store = residuum_rooms::RoomStore::open(hub_dir.join("rooms"))
+            .await
+            .map_err(|e| {
+                FatalError::Config(format!(
+                    "failed to open the room store under {}: {e}",
+                    hub_dir.display()
+                ))
+            })?;
+        let rooms = residuum_rooms::RoomService::new(room_store, Arc::clone(&system_one))
+            .await
+            .map_err(|e| {
+                FatalError::Config(format!(
+                    "failed to start the room service under {}: {e}",
+                    hub_dir.display()
+                ))
+            })?;
+        for err in rooms.load_errors() {
+            tracing::warn!(
+                room_id = %err.room_id,
+                error = %err.error,
+                "a room record could not be loaded; it is skipped"
+            );
+        }
         Ok(Self {
             root: root.to_path_buf(),
             a2a_keys: residuum_a2a::A2aKeys::new_shared(&hub_dir),
             push: PushService::new(&hub_dir, hub.push.contact.as_deref()),
-            system_one: SystemOneService::new(hub.system_one.as_ref()),
+            system_one,
             hub_dir,
             team,
             team_wiki,
@@ -296,6 +323,7 @@ impl HubServices {
             pairing,
             remote_access,
             uploads,
+            rooms,
         })
     }
 

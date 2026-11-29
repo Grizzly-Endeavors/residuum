@@ -417,5 +417,6 @@ pub fn test_spawn_context(
         messenger,
         bg_tier_active_index: crate::BackgroundTierActiveIndex::default(),
         action_outcome: None,
+        room_roster: None,
     }
 }

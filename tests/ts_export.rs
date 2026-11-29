@@ -57,6 +57,12 @@ use residuum::remote_access::status::{
     CertificateInfo, InstanceInfo, JoinProgress, JoinState, PendingJoinInfo, PinInfo,
     RemoteAccessState, RemoteAccessStatus, RemoteHosts, SiblingInfo,
 };
+use residuum::rooms::{
+    CreateRoomRequest, MarkRoomReadRequest, PatchRoomRequest, PostRoomMessageRequest,
+    RoomActiveTurn, RoomAttachment, RoomCandidatesResponse, RoomDetail, RoomDetailResponse, RoomId,
+    RoomListResponse, RoomMessage, RoomMessageKind, RoomRecord, RoomRosterCandidate,
+    RoomRoutingMode, RoomSeat, RoomSeatKind, RoomStatus, RoomSummary, RoomWindowState,
+};
 use residuum_net::workbench::ArtifactSummary;
 
 #[test]
@@ -263,6 +269,39 @@ fn export_protocol_types() {
     CleanupFailure::export_all(&cfg).unwrap();
     CleanupResult::export_all(&cfg).unwrap();
 
+    // Meeting rooms (`/api/hub/rooms/*`): `RoomListResponse` (with its
+    // `RoomSummary` items) answers `GET /api/hub/rooms`, `RoomDetailResponse`
+    // (with `RoomDetail`, its `RoomRecord` window state, `RoomMessage`s and
+    // their `RoomAttachment`s) answers `GET /api/hub/rooms/{id}`,
+    // `RoomCandidatesResponse` answers `GET /api/hub/rooms/candidates`, and
+    // the request bodies are `CreateRoomRequest`, `PatchRoomRequest`,
+    // `PostRoomMessageRequest` and `MarkRoomReadRequest`. `RoomId`,
+    // `RoomStatus`, `RoomRoutingMode`, `RoomSeatKind`, `RoomSeat` and
+    // `RoomMessageKind` ride along on the hub WebSocket's `room_*` frames
+    // (exported with `HubSocketFrame`), as does `RoomActiveTurn`. PR 1 has
+    // no minutes or capture-notes types.
+    RoomListResponse::export_all(&cfg).unwrap();
+    RoomDetailResponse::export_all(&cfg).unwrap();
+    RoomCandidatesResponse::export_all(&cfg).unwrap();
+    CreateRoomRequest::export_all(&cfg).unwrap();
+    PatchRoomRequest::export_all(&cfg).unwrap();
+    PostRoomMessageRequest::export_all(&cfg).unwrap();
+    MarkRoomReadRequest::export_all(&cfg).unwrap();
+    RoomId::export_all(&cfg).unwrap();
+    RoomStatus::export_all(&cfg).unwrap();
+    RoomRoutingMode::export_all(&cfg).unwrap();
+    RoomSeatKind::export_all(&cfg).unwrap();
+    RoomSeat::export_all(&cfg).unwrap();
+    RoomWindowState::export_all(&cfg).unwrap();
+    RoomRecord::export_all(&cfg).unwrap();
+    RoomSummary::export_all(&cfg).unwrap();
+    RoomActiveTurn::export_all(&cfg).unwrap();
+    RoomDetail::export_all(&cfg).unwrap();
+    RoomMessageKind::export_all(&cfg).unwrap();
+    RoomAttachment::export_all(&cfg).unwrap();
+    RoomMessage::export_all(&cfg).unwrap();
+    RoomRosterCandidate::export_all(&cfg).unwrap();
+
     // Verify the generated files exist
     assert!(
         std::path::Path::new(&out_dir)
@@ -294,4 +333,46 @@ fn export_protocol_types() {
             .exists(),
         "TeamsSetupPrereqs.ts should be generated"
     );
+    assert!(
+        std::path::Path::new(&out_dir)
+            .join("RoomDetailResponse.ts")
+            .exists(),
+        "RoomDetailResponse.ts should be generated"
+    );
+    for room_type in [
+        "RoomId",
+        "RoomStatus",
+        "RoomRoutingMode",
+        "RoomSeatKind",
+        "RoomSeat",
+        "RoomWindowState",
+        "RoomRecord",
+        "RoomSummary",
+        "RoomActiveTurn",
+        "RoomDetail",
+        "RoomMessageKind",
+        "RoomAttachment",
+        "RoomMessage",
+        "RoomRosterCandidate",
+        "RoomListResponse",
+        "RoomCandidatesResponse",
+        "CreateRoomRequest",
+        "PatchRoomRequest",
+        "MarkRoomReadRequest",
+        "PostRoomMessageRequest",
+        "RoomDetailResponse",
+    ] {
+        let path = std::path::Path::new(&out_dir).join(format!("{room_type}.ts"));
+        assert!(path.exists(), "{} should be generated", path.display());
+    }
+    // PR 1 has no minutes or capture-notes: nothing of the sort is exported.
+    for absent in ["RoomMinutes", "CaptureNotesRequest", "RoomMinutesResponse"] {
+        let path = std::path::Path::new(&out_dir).join(format!("{absent}.ts"));
+        assert!(
+            !path.exists(),
+            "PR 1 must not export {}: {}",
+            absent,
+            path.display()
+        );
+    }
 }

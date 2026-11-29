@@ -42,6 +42,7 @@ import { normalizeTeamWatchPrefix } from "./workspace-watch";
 import { WatchRegistry } from "./watch-registry";
 import { hubNoticeText } from "./hub-notices";
 import { hubReloadNotice } from "./reload-notices";
+import { roomsStore } from "./rooms.svelte";
 
 /** How many notices the store keeps for recall. */
 const MAX_NOTICES = 50;
@@ -139,6 +140,8 @@ export class HubStore {
     this.transport.onConnected = () => {
       // A new connection watches nothing until told.
       this.teamWatches.connected();
+      // Whatever rooms did while the socket was down comes back from the server.
+      void roomsStore.resync();
     };
     this.transport.onDisconnected = () => {
       this.teamWatches.disconnected();
@@ -394,6 +397,14 @@ export class HubStore {
         break;
       case "system_one_status":
         this.systemOne = msg.status;
+        break;
+      case "room_updated":
+      case "room_message":
+      case "room_turn_state":
+      case "room_deleted":
+      case "room_error":
+      case "room_resync":
+        roomsStore.handleFrame(msg);
         break;
       case "pong":
         // The answer to a `ping`, which the app itself never sends.

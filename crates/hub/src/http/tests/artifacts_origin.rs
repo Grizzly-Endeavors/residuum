@@ -5,6 +5,10 @@ use super::*;
 use residuum_net::workbench::ArtifactsOrigin;
 
 /// The routes a request through the artifacts origin is refused.
+/// A syntactically valid but unknown attachment id.
+const ATT: &str = "00000000000000000000000000000000";
+
+/// The routes a request through the artifacts origin is refused.
 const BLOCKED: [&str; 8] = [
     "/api/hub/shutdown",
     "/api/hub/stop-all",
@@ -175,4 +179,323 @@ async fn everything_else_is_allowed_through_the_artifacts_origin() {
             .await;
         assert_eq!(status, StatusCode::OK, "{method} {uri}");
     }
+}
+
+#[tokio::test]
+async fn room_routes_are_refused_through_the_artifacts_origin() {
+    let h = Harness::new();
+    super::rooms::scout_with(&h, Ok("Here.".to_owned()), None);
+    let created = h
+        .expect(
+            Method::POST,
+            "/api/hub/rooms",
+            Some(json!({ "name": "Private", "seat_ids": ["agent:scout"] })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let room_id = created["room"]["id"].as_str().unwrap().to_owned();
+    let room = format!("/api/hub/rooms/{room_id}");
+    let routes = [
+        (Method::GET, "/api/hub/rooms".to_owned(), StatusCode::OK),
+        (
+            Method::GET,
+            "/api/hub/rooms/candidates".to_owned(),
+            StatusCode::OK,
+        ),
+        (Method::GET, room.clone(), StatusCode::OK),
+        (
+            Method::GET,
+            format!("{room}/attachments/{ATT}"),
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+
+    // The routes are real: without the marker they answer as themselves.
+    for (method, uri, want) in &routes {
+        let status = h.status(request(method.clone(), uri)).await;
+        assert_eq!(status, *want, "{method} {uri}");
+    }
+
+    // With the marker every room route, at and below the prefix, is refused.
+    let mut refused: Vec<(Method, String)> = routes
+        .iter()
+        .map(|(m, u, _)| (m.clone(), u.clone()))
+        .collect();
+    refused.extend([
+        (Method::POST, "/api/hub/rooms".to_owned()),
+        (Method::PATCH, room.clone()),
+        (Method::DELETE, room.clone()),
+        (Method::POST, format!("{room}/attachments/{ATT}")),
+    ]);
+    for suffix in ["read", "messages", "continue", "stop", "archive", "reopen"] {
+        refused.push((Method::POST, format!("{room}/{suffix}")));
+    }
+    for (method, uri) in refused {
+        let payload = if method == Method::POST || method == Method::PATCH {
+            Body::from("{}")
+        } else {
+            Body::empty()
+        };
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(payload)
+            .unwrap();
+        let (status, body) = h.send_body(through_the_artifacts_origin(req)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed["error"].is_string(), "{method} {uri}: {parsed}");
+    }
+    // Nothing was changed by a refused request.
+    assert_eq!(
+        h.get_expect("/api/hub/rooms", StatusCode::OK).await["rooms"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+}
+
+/// An agent whose workspace holds a session transcript and an episode,
+/// with its state for the real workspace file API.
+struct WorkspaceWithTranscript {
+    _h: Harness,
+    state: crate::web::ConfigApiState,
+    sessions_dir: std::path::PathBuf,
+}
+
+impl WorkspaceWithTranscript {
+    fn new() -> Self {
+        let h = Harness::new();
+        let sessions_dir = h.root.path().join("scout").join("memory").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("run-x.json"),
+            b"[\"a meeting room turn\"]",
+        )
+        .unwrap();
+        let episodes = h.root.path().join("scout").join("memory").join("episodes");
+        std::fs::create_dir_all(&episodes).unwrap();
+        std::fs::write(episodes.join("e.json"), b"[]").unwrap();
+        let state = h.directory.config_state("scout", true);
+        Self {
+            _h: h,
+            state,
+            sessions_dir,
+        }
+    }
+
+    /// `body` as the request's JSON, or none.
+    fn json(body: Option<Value>) -> Body {
+        Body::from(
+            body.map(|b| serde_json::to_vec(&b).unwrap())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A workbench page's request to the agent's workspace file API.
+    async fn page(&self, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Self::json(body))
+            .unwrap();
+        request.extensions_mut().insert(ArtifactsOrigin);
+        send_to_agent_api(self.state.clone(), request).await
+    }
+
+    /// The same from the Residuum app.
+    async fn owner(&self, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Self::json(body))
+            .unwrap();
+        send_to_agent_api(self.state.clone(), request).await
+    }
+}
+
+/// `request` through the real agent API router (its workspace file
+/// routes) behind the real middleware.
+async fn send_to_agent_api(
+    state: crate::web::ConfigApiState,
+    request: Request<Body>,
+) -> (StatusCode, Value) {
+    use tower::ServiceExt;
+    let app: Router = crate::web::agent_repair_api_router(state).layer(axum::middleware::from_fn(
+        crate::http::artifacts_origin::refuse_blocked_artifact_calls,
+    ));
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn the_marker_survives_dispatch_into_an_agent_router() {
+    let h = Harness::new();
+    for (marked, uri_marked) in [(true, true), (false, false)] {
+        let mut req = request(Method::GET, "/api/agents/scout/artifacts-origin-probe");
+        if marked {
+            req = through_the_artifacts_origin(req);
+        }
+        let (status, body) = h.send_body(req).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["marked"], uri_marked, "{body}");
+    }
+    // A client can't add it to an agent route by header either.
+    let (status, body) = h
+        .send_body(request(
+            Method::GET,
+            "/api/agents/scout/artifacts-origin-probe",
+        ))
+        .await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (status, body["marked"].clone()),
+        (StatusCode::OK, json!(false))
+    );
+}
+
+#[tokio::test]
+async fn a_workbench_page_cannot_read_session_transcripts() {
+    let fx = WorkspaceWithTranscript::new();
+    // Every kind of read is refused; a look-alike spelling doesn't get past it.
+    for uri in [
+        "/api/workspace/file?path=memory/sessions/run-x.json",
+        "/api/workspace/raw?path=memory/sessions/run-x.json",
+        "/api/workspace/file?path=./memory/sessions/run-x.json",
+        "/api/workspace/file?path=memory//sessions/run-x.json",
+        "/api/workspace/file?path=memory/other/../sessions/run-x.json",
+    ] {
+        let (status, _) = fx.page(Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+    // The batch read answers, with the transcript among its refused files.
+    let batch = fx
+        .page(
+            Method::POST,
+            "/api/workspace/read",
+            Some(json!({ "paths": ["memory/sessions/run-x.json", "memory/episodes/e.json"] })),
+        )
+        .await;
+    assert_eq!(
+        batch.0,
+        StatusCode::OK,
+        "the batch itself answers: {}",
+        batch.1
+    );
+    let refused = batch.1.to_string();
+    assert!(refused.contains("blocked"), "{refused}");
+    assert!(
+        !refused.contains("a meeting room turn"),
+        "no transcript content reaches the page: {refused}"
+    );
+
+    // The Residuum app reads it, and a page reads everything else.
+    let owner = fx
+        .owner(
+            Method::GET,
+            "/api/workspace/file?path=memory/sessions/run-x.json",
+            None,
+        )
+        .await;
+    assert_eq!(owner.0, StatusCode::OK, "{}", owner.1);
+    assert!(
+        owner.1.to_string().contains("a meeting room turn"),
+        "{}",
+        owner.1
+    );
+    let page = fx
+        .page(
+            Method::GET,
+            "/api/workspace/file?path=memory/episodes/e.json",
+            None,
+        )
+        .await;
+    assert_eq!(
+        page.0,
+        StatusCode::OK,
+        "a workbench page reads everything else: {}",
+        page.1
+    );
+}
+
+#[tokio::test]
+async fn a_workbench_pages_listings_and_tree_leave_session_transcripts_out() {
+    let fx = WorkspaceWithTranscript::new();
+    // The directory itself is refused outright.
+    for uri in [
+        "/api/workspace/files?path=memory/sessions",
+        "/api/workspace/tree?path=memory/sessions",
+    ] {
+        let refused = fx.page(Method::GET, uri, None).await;
+        assert_eq!(refused.0, StatusCode::FORBIDDEN, "{uri}: {}", refused.1);
+    }
+    // An ancestor lists and walks, with the transcripts left out of it.
+    for uri in [
+        "/api/workspace/files?path=memory",
+        "/api/workspace/files",
+        "/api/workspace/tree?path=memory",
+        "/api/workspace/tree",
+    ] {
+        let listed = fx.page(Method::GET, uri, None).await;
+        assert_eq!(listed.0, StatusCode::OK, "{uri}: {}", listed.1);
+        assert!(
+            !listed.1.to_string().contains("run-x.json"),
+            "{uri} leaves the transcript out: {}",
+            listed.1
+        );
+    }
+    // The tree really did walk: the episode is there.
+    let tree = fx
+        .page(Method::GET, "/api/workspace/tree?path=memory", None)
+        .await;
+    assert!(tree.1.to_string().contains("e.json"), "{}", tree.1);
+}
+
+#[tokio::test]
+async fn a_workbench_page_cannot_touch_session_transcripts() {
+    let fx = WorkspaceWithTranscript::new();
+    for (method, uri, body) in [
+        (
+            Method::PUT,
+            "/api/workspace/file",
+            Some(json!({ "path": "memory/sessions/planted.json", "content": "[]" })),
+        ),
+        (
+            Method::DELETE,
+            "/api/workspace/file?path=memory/sessions/run-x.json",
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/workspace/dir",
+            Some(json!({ "path": "memory/sessions/new" })),
+        ),
+        (
+            Method::POST,
+            "/api/workspace/move",
+            Some(json!({ "from": "memory/sessions/run-x.json", "to": "memory/moved.json" })),
+        ),
+    ] {
+        let (status, reply) = fx.page(method, uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    }
+    assert!(
+        fx.sessions_dir.join("run-x.json").exists(),
+        "the transcript is still there"
+    );
+    assert!(
+        !fx.sessions_dir.join("planted.json").exists(),
+        "nothing was planted"
+    );
 }

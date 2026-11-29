@@ -43,6 +43,7 @@ describe("placeSubject", () => {
   it.each<[Place, string | null]>([
     [{ kind: "home" }, null],
     [{ ...INBOX, agent: "scout" }, "Inbox"],
+    [{ kind: "rooms", room: null, tab: "active" }, "Rooms"],
     [{ kind: "workbench", artifact: null }, "Workbench"],
     [{ kind: "shared-files" }, "Shared files"],
     [{ kind: "not-found", path: "/agent/atlas/nowhere" }, "Page not found"],

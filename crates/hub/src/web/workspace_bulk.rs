@@ -14,11 +14,11 @@ use axum::response::Json;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
-use residuum_workspace::access::is_blocked_path;
 use residuum_workspace::version::{modified_unix_ms, version_token};
 
 use super::ConfigApiState;
 use super::workspace::canonicalize_workspace_root;
+use crate::http::artifacts_origin::{WorkspaceAccess, blocked_for_this_request};
 
 /// Maximum content size embedded in a tree or batch-read entry, per file
 /// (1 MiB). Larger files still get their metadata, with `skipped`/`error`
@@ -213,6 +213,7 @@ impl RawEntry {
 
 /// Mutable state threaded through the recursive walk.
 struct WalkState<'a> {
+    access: WorkspaceAccess,
     root_relative: &'a str,
     depth_limit: Option<u32>,
     globs: Option<&'a CompiledGlobs>,
@@ -274,7 +275,7 @@ fn walk_dir(
             format!("{rel_sub}/{name}")
         };
         let workspace_relative = state.workspace_relative(&sub_path);
-        if is_blocked_path(&workspace_relative) {
+        if state.access.is_blocked(&workspace_relative) {
             continue;
         }
 
@@ -455,6 +456,8 @@ fn walk_team_mount(team_root: &Path, state: &mut WalkState<'_>) -> anyhow::Resul
 
 /// Walk the directory at `root_disk` (workspace-relative path
 /// `root_relative`) and build the tree response.
+/// `access` is the request's rules, captured by the caller: this runs off
+/// the request's task, where they can't be looked up.
 fn build_tree(
     root_disk: &Path,
     root_relative: &str,
@@ -462,8 +465,10 @@ fn build_tree(
     depth_limit: Option<u32>,
     globs: Option<&CompiledGlobs>,
     content_requested: bool,
+    access: WorkspaceAccess,
 ) -> anyhow::Result<TreeResponse> {
     let mut state = WalkState {
+        access,
         root_relative,
         depth_limit,
         globs,
@@ -508,7 +513,7 @@ pub(super) async fn api_workspace_tree(
 ) -> Result<Json<TreeResponse>, (StatusCode, String)> {
     let params = parse_tree_query(raw_query.as_deref())?;
 
-    if is_blocked_path(&params.path) {
+    if blocked_for_this_request(&params.path) {
         return Err((
             StatusCode::FORBIDDEN,
             "access to this path is blocked".to_string(),
@@ -538,6 +543,7 @@ pub(super) async fn api_workspace_tree(
     }
 
     let globs = compile_globs(&params.glob)?;
+    let access = WorkspaceAccess::for_this_request();
 
     let root_relative = params.path.clone();
     let response = residuum_core::util::spawn_blocking_in_span(move || {
@@ -548,6 +554,7 @@ pub(super) async fn api_workspace_tree(
             params.depth,
             globs.as_ref(),
             params.content,
+            access,
         )
     })
     .await
@@ -653,8 +660,9 @@ fn classify_batch_path(
     canonical_root: &Path,
     relative: &str,
     label: &str,
+    access: WorkspaceAccess,
 ) -> BatchFileResult {
-    if is_blocked_path(label) {
+    if access.is_blocked(label) {
         return BatchFileResult::structural_error(label.to_string(), "blocked");
     }
 
@@ -717,7 +725,13 @@ fn resolve_and_read_one(
     label: &str,
     used_bytes: &mut usize,
 ) -> BatchFileResult {
-    let mut result = classify_batch_path(root.dir, root.canonical, root.relative(label), label);
+    let mut result = classify_batch_path(
+        root.dir,
+        root.canonical,
+        root.relative(label),
+        label,
+        root.access,
+    );
 
     if result.content.is_some() {
         let with_content_len = json_len(&result);
@@ -735,6 +749,8 @@ fn resolve_and_read_one(
 struct BatchRoot<'a> {
     dir: &'a Path,
     canonical: &'a Path,
+    /// The request's rules, captured before the read left the request's task.
+    access: WorkspaceAccess,
     /// Whether the paths it serves carry a `team/` prefix to strip.
     is_team: bool,
 }
@@ -754,10 +770,13 @@ impl BatchRoot<'_> {
 
 /// Read every path in `paths`, in order, within the shared response budget.
 /// `team_root` is the team directory, when `team/...` paths address it.
+/// `access` is the request's rules, captured by the caller: this runs off
+/// the request's task, where they can't be looked up.
 fn batch_read(
     workspace_dir: &Path,
     team_root: Option<&Path>,
     paths: &[String],
+    access: WorkspaceAccess,
 ) -> (Vec<BatchFileResult>, bool) {
     let canonical_root = match std::fs::canonicalize(workspace_dir) {
         Ok(p) => p,
@@ -799,6 +818,7 @@ fn batch_read(
                     &BatchRoot {
                         dir,
                         canonical,
+                        access,
                         is_team: true,
                     },
                     label,
@@ -811,6 +831,7 @@ fn batch_read(
                 &BatchRoot {
                     dir: workspace_dir,
                     canonical: &canonical_root,
+                    access,
                     is_team: false,
                 },
                 label,
@@ -844,8 +865,9 @@ pub(super) async fn api_workspace_read(
 ) -> Result<Json<BatchReadResponse>, (StatusCode, String)> {
     let workspace_dir = state.workspace_dir.clone();
     let team_root = state.team_mount();
+    let access = WorkspaceAccess::for_this_request();
     let (files, content_truncated) = residuum_core::util::spawn_blocking_in_span(move || {
-        batch_read(&workspace_dir, team_root.as_deref(), &req.paths)
+        batch_read(&workspace_dir, team_root.as_deref(), &req.paths, access)
     })
     .await
     .map_err(|e| {
@@ -899,6 +921,7 @@ mod tests {
             params.depth,
             globs.as_ref(),
             params.content,
+            WorkspaceAccess::for_this_request(),
         )
         .unwrap()
     }

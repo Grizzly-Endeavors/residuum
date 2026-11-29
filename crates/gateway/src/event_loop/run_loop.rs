@@ -140,6 +140,20 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
         .await;
     // From here teammates can message this agent, until it stops.
     team_router.register(&runtime.name, team_messenger);
+    // And from here rooms can seat it. The watch channel the spawn listener
+    // reads is the same one config reloads push to, so the participant's
+    // archive flush always uses the current `SpawnContext`.
+    register_room_participant(
+        &runtime,
+        crate::rooms::GatewayRoomParticipant::new(
+            Arc::clone(&runtime.agent_messenger),
+            Arc::clone(&runtime.session_registry),
+            runtime.bus_handle.clone(),
+            runtime.spawn_context_tx.subscribe(),
+            Arc::clone(&runtime.services.rooms),
+            runtime.tz,
+        ),
+    );
     Ok(StartedAgent {
         control,
         // `run_agent_loop`'s state (the accumulated select! branches' locals)
@@ -147,6 +161,31 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
         // the heap, so the task the host runs it in stays small.
         event_loop: Box::pin(run_agent_loop(runtime)),
     })
+}
+
+/// Seat the running agent in the hub's rooms under its display name and
+/// role, until `graceful_shutdown` unregisters it.
+fn register_room_participant(
+    runtime: &AgentRuntime,
+    participant: crate::rooms::GatewayRoomParticipant,
+) {
+    let summary = runtime
+        .services
+        .directory
+        .get()
+        .and_then(|dir| dir.summary(&runtime.name).ok());
+    let display_name = summary
+        .as_ref()
+        .map_or_else(|| runtime.name.clone(), |s| s.display_name.clone());
+    runtime
+        .services
+        .rooms
+        .register_local_agent(residuum_rooms::LocalRoomAgentInfo {
+            name: runtime.name.clone(),
+            display_name,
+            role: summary.and_then(|s| s.role),
+            participant: Arc::new(participant),
+        });
 }
 
 /// Wrap `router` so every request it handles runs inside the agent's root
@@ -964,6 +1003,10 @@ async fn graceful_shutdown(rt: &mut AgentRuntime) {
     // First, so a stopping agent takes no more teammate messages while its
     // sessions wind down.
     rt.services.team_router.unregister(&rt.name);
+    // Before the sessions drain below, so no room can start a new seat turn
+    // in an agent that is stopping. The host unregisters again when the slot
+    // clears; both are idempotent.
+    rt.services.rooms.unregister_local_agent(&rt.name);
     // Messages still waiting for their turn, plus anything already published
     // to the bus but not yet read by the select loop below, get none now;
     // keep them in history so they are not lost even though their senders

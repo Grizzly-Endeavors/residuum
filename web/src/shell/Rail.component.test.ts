@@ -5,9 +5,10 @@ import { render, screen, stubWebSocket } from "../test/component";
 import { activityFrame, snapshot } from "../test/hub-frames";
 import { actionRegistry } from "../lib/action-registry.svelte";
 import { hub } from "../lib/hub.svelte";
+import { roomsStore } from "../lib/rooms.svelte";
 import { router } from "../lib/router.svelte";
 import { HOME, locationAt } from "../lib/routes";
-import type { AgentSummary } from "../lib/hub-types";
+import type { AgentSummary, RoomSummary } from "../lib/hub-types";
 import { RailAccordion } from "./accordion.svelte";
 import { registerAppActions } from "./app-actions.svelte";
 import Rail from "./Rail.svelte";
@@ -51,8 +52,29 @@ const row = (name: RegExp | string): HTMLElement =>
 const caret = (agentName: string): HTMLElement =>
   screen.getByRole("button", { name: `${agentName} places` });
 
+function roomSummary(id: string, overrides: Partial<RoomSummary> = {}): RoomSummary {
+  return {
+    id,
+    name: "Architecture Sync",
+    topic: null,
+    status: "active",
+    routing_mode: "mentions_only",
+    created_at: "2026-11-14T10:00:00Z",
+    updated_at: "2026-11-14T10:05:00Z",
+    archived_at: null,
+    roster: [],
+    last_seq: 3,
+    unread_count: 0,
+    paused_at_cap: false,
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
   stubWebSocket();
+  roomsStore.rooms = [];
+  roomsStore.currentRoom = null;
+  roomsStore.setViewingRoom(null);
   hub.handleFrame(
     snapshot([agent("atlas"), agent("brittle", { state: "failed" }), agent("scout")], {
       activity: { scout: { busy: true, busy_since: null, unread: 4 } },
@@ -282,5 +304,48 @@ describe("Rail", () => {
       expect(shell.openFeedback).toHaveBeenCalledWith("bug");
     });
     unregister();
+  });
+
+  it("renders Rooms under Team before Workbench, highlights it on /team/rooms/*, and badges unread agent messages", async () => {
+    roomsStore.rooms = [
+      roomSummary("room_01jcv8k9m2p4q7", { name: "Architecture Sync", unread_count: 2 }),
+      roomSummary("room_01jcv8k9m2p4q8", { name: "Daily Standup", unread_count: 5 }),
+      roomSummary("room_01jcv8k9m2p4q9", {
+        name: "Old Retro",
+        status: "archived",
+        archived_at: "2026-11-14T09:00:00Z",
+        unread_count: 7,
+      }),
+    ];
+
+    render(Rail, { accordion: new RailAccordion(), actions: actions() });
+
+    const teamList = screen.getByRole("list", { name: "Team" });
+    const teamLinks = [...teamList.querySelectorAll<HTMLAnchorElement>(":scope > li > a.rail-row")];
+    expect(teamLinks.map((el) => el.getAttribute("href"))).toEqual([
+      "/team/rooms",
+      "/team/workbench",
+      "/team/files",
+    ]);
+    // PR 1 has no pinned rooms: the Team list holds one row per place and nothing nested.
+    expect(teamList.querySelectorAll("ul")).toHaveLength(0);
+
+    const roomsLink = screen.getByRole("link", { name: /Rooms/ });
+    expect(roomsLink).toHaveAttribute("href", "/team/rooms");
+    // Active rooms' unread agent messages add up; an archived room's don't count.
+    expect(roomsLink).toHaveTextContent("7");
+    expect(roomsLink).toHaveAccessibleName(/7 unread/);
+
+    await router.replacePlace({ kind: "rooms", room: null, tab: "active" });
+    await tick();
+    expect(roomsLink).toHaveAttribute("aria-current", "page");
+
+    await router.replacePlace({ kind: "rooms", room: null, tab: "archived" });
+    await tick();
+    expect(roomsLink).toHaveAttribute("aria-current", "page");
+
+    await router.replacePlace({ kind: "rooms", room: "room_01jcv8k9m2p4q7", tab: "active" });
+    await tick();
+    expect(roomsLink).toHaveAttribute("aria-current", "page");
   });
 });

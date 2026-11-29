@@ -4,7 +4,7 @@ One Residuum process, the **hub**, hosts every agent under `~/.residuum/`. The h
 
 | Hub (one per process) | Agent (one per agent) |
 |---|---|
-| HTTP server, relay tunnel, A2A listener, workbench server | Message bus, event loop, and the agent itself |
+| HTTP server, relay tunnel, A2A listener, workbench server, meeting rooms | Message bus, event loop, and the agent itself |
 | Tracing, log level, updater, auto error reports | Memory, sessions, messenger, pulses, subconscious |
 | Secrets and the agent-key and A2A-key stores | Discord, Telegram, Teams and webhook adapters |
 | Team write coordinator, team wiki index, shared checkpoint repositories, team router | MCP servers, skills, workspace watcher |
@@ -65,6 +65,7 @@ The `autostart` and `a2a_visibility` an agent's summary reports come from the la
 - **Team change feed**: one watcher over the team directory, publishing `team/...` paths on its own bus. The hub WebSocket, every agent's `/ws` (for clients that watch `team/...` prefixes), and every agent's artifact reload watcher read it, so a change to a team file is watched once however many agents run. The hub also watches the team workbench from this feed itself, with no agent involved, and publishes an event for every artifact added, changed or removed, which the hub WebSocket sends as `artifact_updated` and `artifact_removed` (see [Live reload](workbench.md#live-reload)). Each agent also has a feed over its own directory.
 - **Relay agent list**: the hub keeps the relay's copy of its agent list current from the hub bus (created, deleted, state and visibility changes), so each agent is reachable at `https://{slug}.{user}.{base}/a2a/{agent}` while it runs. See [Cloud tunnel](cloud-tunnel.md#agents-on-the-relay).
 - **Sibling discovery**: one per hub, fanned out to every running agent's A2A client. See [A2A](a2a.md#siblings).
+- **Rooms**: one per hub. Room state and transcripts live under `hub/rooms/`; each running agent speaks in a room from an `external-room-<room_id>` session of its own. See [Rooms](rooms.md).
 
 ## Hub config reloads
 
@@ -193,6 +194,7 @@ A `residuum logs` run without `--watch` that was given `--module`, `--level` or 
 - `residuum_notify`: `notify`, so `RUST_LOG=residuum_notify=trace` for the notification router and its channels.
 - `residuum_background`: `background`, so `RUST_LOG=residuum_background=trace` for agent sessions, or `RUST_LOG=residuum_background::team=trace` for the team router (its lines show as `background::team::router`).
 - `residuum_a2a`: `a2a` and `diagnostics_dispatch`, so `RUST_LOG=residuum_a2a=trace` for the A2A listener and the outbound client, or `RUST_LOG=residuum_a2a::client=trace` for the outbound client alone.
+- `residuum_rooms`: `service`, `store`, `participants`, `selector`, `agent_view` and `mentions`, so `RUST_LOG=residuum_rooms=trace` for meeting-room lifecycle, turn-taking and store persistence.
 - `residuum_tools`: `tools`, the agent-invoked tools, their registration and the session tool factory, so `RUST_LOG=residuum_tools=trace`.
 - `residuum_interfaces`: `interfaces`, the Discord, Telegram and Teams adapters, the webhook table and the Teams app setup, so `RUST_LOG=residuum_interfaces=trace`, or `RUST_LOG=residuum_interfaces::teams=trace` for the Teams adapter and its setup job.
 - `residuum_proactivity`: `pulse` and `actions`, so `RUST_LOG=residuum_proactivity=trace`, or `RUST_LOG=residuum_proactivity::pulse=trace` for the pulse scheduler.

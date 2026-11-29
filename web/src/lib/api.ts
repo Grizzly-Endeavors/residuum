@@ -53,6 +53,7 @@ import type {
   AgentListResponse,
   AgentSummary,
   CreateAgentRequest,
+  CreateRoomRequest,
   DeleteOutcome,
   DeletedAgent,
   DeletedAgentListResponse,
@@ -65,9 +66,16 @@ import type {
   MailThread,
   MailThreadPage,
   OverviewResponse,
+  PatchRoomRequest,
+  PostRoomMessageRequest,
   PushDevice,
   PushPreferencesPatch,
   PushTestResult,
+  RoomCandidatesResponse,
+  RoomDetail,
+  RoomDetailResponse,
+  RoomListResponse,
+  RoomMessage,
   TeamEventPage,
   WebPushSubscription,
   WorkspaceScope,
@@ -1535,6 +1543,117 @@ export async function uploadFile(
     headers: { "Content-Type": file.type || "application/octet-stream" },
     body: file,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+}
+
+// ── Meeting rooms ───────────────────────────────────────────────────
+//
+// The hub's `/api/hub/rooms*` routes. Every body is JSON; attachments go up
+// separately through `uploadFile` and ride on a post as `upload_ids`.
+
+function roomPath(id: string, action?: string): string {
+  const path = `/rooms/${encodeURIComponent(id)}`;
+  return hubPath(action === undefined ? path : `${path}/${action}`);
+}
+
+/** Every room, active and archived, newest update first. */
+export async function fetchRooms(): Promise<RoomListResponse> {
+  return apiFetch<RoomListResponse>(hubPath("/rooms"));
+}
+
+/** The running local agents a new room or roster change can seat. */
+export async function fetchRoomCandidates(): Promise<RoomCandidatesResponse> {
+  return apiFetch<RoomCandidatesResponse>(hubPath("/rooms/candidates"));
+}
+
+/** A room's detail and the newest `limit` transcript messages, or those before `before_seq`. */
+export async function fetchRoom(
+  id: string,
+  query: { limit?: number; before_seq?: number } = {},
+): Promise<RoomDetailResponse> {
+  return apiFetch<RoomDetailResponse>(`${roomPath(id)}${queryString(query)}`);
+}
+
+/** Create a room; the hub answers `201` with its detail. */
+export async function createRoom(request: CreateRoomRequest): Promise<RoomDetailResponse> {
+  return apiFetch<RoomDetailResponse>(hubPath("/rooms"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+}
+
+/** Rename, retopic, reroute, or change the roster. */
+export async function patchRoom(id: string, request: PatchRoomRequest): Promise<RoomDetail> {
+  return apiFetch<RoomDetail>(roomPath(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+}
+
+/**
+ * Post the owner's message. The hub stores it and answers `202` with the
+ * stored message; the seats' replies arrive as `room_message` frames.
+ */
+export async function postRoomMessage(
+  id: string,
+  request: PostRoomMessageRequest,
+): Promise<RoomMessage> {
+  return apiFetch<RoomMessage>(roomPath(id, "messages"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+}
+
+/** Stop the seat turn running now; the hub answers with the room's detail. */
+export async function stopRoom(id: string): Promise<RoomDetail> {
+  return apiFetch<RoomDetail>(roomPath(id, "stop"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+}
+
+/** Open another turn window in a room paused at its cap; `202` with the room's detail. */
+export async function continueRoom(id: string): Promise<RoomDetail> {
+  return apiFetch<RoomDetail>(roomPath(id, "continue"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+}
+
+/** Archive a room; its detail and transcript come back, and posting is refused until reopened. */
+export async function archiveRoom(id: string): Promise<RoomDetailResponse> {
+  return apiFetch<RoomDetailResponse>(roomPath(id, "archive"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+}
+
+/** Reopen an archived room. */
+export async function reopenRoom(id: string): Promise<RoomDetail> {
+  return apiFetch<RoomDetail>(roomPath(id, "reopen"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+}
+
+/** Delete a room, its transcript, and its attachments. */
+export async function deleteRoom(id: string): Promise<void> {
+  await apiFetchText(roomPath(id), { method: "DELETE" });
+}
+
+/** Mark the owner has read through `seq`. */
+export async function markRoomRead(id: string, seq: number): Promise<void> {
+  await apiFetchText(roomPath(id, "read"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ seq }),
   });
 }
 

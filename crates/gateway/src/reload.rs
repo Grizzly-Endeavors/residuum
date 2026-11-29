@@ -708,6 +708,7 @@ fn build_spawn_context(
         auto_mode: Some(Arc::clone(&rt.auto_mode)),
         // The same mailboxes main's tools were given at startup.
         mailboxes: rt.tool_injections.mailboxes.clone(),
+        room_view: Some(rt.services.rooms.agent_view(&new_cfg.agent_name)),
     });
 
     Arc::new(SpawnContext {
@@ -741,6 +742,8 @@ fn build_spawn_context(
         messenger: Arc::clone(&rt.agent_messenger),
         bg_tier_active_index: residuum_background::BackgroundTierActiveIndex::default(),
         action_outcome: Some(crate::actions::action_outcome_sink(&rt.action_store)),
+        // The rebuilt roster view every session fork carries from now on.
+        room_roster: Some(Arc::new(rt.services.rooms.agent_view(&new_cfg.agent_name))),
     })
 }
 

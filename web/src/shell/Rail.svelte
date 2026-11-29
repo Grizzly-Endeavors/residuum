@@ -5,6 +5,7 @@
   import { Icon, type IconName } from "../lib/icons";
   import { hub } from "../lib/hub.svelte";
   import { overview } from "../lib/overview.svelte";
+  import { roomsStore } from "../lib/rooms.svelte";
   import { router } from "../lib/router.svelte";
   import { runningCount } from "../lib/running-count";
   import {
@@ -49,17 +50,22 @@
   let { accordion, actions, onclose }: Props = $props();
 
   const uid = $props.id();
+  const ROOMS: Place = { kind: "rooms", room: null, tab: "active" };
   const WORKBENCH: Place = { kind: "workbench", artifact: null };
   const SHARED_FILES: Place = { kind: "shared-files" };
   const ROW_KEYS = new Set(["ArrowDown", "ArrowUp", "Home", "End"]);
 
   const place = $derived(router.place);
   const homeCount = $derived(overview.needsYou.count);
+  /** Agent messages unread across every active room. */
+  const roomsUnread = $derived(roomsStore.unreadTotal);
   const helpActions = $derived(actionRegistry.all.filter((action) => action.group === HELP_GROUP));
 
-  /** The Inbox and the Workbench stay current whatever filter or artifact they show. */
+  /** The Inbox, Rooms, and the Workbench stay current whatever filter, room, or artifact they show. */
   function isCurrent(target: Place): boolean {
-    if (target.kind === "inbox" || target.kind === "workbench") return place.kind === target.kind;
+    if (target.kind === "inbox" || target.kind === "workbench" || target.kind === "rooms") {
+      return place.kind === target.kind;
+    }
     return placesEqual(place, target);
   }
 
@@ -232,6 +238,7 @@
 
     <div class="rail-heading"><span id="{uid}-team">Team</span></div>
     <ul class="rail-list" aria-labelledby="{uid}-team">
+      {@render placeRow(ROOMS, "Rooms", "users", roomsUnread, "unread")}
       {@render placeRow(WORKBENCH, "Workbench", "grid")}
       {@render placeRow(SHARED_FILES, "Shared files", "folder")}
     </ul>

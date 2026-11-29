@@ -44,6 +44,12 @@ describe("places", () => {
     ["/agent/scout/activity", { kind: "activity", agent: "scout" }],
     ["/agent/scout/schedule", { kind: "schedule", agent: "scout" }],
     ["/agent/scout/files", { kind: "files", agent: "scout" }],
+    ["/team/rooms", { kind: "rooms", room: null, tab: "active" }],
+    ["/team/rooms?tab=archived", { kind: "rooms", room: null, tab: "archived" }],
+    [
+      "/team/rooms/room_01jcv8k9m2p4q7",
+      { kind: "rooms", room: "room_01jcv8k9m2p4q7", tab: "active" },
+    ],
     ["/team/workbench", { kind: "workbench", artifact: null }],
     ["/team/workbench/tip-splitter", { kind: "workbench", artifact: "tip-splitter" }],
     ["/team/files", { kind: "shared-files" }],
@@ -65,6 +71,7 @@ describe("places", () => {
     expect(viewedAgentOf({ kind: "files", agent: "atlas" })).toBe("atlas");
     expect(viewedAgentOf(HOME)).toBeNull();
     expect(viewedAgentOf({ kind: "workbench", artifact: null })).toBeNull();
+    expect(viewedAgentOf({ kind: "rooms", room: null, tab: "active" })).toBeNull();
     expect(viewedAgentOf({ kind: "shared-files" })).toBeNull();
     expect(viewedAgentOf({ ...INBOX, agent: "scout" })).toBeNull();
   });
@@ -88,6 +95,7 @@ describe("unknown routes", () => {
     "/agent/scout/files/extra",
     "/team/nowhere",
     "/team/files/extra",
+    "/team/rooms/a/b",
     "/team/workbench/a/b",
     "/notes.txt",
     "/%E0%A4%A",
@@ -107,8 +115,11 @@ describe("unknown routes", () => {
     expect(viewedAgentOf({ kind: "not-found", path: "/agent/x/y" })).toBeNull();
   });
 
-  it("corrects a malformed artifact name to the list", () => {
+  it("corrects a malformed artifact name or room id to its list", () => {
     expect(where("/team/workbench/Bad_Name")).toBe("/team/workbench");
+    expect(where("/team/rooms/Bad_Id")).toBe("/team/rooms");
+    expect(where("/team/rooms?tab=active")).toBe("/team/rooms");
+    expect(where("/team/rooms?tab=other")).toBe("/team/rooms");
   });
 
   it("accepts the artifact-name rule's limits", () => {
@@ -414,6 +425,16 @@ describe("the panel parameter", () => {
       true,
     );
     expect(panelAllowed({ kind: "shared-files" }, { kind: "size" })).toBe(false);
+    // PR 1 rooms have no minutes file and no agent, so no panel shows there.
+    expect(
+      panelAllowed(
+        { kind: "rooms", room: "room_01jcv8k9m2p4q7", tab: "active" },
+        { kind: "file", path: "x.md", agent: null },
+      ),
+    ).toBe(false);
+    expect(panelAllowed({ kind: "rooms", room: null, tab: "active" }, { kind: "size" })).toBe(
+      false,
+    );
   });
 
   it("shows a file that names its agent on the Inbox, and one that doesn't only where it has a tree", () => {
@@ -800,6 +821,12 @@ describe("formatting", () => {
       panel: { kind: "file", path: "x.md", agent: null },
       settings: null,
     },
+    {
+      place: { kind: "rooms", room: "room_01jcv8k9m2p4q7", tab: "active" },
+      panel: null,
+      settings: null,
+    },
+    locationAt({ kind: "rooms", room: null, tab: "archived" }),
   ];
 
   it.each(locations.map((location) => [formatLocation(location), location] as const))(

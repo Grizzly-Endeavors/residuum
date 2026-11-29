@@ -1683,6 +1683,7 @@ mod tests {
             messenger,
             bg_tier_active_index: crate::spawn_context::BackgroundTierActiveIndex::default(),
             action_outcome,
+            room_roster: None,
         })
     }
 
@@ -2322,6 +2323,7 @@ mod tests {
             messenger: Arc::clone(&initial_ctx.messenger),
             bg_tier_active_index: crate::spawn_context::BackgroundTierActiveIndex::default(),
             action_outcome: None,
+            room_roster: None,
         });
         ctx_tx.send_replace(reloaded_ctx);
 

@@ -850,6 +850,79 @@ describe("HubStore deleted agents", () => {
     expect(hub.notices[0]?.message).toBe("scout restored nova.");
   });
 
+  it("resyncs rooms when the socket connects and hands room frames to roomsStore", async () => {
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/hub/rooms") {
+        return Promise.resolve(
+          jsonResponse({
+            rooms: [
+              {
+                id: "room_01jcv8k9m2p4q7",
+                name: "Architecture Sync",
+                topic: null,
+                status: "active",
+                routing_mode: "mentions_only",
+                created_at: "2026-11-14T10:00:00Z",
+                updated_at: "2026-11-14T10:05:00Z",
+                archived_at: null,
+                roster: [],
+                last_seq: 1,
+                unread_count: 0,
+                paused_at_cap: false,
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ agents: [] }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { roomsStore } = await import("./rooms.svelte");
+    roomsStore.rooms = [];
+    roomsStore.setViewingRoom(null);
+    const hub = new HubStore();
+    hub.connect();
+    FakeWebSocket.last.simulateOpen();
+
+    await waitFor(() => {
+      expect(roomsStore.rooms.map((r) => r.id)).toEqual(["room_01jcv8k9m2p4q7"]);
+    });
+    expect(fetchMock.mock.calls.some(([url]) => url === "/api/hub/rooms")).toBe(true);
+
+    // Every room frame is routed to the store; nothing throws on the ones it ignores.
+    hub.handleFrame({
+      type: "room_message",
+      room_id: "room_01jcv8k9m2p4q7",
+      message: {
+        seq: 2,
+        id: "rmsg_01jcv8m1000002",
+        room_id: "room_01jcv8k9m2p4q7",
+        kind: "agent",
+        seat_id: "agent:scout",
+        author_name: "Scout",
+        seat_kind: "local",
+        content: "here",
+        attachments: [],
+        timestamp: "2026-11-14T10:06:00Z",
+      },
+      unread_count: 1,
+    });
+    expect(roomsStore.rooms[0]?.unread_count).toBe(1);
+    hub.handleFrame({ type: "room_resync", missed: 2 });
+    hub.handleFrame({
+      type: "room_error",
+      room_id: "room_01jcv8k9m2p4q7",
+      message: "nope",
+      details: "because",
+      seat_id: null,
+    });
+    expect(roomsStore.errors["room_01jcv8k9m2p4q7"]?.message).toBe("nope");
+    hub.handleFrame({ type: "room_deleted", room_id: "room_01jcv8k9m2p4q7" });
+    expect(roomsStore.rooms).toEqual([]);
+    hub.disconnect();
+  });
+
   it("never lists an agent that was created again under a deleted name", () => {
     const hub = new HubStore();
     hub.deleted = [gone("nova")];

@@ -46,7 +46,12 @@ pub(super) async fn ws_handler(
     // `handle_connection`).
     let watch_only = query.watch_only.as_deref() == Some("true");
     let counts_as_client = through_artifacts_origin.is_none() && !watch_only;
-    ws.on_upgrade(move |socket| handle_connection(socket, state, counts_as_client).instrument(span))
+    // A workbench page's socket never hears from, or talks to, a meeting
+    // room's session (see `shown_frame` and `refused_room_session_command`).
+    let hide_room_sessions = through_artifacts_origin.is_some();
+    ws.on_upgrade(move |socket| {
+        handle_connection(socket, state, counts_as_client, hide_room_sessions).instrument(span)
+    })
 }
 
 /// Handle a single WebSocket connection.
@@ -65,8 +70,15 @@ pub(super) async fn ws_handler(
 /// `counts_as_client` is false for a connection opened through the artifacts
 /// origin or with `watch_only=true`: it neither resets the agent's unread
 /// count nor counts as someone being connected. Subscriptions and watches
-/// work the same either way.
-async fn handle_connection(socket: WebSocket, state: GatewayState, counts_as_client: bool) {
+/// work the same either way. `hide_room_sessions` is set for the artifacts
+/// origin: such a connection gets no frame about a meeting room's session,
+/// and its session commands naming one are refused.
+async fn handle_connection(
+    socket: WebSocket,
+    state: GatewayState,
+    counts_as_client: bool,
+    hide_room_sessions: bool,
+) {
     // While a client connection is open the agent's unread count stays at
     // zero: a client is there to show new messages.
     let _client = counts_as_client.then(|| state.activity.client_connected());
@@ -77,7 +89,7 @@ async fn handle_connection(socket: WebSocket, state: GatewayState, counts_as_cli
     let (watch_set_tx, watch_set_rx) = tokio::sync::watch::channel(WatchSet::default());
 
     // Subscribe to typed bus topics for this connection
-    let mut subs = match WsSubscribers::new(
+    let Ok(mut subs) = WsSubscribers::new(
         &state.bus_handle,
         &state.team_feed.bus,
         EndpointName::from(WEB_UI_ENDPOINT),
@@ -86,12 +98,10 @@ async fn handle_connection(socket: WebSocket, state: GatewayState, counts_as_cli
         &state.turn_journal,
     )
     .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to subscribe to bus topics for ws connection");
-            return;
-        }
+    .inspect_err(
+        |e| tracing::warn!(error = %e, "failed to subscribe to bus topics for ws connection"),
+    ) else {
+        return;
     };
 
     let resync = subs.resync_requests();
@@ -138,7 +148,8 @@ async fn handle_connection(socket: WebSocket, state: GatewayState, counts_as_cli
                 }
             };
 
-            let Some(msg) = msg.and_then(|m| shown_frame(m, verbose_fwd.load(Ordering::Relaxed)))
+            let verbose_now = verbose_fwd.load(Ordering::Relaxed);
+            let Some(msg) = msg.and_then(|m| shown_frame(m, verbose_now, hide_room_sessions))
             else {
                 continue;
             };
@@ -185,6 +196,7 @@ async fn handle_connection(socket: WebSocket, state: GatewayState, counts_as_cli
             verbose: &verbose,
             watch_set: &watch_set_tx,
             resync: &resync,
+            hide_room_sessions,
         };
         if !handle_client_message(client_msg, &state, &channels).await {
             break;
@@ -250,6 +262,9 @@ struct ConnectionChannels<'a> {
     watch_set: &'a tokio::sync::watch::Sender<WatchSet>,
     /// Asks the forwarding task for a `turn_snapshot` frame.
     resync: &'a mpsc::UnboundedSender<()>,
+    /// Set for a workbench page's connection: its session commands naming a
+    /// meeting room's session are refused.
+    hide_room_sessions: bool,
 }
 
 /// Dispatch a single client message. Returns `false` to break the read loop.
@@ -267,6 +282,7 @@ async fn handle_client_message(
         verbose,
         watch_set,
         resync,
+        ..
     } = *channels;
     match msg {
         ClientMessage::SendMessage {
@@ -420,12 +436,12 @@ async fn handle_client_message(
                     message_id,
                 },
                 state,
-                local_tx,
+                channels,
             )
             .await;
         }
         ClientMessage::SessionStop { id, address } => {
-            handle_session_command(SessionCommand::Stop { id, address }, state, local_tx).await;
+            handle_session_command(SessionCommand::Stop { id, address }, state, channels).await;
         }
         ClientMessage::InboxAdd { body } => {
             tracing::info!("inbox add requested by client");
@@ -642,9 +658,81 @@ async fn withdraw_queued(
     }
 }
 
-/// `msg` as a connection gets it: a connection that isn't verbose gets no
-/// tool frames, neither on their own nor inside a `turn_snapshot`.
-fn shown_frame(mut msg: ServerMessage, verbose: bool) -> Option<ServerMessage> {
+/// The address a session *event* frame is about: what a session published
+/// as it ran. The replies to a connection's own session commands
+/// (`SessionMessageDelivered`, `SessionStopRequested`,
+/// `SessionCommandFailed`) are not events and answer `None`, so a refusal
+/// sent to a connection reaches it. Exhaustive on purpose: a session frame
+/// added later must be sorted here before it can reach a connection.
+fn session_event_frame_address(msg: &ServerMessage) -> Option<&str> {
+    match msg {
+        ServerMessage::SessionStarted { session } => session.address.as_str().into(),
+        ServerMessage::SessionOutboundA2aTask { task } => task.sender_address.as_str().into(),
+        ServerMessage::SessionStateChanged { address, .. }
+        | ServerMessage::SessionCompleted { address, .. }
+        | ServerMessage::SessionMemoryMerged { address, .. }
+        | ServerMessage::SessionStartFailed { address, .. }
+        | ServerMessage::SessionTurnStarted { address, .. }
+        | ServerMessage::SessionTurnEnded { address, .. }
+        | ServerMessage::SessionUserMessage { address, .. }
+        | ServerMessage::SessionToolCall { address, .. }
+        | ServerMessage::SessionToolResult { address, .. }
+        | ServerMessage::SessionTurnUsage { address, .. }
+        | ServerMessage::SessionBroadcastResponse { address, .. }
+        | ServerMessage::SessionResponse { address, .. }
+        | ServerMessage::SessionError { address, .. } => Some(address),
+        // A connection's own command replies, about whatever it asked.
+        ServerMessage::SessionMessageDelivered { .. }
+        | ServerMessage::SessionStopRequested { .. }
+        | ServerMessage::SessionCommandFailed { .. }
+        // Everything that isn't about a session.
+        | ServerMessage::Pong
+        | ServerMessage::Reloading
+        | ServerMessage::TurnStarted { .. }
+        | ServerMessage::TurnEnded { .. }
+        | ServerMessage::TurnUsage { .. }
+        | ServerMessage::PostTurnActivity { .. }
+        | ServerMessage::ToolCall { .. }
+        | ServerMessage::ToolResult { .. }
+        | ServerMessage::Response { .. }
+        | ServerMessage::FileAttachment { .. }
+        | ServerMessage::BroadcastResponse { .. }
+        | ServerMessage::UserMessage { .. }
+        | ServerMessage::TextDelta { .. }
+        | ServerMessage::ThinkingDelta { .. }
+        | ServerMessage::Thinking { .. }
+        | ServerMessage::StreamRestart { .. }
+        | ServerMessage::Error { .. }
+        | ServerMessage::MessageRefused { .. }
+        | ServerMessage::RetryRefused { .. }
+        | ServerMessage::TurnSnapshot { .. }
+        | ServerMessage::MessageQueued { .. }
+        | ServerMessage::MessageWithdrawn { .. }
+        | ServerMessage::QueuedMessageUnavailable { .. }
+        | ServerMessage::Notice { .. }
+        | ServerMessage::InlineOutput { .. }
+        | ServerMessage::PulseFireChanged { .. }
+        | ServerMessage::ArtifactUpdated { .. }
+        | ServerMessage::ArtifactRemoved { .. }
+        | ServerMessage::WorkspaceChanged { .. }
+        | ServerMessage::WorkspaceResync { .. }
+        | ServerMessage::WorkspaceWatchUnavailable { .. } => None,
+    }
+}
+
+/// `msg` as a connection gets it: a workbench page's connection gets no frame
+/// about a meeting room's session, and a connection that isn't verbose gets
+/// no tool frames, neither on their own nor inside a `turn_snapshot`.
+fn shown_frame(
+    mut msg: ServerMessage,
+    verbose: bool,
+    hide_room_sessions: bool,
+) -> Option<ServerMessage> {
+    if hide_room_sessions
+        && session_event_frame_address(&msg).is_some_and(residuum_rooms::is_room_session_address)
+    {
+        return None;
+    }
     if verbose {
         return Some(msg);
     }
@@ -670,12 +758,46 @@ fn is_verbose_only(msg: &ServerMessage) -> bool {
     )
 }
 
+/// A workbench page's session command on a meeting room's session, as the
+/// refusal it gets; `None` for any other command.
+fn refused_room_session_command(
+    command: &SessionCommand,
+    hide_room_sessions: bool,
+) -> Option<ServerMessage> {
+    let (id, address) = match command {
+        SessionCommand::SendMessage { id, address, .. } | SessionCommand::Stop { id, address } => {
+            (id, address)
+        }
+    };
+    (hide_room_sessions && residuum_rooms::is_room_session_address(address)).then(|| {
+        tracing::warn!(
+            address,
+            "refused a workbench page's session command on a meeting room session"
+        );
+        ServerMessage::SessionCommandFailed {
+            id: id.clone(),
+            address: address.clone(),
+            code: residuum_protocol::SessionCommandErrorCode::InvalidRequest,
+            message: ROOM_SESSION_COMMAND_REFUSED.to_owned(),
+        }
+    })
+}
+
+/// What a workbench page's socket is told when its session command names a
+/// meeting room's session.
+const ROOM_SESSION_COMMAND_REFUSED: &str = "Pages opened from the workbench can't read, stop, or post to meeting room sessions. Do that from the Residuum app.";
+
 /// Carry out a session command from the web UI and reply to this connection only.
 async fn handle_session_command(
     command: SessionCommand,
     state: &GatewayState,
-    local_tx: &mpsc::UnboundedSender<ServerMessage>,
+    channels: &ConnectionChannels<'_>,
 ) {
+    let local_tx = channels.local;
+    if let Some(refusal) = refused_room_session_command(&command, channels.hide_room_sessions) {
+        local_tx.send(refusal).ok();
+        return;
+    }
     let reply = match command {
         SessionCommand::SendMessage {
             id,
@@ -1233,6 +1355,7 @@ mod tests {
                 verbose: &verbose,
                 watch_set: &watch_tx,
                 resync: &mpsc::unbounded_channel().0,
+                hide_room_sessions: false,
             },
         )
         .await;
@@ -1664,6 +1787,7 @@ mod tests {
                 verbose: &verbose,
                 watch_set: &watch_tx,
                 resync: &mpsc::unbounded_channel().0,
+                hide_room_sessions: false,
             },
         )
         .await;
@@ -1699,6 +1823,7 @@ mod tests {
                 verbose: &verbose,
                 watch_set: &watch_tx,
                 resync: &mpsc::unbounded_channel().0,
+                hide_room_sessions: false,
             },
         )
         .await;
@@ -1758,6 +1883,7 @@ mod tests {
                 verbose: &verbose,
                 watch_set: &watch_tx,
                 resync: &mpsc::unbounded_channel().0,
+                hide_room_sessions: false,
             },
         )
         .await;
@@ -1771,6 +1897,162 @@ mod tests {
                     if message == "Couldn't add a note to the inbox. Try again."
             ),
             "expected a plain-language Error with the cause in details, got {msg:?}"
+        );
+    }
+
+    const ROOM_SESSION: &str = "external-room-room_01jcv8k9m2p4q7";
+
+    #[test]
+    fn a_workbench_pages_socket_gets_no_frame_about_a_room_session() {
+        let room_frames = vec![
+            ServerMessage::SessionResponse {
+                address: ROOM_SESSION.into(),
+                run_id: "run-a".into(),
+                turn_id: "run-a-t1".into(),
+                content: "the owner's private room discussion".into(),
+            },
+            ServerMessage::SessionUserMessage {
+                address: ROOM_SESSION.into(),
+                run_id: "run-a".into(),
+                id: "m-1".into(),
+                turn_id: "run-a-t1".into(),
+                content: "@Scout status?".into(),
+                from: "owner".into(),
+                from_category: "owner".into(),
+            },
+            ServerMessage::SessionToolCall {
+                address: ROOM_SESSION.into(),
+                run_id: "run-a".into(),
+                id: "tc".into(),
+                name: "exec".into(),
+                arguments: serde_json::json!({}),
+                server: None,
+            },
+        ];
+        for frame in room_frames {
+            // Verbose or not, nothing about the room's session reaches the page.
+            assert!(
+                shown_frame(frame.clone(), true, true).is_none(),
+                "a workbench page's socket never hears about a room session"
+            );
+            // The owner's own socket sees all of it.
+            assert!(shown_frame(frame, true, false).is_some());
+        }
+
+        // Ordinary sessions and the main agent's own traffic are unaffected.
+        let ordinary = ServerMessage::SessionResponse {
+            address: "spawned-a-0001".into(),
+            run_id: "run-b".into(),
+            turn_id: "run-b-t1".into(),
+            content: "done".into(),
+        };
+        assert_eq!(
+            session_event_frame_address(&ordinary),
+            Some("spawned-a-0001")
+        );
+        assert!(shown_frame(ordinary, false, true).is_some());
+        let main = ServerMessage::Error {
+            reply_to: None,
+            message: "boom".into(),
+            details: None,
+        };
+        assert_eq!(session_event_frame_address(&main), None);
+        assert!(shown_frame(main, false, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_workbench_pages_socket_cannot_stop_or_message_a_room_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_test_gateway_state(dir.path());
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+        let (watch_set, _watch_rx) = tokio::sync::watch::channel(WatchSet::default());
+        let (resync, _resync_rx) = mpsc::unbounded_channel();
+        let page = ConnectionChannels {
+            local: &local_tx,
+            verbose: &AtomicBool::new(false),
+            watch_set: &watch_set,
+            resync: &resync,
+            hide_room_sessions: true,
+        };
+        let owner = ConnectionChannels {
+            hide_room_sessions: false,
+            ..page
+        };
+
+        for command in [
+            SessionCommand::Stop {
+                id: "c1".into(),
+                address: ROOM_SESSION.into(),
+            },
+            SessionCommand::SendMessage {
+                id: "c2".into(),
+                address: ROOM_SESSION.into(),
+                content: "pretend to be the owner".into(),
+                message_id: None,
+            },
+        ] {
+            handle_session_command(command, &state, &page).await;
+            let reply = local_rx.try_recv().expect("the command is answered");
+            let ServerMessage::SessionCommandFailed {
+                id, address, code, ..
+            } = reply
+            else {
+                panic!("a workbench page's room-session command is refused: {reply:?}")
+            };
+            assert_eq!(address, ROOM_SESSION);
+            assert_eq!(
+                code,
+                residuum_protocol::SessionCommandErrorCode::InvalidRequest
+            );
+            assert_ne!(id, "");
+        }
+        assert!(
+            local_rx.try_recv().is_err(),
+            "nothing else was sent: no delivery, no stop request"
+        );
+
+        // The owner's own socket is refused nothing for the same address.
+        handle_session_command(
+            SessionCommand::Stop {
+                id: "c3".into(),
+                address: ROOM_SESSION.into(),
+            },
+            &state,
+            &owner,
+        )
+        .await;
+        let reply = local_rx.try_recv().expect("answered");
+        assert!(
+            !matches!(
+                &reply,
+                ServerMessage::SessionCommandFailed {
+                    code: residuum_protocol::SessionCommandErrorCode::InvalidRequest,
+                    ..
+                }
+            ),
+            "not a refusal, only the endpoint's own answer: {reply:?}"
+        );
+
+        // A workbench page's socket is refused nothing for an ordinary session.
+        handle_session_command(
+            SessionCommand::Stop {
+                id: "c4".into(),
+                address: "spawned-a-0001".into(),
+            },
+            &state,
+            &page,
+        )
+        .await;
+        let ordinary = local_rx.try_recv().expect("answered");
+        assert!(
+            !matches!(
+                &ordinary,
+                ServerMessage::SessionCommandFailed {
+                    code: residuum_protocol::SessionCommandErrorCode::InvalidRequest,
+                    ..
+                }
+            ),
+            "an ordinary session isn't refused: {ordinary:?}"
         );
     }
 }
