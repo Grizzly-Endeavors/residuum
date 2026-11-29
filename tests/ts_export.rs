@@ -377,6 +377,53 @@ fn export_protocol_types() {
         let path = std::path::Path::new(&out_dir).join(format!("{room_type}.ts"));
         assert!(path.exists(), "{} should be generated", path.display());
     }
+    // Meeting Rooms PR 3: seats may be sibling hubs (`sibling_a2a`, with an
+    // `instance` slug) or external A2A agents (`external_a2a`), and rooms
+    // and seats carry `pinned` / `instance`. The decision-model flag is
+    // deliberately not part of the wire contract.
+    let generated = |file: &str| {
+        std::fs::read_to_string(std::path::Path::new(&out_dir).join(file))
+            .unwrap_or_else(|e| panic!("failed to read {file}: {e}"))
+    };
+    let seat_kind = generated("RoomSeatKind.ts");
+    for variant in ["\"sibling_a2a\"", "\"external_a2a\""] {
+        assert!(
+            seat_kind.contains(variant),
+            "RoomSeatKind.ts should offer {variant}: {seat_kind}"
+        );
+    }
+    for (file, needle) in [
+        ("RoomSeat.ts", "instance"),
+        ("RoomRosterCandidate.ts", "instance"),
+        ("RoomSummary.ts", "pinned"),
+        ("RoomDetail.ts", "pinned"),
+        ("CreateRoomRequest.ts", "pinned"),
+        ("PatchRoomRequest.ts", "pinned"),
+    ] {
+        let source = generated(file);
+        assert!(
+            source.contains(needle),
+            "{file} should carry `{needle}`: {source}"
+        );
+    }
+    for room_type in [
+        "RoomSeatKind",
+        "RoomSeat",
+        "RoomRosterCandidate",
+        "RoomSummary",
+        "RoomDetail",
+        "CreateRoomRequest",
+        "PatchRoomRequest",
+        "RoomListResponse",
+        "RoomCandidatesResponse",
+        "RoomDetailResponse",
+    ] {
+        let source = generated(&format!("{room_type}.ts"));
+        assert!(
+            !source.contains("decision_model_active"),
+            "{room_type}.ts must not expose decision_model_active: {source}"
+        );
+    }
     // Minutes are `RoomMinutesMeta` on the room types; no standalone
     // `RoomMinutes*` / `CaptureNotesRequest` response type exists.
     for absent in ["RoomMinutes", "CaptureNotesRequest", "RoomMinutesResponse"] {

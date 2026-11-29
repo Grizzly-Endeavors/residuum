@@ -3,7 +3,5 @@
 /**
  * Where a room participant seat is hosted.
  *
- * PR 1 seats are local hub agents only; the variants for sibling-hub and
- * external A2A seats arrive with PR 2.
  */
-export type RoomSeatKind = "local";
+export type RoomSeatKind = "local" | "sibling_a2a" | "external_a2a";

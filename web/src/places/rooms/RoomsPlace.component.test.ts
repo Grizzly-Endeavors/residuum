@@ -89,6 +89,7 @@ function makeSummary(id: string, overrides: Partial<RoomSummary> = {}): RoomSumm
     unread_count: 0,
     paused_at_cap: false,
     minutes_shared_path: null,
+    pinned: false,
     ...overrides,
   };
 }
@@ -127,6 +128,7 @@ function makeDetail(id: string, overrides: Partial<RoomDetail> = {}): RoomDetail
     minutes: { shared_path: null, archived_at_seq: 0, inbox_ref: null, updated_at: null },
     meetings: [],
     last_captured_seq: 0,
+    pinned: false,
     ...overrides,
   };
 }
@@ -382,6 +384,7 @@ describe("RoomsPlace (PR 1)", () => {
         topic: "Check readiness",
         seat_ids: [SCOUT.seat_id],
         routing_mode: "mentions_only",
+        pinned: false,
       });
     });
 
@@ -1692,5 +1695,298 @@ describe("RoomsPlace (PR 1)", () => {
       expect(screen.queryByRole("button", { name: "Meeting minutes" })).toBeNull();
       expect(screen.getByText("Meeting minutes")).toBeInTheDocument();
     });
+  });
+});
+
+describe("RoomsPlace (PR 3)", () => {
+  const SLOANE: RoomSeat = {
+    seat_id: "a2a:ventures/sloane",
+    kind: "sibling_a2a",
+    display_name: "Sloane",
+    role: "Ventures CEO",
+    instance: "ventures",
+  };
+  const WEATHER: RoomSeat = {
+    seat_id: "a2a:weather-bot",
+    kind: "external_a2a",
+    display_name: "Weather Bot",
+    role: null,
+  };
+  const A2A_CANDIDATES: RoomRosterCandidate[] = [
+    ...CANDIDATES,
+    { ...SLOANE, online: true },
+    {
+      seat_id: "a2a:ventures/holly",
+      kind: "sibling_a2a",
+      display_name: "Holly",
+      role: "Safety",
+      instance: "ventures",
+      online: false,
+    },
+    { ...WEATHER, online: true },
+    {
+      seat_id: "a2a:research-assistant",
+      kind: "external_a2a",
+      display_name: "Research Assistant",
+      role: "Papers",
+      online: false,
+    },
+  ];
+
+  function mixedDetail(overrides: Partial<RoomDetail> = {}): RoomDetail {
+    return makeDetail(ROOM_ID, {
+      roster: [SCOUT, SLOANE, WEATHER],
+      historical_participants: [SCOUT.seat_id, SLOANE.seat_id, WEATHER.seat_id],
+      ...overrides,
+    });
+  }
+
+  function mixedMessages(): RoomMessage[] {
+    return [
+      makeMessage(1),
+      makeMessage(2, {
+        seat_id: SLOANE.seat_id,
+        author_name: "Sloane",
+        seat_kind: "sibling_a2a",
+        content: "From the ventures hub",
+      }),
+      makeMessage(3, {
+        seat_id: WEATHER.seat_id,
+        author_name: "Weather Bot",
+        seat_kind: "external_a2a",
+        content: "Sunny, 72",
+      }),
+    ];
+  }
+
+  it("pins and unpins an active room through PATCH /api/hub/rooms/{id} with { pinned }", async () => {
+    const user = userEvent.setup();
+    let detail = makeDetail(ROOM_ID, { pinned: false });
+    const patches: { url: string; method: string | undefined; body: unknown }[] = [];
+    mockFetch((url, init) => {
+      if (url === `/api/hub/rooms/${ROOM_ID}` && init?.method === "PATCH") {
+        patches.push({ url, method: init.method, body: body(init) });
+        if (typeof body(init).pinned === "boolean") {
+          detail = { ...detail, pinned: body(init).pinned === true };
+        }
+        return jsonResponse(detail);
+      }
+      if (url === `/api/hub/rooms/${ROOM_ID}?limit=200`) {
+        return jsonResponse(detailResponse(detail, [makeMessage(1)]));
+      }
+      if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+      if (url === "/api/hub/rooms/candidates") {
+        return jsonResponse({ candidates: CANDIDATES });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+    render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+    await screen.findByText("Message 1");
+
+    const pin = screen.getByRole("button", { name: "Pin" });
+    expect(pin).toHaveAttribute("aria-pressed", "false");
+    await user.click(pin);
+    const unpin = await screen.findByRole("button", { name: "Unpin" });
+    expect(unpin).toHaveAttribute("aria-pressed", "true");
+    expect(patches).toEqual([
+      { url: `/api/hub/rooms/${ROOM_ID}`, method: "PATCH", body: { pinned: true } },
+    ]);
+    expect(roomsStore.pinnedRooms.map((room) => room.id)).toEqual([ROOM_ID]);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await user.click(unpin);
+    await screen.findByRole("button", { name: "Pin" });
+    expect(patches[1]?.body).toEqual({ pinned: false });
+    expect(roomsStore.pinnedRooms).toEqual([]);
+  });
+
+  it("offers no Pin button on an archived room", async () => {
+    serveRoom(() => ({
+      room: makeDetail(ROOM_ID, {
+        status: "archived",
+        archived_at: "2026-11-14T11:00:00Z",
+        pinned: true,
+      }),
+      messages: [makeMessage(1)],
+    }));
+    render(RoomsPlace, { room: ROOM_ID, tab: "archived" });
+    await screen.findByText("Message 1");
+    expect(screen.queryByRole("button", { name: "Pin" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Unpin" })).toBeNull();
+  });
+
+  it("badges sibling and external seats on roster chips, message authors, and mentions, and notes the external seat", async () => {
+    const user = userEvent.setup();
+    mockFetch((url, init) => {
+      if (
+        url === `/api/hub/rooms/${ROOM_ID}?limit=200` &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return jsonResponse(detailResponse(mixedDetail(), mixedMessages()));
+      }
+      if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+      if (url === "/api/hub/rooms/candidates") {
+        return jsonResponse({ candidates: A2A_CANDIDATES });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+    render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+    await screen.findByText("Sunny, 72");
+
+    // Roster chips: the sibling wears its hub instance, the external seat wears EXT A2A.
+    const chips = screen.getByRole("list", { name: "Room participants" });
+    const sloaneChip = within(chips)
+      .getByText(/Sloane/, { selector: ".roster-name, .room-seat-name" })
+      .closest("li");
+    expect(sloaneChip).toHaveTextContent("ventures");
+    const weatherChip = within(chips)
+      .getByText(/Weather Bot/, { selector: ".roster-name, .room-seat-name" })
+      .closest("li");
+    expect(weatherChip).toHaveTextContent("EXT A2A");
+    expect(
+      within(chips).getByText(/Scout/, { selector: ".roster-name, .room-seat-name" }).closest("li"),
+    ).not.toHaveTextContent("EXT A2A");
+
+    // An external seat is called out once, above the transcript, outside it.
+    expect(screen.getByRole("note")).toHaveTextContent(/external agent/i);
+
+    // Message authors carry the same badges; a local author carries none.
+    const author = (name: string): HTMLElement =>
+      screen.getByText(name, { selector: ".room-agent-author" });
+    expect(author("Sloane").closest("header")).toHaveTextContent("ventures");
+    expect(author("Weather Bot").closest("header")).toHaveTextContent("EXT A2A");
+    expect(author("Scout").closest("header")).not.toHaveTextContent("EXT A2A");
+
+    // Composer mentions: leaf-slug tokens, badged by kind.
+    const box = screen.getByRole("combobox", { name: /Message Architecture Sync/ });
+    await user.type(box, "@");
+    const listbox = await screen.findByRole("listbox", { name: /Mention participant/i });
+    expect(within(listbox).getByRole("option", { name: /@sloane/ })).toHaveTextContent("ventures");
+    expect(within(listbox).getByRole("option", { name: /@weather-bot/ })).toHaveTextContent(
+      "EXT A2A",
+    );
+    expect(within(listbox).getByRole("option", { name: /@scout/ })).not.toHaveTextContent(
+      "EXT A2A",
+    );
+    await user.click(within(listbox).getByRole("option", { name: /@sloane/ }));
+    expect(box).toHaveValue("@sloane ");
+
+    // The roster drawer badges seated and addable seats alike, online or not.
+    await user.click(screen.getByRole("button", { name: "Roster (3)" }));
+    const drawer = await screen.findByRole("dialog", { name: /Room roster/i });
+    const seated = within(drawer).getByRole("region", { name: "Active roster" });
+    expect(
+      within(seated)
+        .getByText(/Sloane/, { selector: ".roster-name, .room-seat-name" })
+        .closest("li"),
+    ).toHaveTextContent("ventures");
+    expect(
+      within(seated)
+        .getByText(/Weather Bot/, { selector: ".roster-name, .room-seat-name" })
+        .closest("li"),
+    ).toHaveTextContent("EXT A2A");
+    const addable = within(drawer).getByRole("region", { name: "Add participants" });
+    expect(
+      within(addable)
+        .getByText(/Holly/, { selector: ".roster-name, .room-seat-name" })
+        .closest("li"),
+    ).toHaveTextContent("ventures");
+    expect(
+      within(addable)
+        .getByText(/Holly/, { selector: ".roster-name, .room-seat-name" })
+        .closest("li"),
+    ).toHaveTextContent("offline");
+    expect(
+      within(addable)
+        .getByText(/Research Assistant/, { selector: ".roster-name, .room-seat-name" })
+        .closest("li"),
+    ).toHaveTextContent("EXT A2A");
+    expect(within(addable).getByRole("button", { name: "Add Holly" })).toBeDisabled();
+    await user.click(within(drawer).getByRole("button", { name: "Done" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /Room roster/i })).toBeNull();
+    });
+  });
+
+  it("badges sibling and external candidates in New room, with a clean loading state while they load", async () => {
+    const user = userEvent.setup();
+    let resolveCandidates: ((res: Response) => void) | undefined;
+    let candidatesDelay = true;
+    mockFetch((url) => {
+      if (url === "/api/hub/rooms") return jsonResponse({ rooms: [] });
+      if (url === "/api/hub/rooms/candidates") {
+        if (candidatesDelay) {
+          return new Promise<Response>((resolve) => {
+            resolveCandidates = resolve;
+          });
+        }
+        return jsonResponse({ candidates: A2A_CANDIDATES });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+    render(RoomsPlace, { room: null, tab: "active" });
+    expect(await screen.findByText("No active meeting rooms")).toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: "New room" })[0] as HTMLElement);
+
+    // The dialog opens at once; the picker says it's loading rather than "nothing available".
+    const dialog = await screen.findByRole("dialog", { name: "New room" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent(/Loading participants/i);
+    expect(dialog).not.toHaveTextContent(/No running agents available/i);
+
+    resolveCandidates?.(jsonResponse({ candidates: A2A_CANDIDATES }));
+    const sloaneRow = await within(dialog).findByRole("checkbox", { name: /Sloane/ });
+    expect(sloaneRow.closest("label")).toHaveTextContent("ventures");
+    expect(sloaneRow.closest("label")).not.toHaveTextContent("offline");
+    const weatherRow = within(dialog).getByRole("checkbox", { name: /Weather Bot/ });
+    expect(weatherRow.closest("label")).toHaveTextContent("EXT A2A");
+    const hollyRow = within(dialog).getByRole("checkbox", { name: /Holly/ });
+    expect(hollyRow.closest("label")).toHaveTextContent("ventures");
+    expect(hollyRow.closest("label")).toHaveTextContent("offline");
+    expect(hollyRow).toBeDisabled();
+    expect(
+      within(dialog)
+        .getByRole("checkbox", { name: /Research Assistant/ })
+        .closest("label"),
+    ).toHaveTextContent("EXT A2A");
+    // A local seat wears no badge.
+    expect(
+      within(dialog).getByRole("checkbox", { name: /Scout/ }).closest("label"),
+    ).not.toHaveTextContent("EXT A2A");
+    expect(within(dialog).queryByRole("status")).toBeNull();
+    // A new room is not pinned unless the user says so.
+    expect(within(dialog).getByRole("switch", { name: "Pin to sidebar" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+
+    // The roster drawer loads its candidates the same way.
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    candidatesDelay = false;
+    mockFetch((url) => {
+      if (url === "/api/hub/rooms/candidates") {
+        return new Promise<Response>((resolve) => {
+          resolveCandidates = resolve;
+        });
+      }
+      if (url === `/api/hub/rooms/${ROOM_ID}?limit=200`) {
+        return jsonResponse(detailResponse(mixedDetail(), mixedMessages()));
+      }
+      if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+      if (url === "/api/hub/rooms") return jsonResponse({ rooms: [makeSummary(ROOM_ID)] });
+      return jsonResponse({ error: "not found" }, 404);
+    });
+    roomsStore.candidates = [];
+    await router.openPlace({ kind: "rooms", room: ROOM_ID, tab: "active" });
+    const { unmount } = render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+    await screen.findByText("Sunny, 72");
+    await user.click(screen.getByRole("button", { name: "Roster (3)" }));
+    const drawer = await screen.findByRole("dialog", { name: /Room roster/i });
+    expect(within(drawer).getByRole("status")).toHaveTextContent(/Loading participants/i);
+    expect(drawer).not.toHaveTextContent(/All eligible agents are already on this roster/);
+    resolveCandidates?.(jsonResponse({ candidates: A2A_CANDIDATES }));
+    await waitFor(() => {
+      expect(within(drawer).queryByRole("status")).toBeNull();
+    });
+    unmount();
   });
 });

@@ -2,15 +2,27 @@
   import { untrack } from "svelte";
   import type { RoomRosterCandidate } from "../../lib/hub-types";
   import { roomsStore } from "../../lib/rooms.svelte";
-  import { Badge, Banner, Button, Dialog, StatusDot, TextField, Toggle } from "../../lib/ui";
+  import {
+    Badge,
+    Banner,
+    Button,
+    Dialog,
+    Spinner,
+    StatusDot,
+    TextField,
+    Toggle,
+  } from "../../lib/ui";
+  import { leafSlugOf, seatBadge } from "./seat-labels";
 
   interface Props {
     open: boolean;
     candidates: readonly RoomRosterCandidate[];
+    /** True while the candidates are being fetched; a remote peer can hold that for seconds. */
+    loading?: boolean;
     oncreated?: (roomId: string) => void;
   }
 
-  let { open = $bindable(false), candidates, oncreated }: Props = $props();
+  let { open = $bindable(false), candidates, loading = false, oncreated }: Props = $props();
 
   const uid = $props.id();
 
@@ -19,6 +31,8 @@
   let selectedSeatIds = $state<string[]>([]);
   /** Off: seats speak only when @mentioned (the default). On: agents pick who answers. */
   let autoRouting = $state(false);
+  /** On: the new room is listed in the rail under Rooms from the start. */
+  let pinned = $state(false);
   let formError = $state<string | null>(null);
   let submitting = $state(false);
 
@@ -29,6 +43,7 @@
       topic = "";
       selectedSeatIds = [];
       autoRouting = false;
+      pinned = false;
       formError = null;
       submitting = false;
       void roomsStore.refreshCandidates().then(() => {
@@ -49,10 +64,13 @@
     if (formError !== null) formError = null;
   }
 
-  /** The `@handle` a candidate answers to: the agent name after `agent:`. */
-  function slugOf(seatId: string): string {
-    return seatId.replace(/^agent:/, "");
+  /** `EXT A2A`, the sibling hub, or null for a local agent, which wears no badge. */
+  function candidateBadge(candidate: RoomRosterCandidate): ReturnType<typeof seatBadge> {
+    return seatBadge(candidate.kind, candidate.instance);
   }
+
+  /** The list is empty only once it has loaded; until then it's still on its way. */
+  const loadingCandidates = $derived(loading && candidates.length === 0);
 
   async function submit(): Promise<void> {
     const trimmed = name.trim();
@@ -75,6 +93,7 @@
       topic: topic.trim() === "" ? null : topic.trim(),
       seat_ids: selectedSeatIds,
       routing_mode: autoRouting ? "auto" : "mentions_only",
+      pinned,
     });
     submitting = false;
     if (response === null) {
@@ -100,7 +119,7 @@
 <Dialog
   bind:open
   title="New room"
-  description="Create a meeting room with several of your agents at once."
+  description="Create a meeting room with several of your agents, connected hubs, or outside partners at once."
   size="md"
   fullscreenOnPhone
   onclose={close}
@@ -130,13 +149,21 @@
     <fieldset class="new-room-roster">
       <legend class="new-room-legend">Participants</legend>
       <p class="new-room-hint">Select at least 1 agent.</p>
-      {#if candidates.length === 0}
-        <p class="new-room-empty">No running agents available. Start an agent and try again.</p>
+      {#if loadingCandidates}
+        <p class="new-room-empty new-room-loading" role="status">
+          <Spinner size={14} />
+          Loading participants…
+        </p>
+      {:else if candidates.length === 0}
+        <p class="new-room-empty">
+          No agents available. Start a local agent or connect an A2A agent and try again.
+        </p>
       {:else}
         <ul class="new-room-candidates">
           {#each candidates as candidate (candidate.seat_id)}
             {@const checked = selectedSeatIds.includes(candidate.seat_id)}
-            {@const handle = slugOf(candidate.seat_id)}
+            {@const handle = leafSlugOf(candidate.seat_id)}
+            {@const badge = candidateBadge(candidate)}
             <li>
               <label class="candidate-row" data-checked={checked || undefined}>
                 <input
@@ -151,6 +178,9 @@
                     <span class="candidate-name">{candidate.display_name}</span>
                     {#if handle !== "" && candidate.display_name.toLowerCase() !== handle.toLowerCase()}
                       <span class="candidate-handle">@{handle}</span>
+                    {/if}
+                    {#if badge !== null}
+                      <Badge tone={badge.tone}>{badge.label}</Badge>
                     {/if}
                     {#if !candidate.online}
                       <Badge tone="neutral">offline</Badge>
@@ -171,6 +201,12 @@
       label="Auto replies"
       hint="On: after you post, the agents decide among themselves who answers. Off (default): an agent answers only when you @mention it or @everyone."
       bind:checked={autoRouting}
+    />
+
+    <Toggle
+      label="Pin to sidebar"
+      hint="On: the room is listed in the left rail under Rooms, one click away."
+      bind:checked={pinned}
     />
   </form>
 
@@ -224,6 +260,12 @@
     border-radius: var(--corner-md);
     background: var(--color-stone-2);
     list-style: none;
+  }
+
+  .new-room-loading {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
   }
 
   .candidate-row {

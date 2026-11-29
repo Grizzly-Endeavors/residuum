@@ -24,4 +24,8 @@ add_seats?: Array<string>,
 /**
  * Seat IDs to remove from the active roster.
  */
-remove_seats?: Array<string>, };
+remove_seats?: Array<string>, 
+/**
+ * Pin or unpin the room in the rail.
+ */
+pinned?: boolean, };

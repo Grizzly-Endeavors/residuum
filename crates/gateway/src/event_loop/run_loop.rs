@@ -67,6 +67,10 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
     ));
     let (a2a_router_tx, a2a_router_rx) = tokio::sync::watch::channel(None);
     let (reload_done_tx, reload_done_rx) = tokio::sync::watch::channel(0_u64);
+    // The live spawn context, as startup leaves it; config reloads push a
+    // new one. The session spawner and the A2A server both read it.
+    let (spawn_context_tx, spawn_context_rx) =
+        tokio::sync::watch::channel(Arc::clone(&parts.spawn_context));
 
     let spawned = spawn_agent_tasks(
         &core,
@@ -75,21 +79,12 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
         &services,
         &activity,
         model_call_resources_rx,
+        spawn_context_rx.clone(),
     )
     .await?;
 
     if let Some(problem) = fallback_problem {
-        tracing::error!(
-            error = %problem,
-            "startup fell back to the last-known-good config"
-        );
-        residuum_bus::notice::publish_notice(
-            &core.publisher,
-            format!(
-                "residuum couldn't start using your current config ({problem}). It's running on the last configuration that worked instead — fix the files above, then reload (or restart residuum) to apply your changes."
-            ),
-        )
-        .await;
+        announce_startup_fallback(problem, &core.publisher).await;
     } else {
         last_known_good::save(&cfg.config_dir);
     }
@@ -130,6 +125,7 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
             model_call_resources_tx,
             a2a_router_tx,
             reload_done_tx,
+            spawn_context_tx,
         },
     )
     .await?;
@@ -153,7 +149,8 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
             Arc::clone(&runtime.services.rooms),
             runtime.tz,
         ),
-    );
+    )
+    .await;
     Ok(StartedAgent {
         control,
         // `run_agent_loop`'s state (the accumulated select! branches' locals)
@@ -163,9 +160,28 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
     })
 }
 
+/// Tell the user, once, that the agent is running on its last-known-good
+/// config because the live files would not start.
+async fn announce_startup_fallback(problem: String, publisher: &residuum_bus::Publisher) {
+    tracing::error!(
+        error = %problem,
+        "startup fell back to the last-known-good config"
+    );
+    residuum_bus::notice::publish_notice(
+        publisher,
+        format!(
+            "residuum couldn't start using your current config ({problem}). It's running on the last configuration that worked instead — fix the files above, then reload (or restart residuum) to apply your changes."
+        ),
+    )
+    .await;
+}
+
 /// Seat the running agent in the hub's rooms under its display name and
-/// role, until `graceful_shutdown` unregisters it.
-fn register_room_participant(
+/// role, until `graceful_shutdown` unregisters it. Also brings the hub's
+/// rooms' configured A2A agents in line with the files on disk: agents are
+/// hosted one after another, so each start picks up what the earlier ones
+/// left unconfigured.
+async fn register_room_participant(
     runtime: &AgentRuntime,
     participant: crate::rooms::GatewayRoomParticipant,
 ) {
@@ -186,6 +202,7 @@ fn register_room_participant(
             role: summary.and_then(|s| s.role),
             participant: Arc::new(participant),
         });
+    runtime.services.sync_rooms_a2a().await;
 }
 
 /// Wrap `router` so every request it handles runs inside the agent's root
@@ -372,6 +389,7 @@ fn a2a_serving_deps(
     core: &GatewayCore,
     parts: &crate::startup::GatewayComponents,
     services: &HubServices,
+    spawn_context_rx: tokio::sync::watch::Receiver<Arc<residuum_background::SpawnContext>>,
 ) -> (A2aServingDeps, tokio::sync::watch::Sender<bool>) {
     let (sessions_ready_tx, sessions_ready_rx) = tokio::sync::watch::channel(false);
     let deps = A2aServingDeps {
@@ -381,6 +399,7 @@ fn a2a_serving_deps(
         bus_handle: core.bus_handle.clone(),
         sessions_ready: sessions_ready_rx,
         tunnel_status_rx: services.tunnel_status_rx.clone(),
+        spawn_context_rx,
     };
     (deps, sessions_ready_tx)
 }
@@ -421,6 +440,7 @@ async fn spawn_agent_tasks(
     services: &HubServices,
     activity: &Arc<ActivityTracker>,
     model_call_resources_rx: tokio::sync::watch::Receiver<Arc<web::model::ModelCallResources>>,
+    spawn_context_rx: tokio::sync::watch::Receiver<Arc<residuum_background::SpawnContext>>,
 ) -> Result<SpawnedHandles, FatalError> {
     let adapter_senders = AdapterSenders {
         publisher: core.publisher.clone(),
@@ -477,7 +497,7 @@ async fn spawn_agent_tasks(
             build: services.control.build,
         },
     );
-    let (a2a_deps, sessions_ready_tx) = a2a_serving_deps(core, parts, services);
+    let (a2a_deps, sessions_ready_tx) = a2a_serving_deps(core, parts, services, spawn_context_rx);
     let adapters = spawn_adapters(cfg, &adapter_senders, parts.tz, activity);
     let a2a = if cfg.a2a.enabled {
         build_agent_a2a(cfg, a2a_deps).await
@@ -561,6 +581,10 @@ struct RuntimeChannels {
     a2a_router_tx: tokio::sync::watch::Sender<Option<axum::Router>>,
     /// Counts finished config reloads for the hub.
     reload_done_tx: tokio::sync::watch::Sender<u64>,
+    /// The live spawn context, pushed fresh on every config reload; stored on
+    /// `AgentRuntime` so the A2A server, the room participant, and reloads
+    /// all subscribe to the one channel.
+    spawn_context_tx: tokio::sync::watch::Sender<Arc<residuum_background::SpawnContext>>,
 }
 
 /// Handles for bus infrastructure spawned during agent startup.
@@ -575,7 +599,6 @@ struct BusInfrastructure {
     pulse_fire_subscriber: residuum_bus::Subscriber<residuum_bus::PulseFireEvent>,
     notify_handles: Vec<tokio::task::JoinHandle<()>>,
     bus_infra_handles: Vec<tokio::task::JoinHandle<()>>,
-    spawn_context_tx: tokio::sync::watch::Sender<Arc<residuum_background::SpawnContext>>,
 }
 
 /// Subscribe to bus topics and spawn bus-level infrastructure tasks.
@@ -585,6 +608,7 @@ struct BusInfrastructure {
 async fn spawn_bus_infrastructure(
     core: &GatewayCore,
     parts: &mut crate::startup::GatewayComponents,
+    spawn_context_rx: tokio::sync::watch::Receiver<Arc<residuum_background::SpawnContext>>,
 ) -> Result<BusInfrastructure, FatalError> {
     let agent_subscriber = core
         .bus_handle
@@ -632,8 +656,6 @@ async fn spawn_bus_infrastructure(
     {
         bus_infra_handles.push(h);
     }
-    let (spawn_context_tx, spawn_context_rx) =
-        tokio::sync::watch::channel(Arc::clone(&parts.spawn_context));
     if let Some(h) = residuum_background::spawn_listener(spawn_context_rx, &core.bus_handle).await {
         bus_infra_handles.push(h);
     }
@@ -645,7 +667,6 @@ async fn spawn_bus_infrastructure(
         pulse_fire_subscriber,
         notify_handles,
         bus_infra_handles,
-        spawn_context_tx,
     })
 }
 
@@ -659,7 +680,8 @@ async fn build_runtime(
     spawned: SpawnedHandles,
     channels: RuntimeChannels,
 ) -> Result<AgentRuntime, FatalError> {
-    let infra = spawn_bus_infrastructure(&core, &mut parts).await?;
+    let infra =
+        spawn_bus_infrastructure(&core, &mut parts, channels.spawn_context_tx.subscribe()).await?;
     spawned.sessions_ready_tx.send_replace(true);
     let pulse_state_path = parts.layout.pulse_state_json();
     // Both post-turn workers report into the same channel — the main loop
@@ -715,7 +737,7 @@ async fn build_runtime(
         http_client: parts.http_client,
         auto_mode: parts.auto_mode,
         spawn_context: parts.spawn_context,
-        spawn_context_tx: infra.spawn_context_tx,
+        spawn_context_tx: channels.spawn_context_tx,
         model_call_resources_tx: channels.model_call_resources_tx,
         bus_handle: core.bus_handle,
         publisher: core.publisher,
@@ -894,6 +916,8 @@ async fn handle_workspace_reload(rt: &mut AgentRuntime) {
     rt.a2a_hub
         .reload_from_file(&rt.layout.a2a_agents_json(), &rt.agent_keys)
         .await;
+    // The hub's rooms keep their own remote registry over the same files.
+    rt.services.sync_rooms_a2a().await;
 
     if let Some(note) = reload_agent_card_note(rt) {
         notes.push(note);

@@ -1,8 +1,9 @@
 // The hub's `/api/hub/rooms*` routes, mirroring `crates/hub/src/http/rooms.rs`:
 // method, path, body, and status code for status code.
 //
-// Local seats only (PR 2): no pinning, no sibling or external A2A candidates.
-// Capture notes and archive write canned minutes; no model runs. The mock stores rooms but runs no seats: a post is stored and
+// PR 3: rooms carry `pinned`, and the candidate list offers sibling and
+// external A2A seats beside the local agents (fixed stand-ins; the mock runs no
+// A2A peers). Capture notes and archive write canned minutes; no model runs. The mock stores rooms but runs no seats: a post is stored and
 // answered, and nothing replies unless a scenario says a seat would.
 import type {
   CreateRoomRequest,
@@ -66,17 +67,55 @@ function summaryOf(detail: RoomDetail): RoomSummary {
     unread_count: detail.unread_count,
     paused_at_cap: detail.window.paused_at_cap,
     minutes_shared_path: detail.minutes.shared_path,
+    pinned: detail.pinned,
   };
 }
 
+/** The mock's fixed A2A peers: two on a sibling hub, two outside the house. */
+const A2A_CANDIDATES: RoomRosterCandidate[] = [
+  {
+    seat_id: "a2a:ventures/sloane",
+    kind: "sibling_a2a",
+    display_name: "Sloane",
+    role: "Ventures CEO",
+    instance: "ventures",
+    online: true,
+  },
+  {
+    seat_id: "a2a:ventures/holly",
+    kind: "sibling_a2a",
+    display_name: "Holly",
+    role: "Customer safety",
+    instance: "ventures",
+    online: false,
+  },
+  {
+    seat_id: "a2a:weather-bot",
+    kind: "external_a2a",
+    display_name: "Weather Bot",
+    role: "Forecasts on request",
+    online: true,
+  },
+  {
+    seat_id: "a2a:research-assistant",
+    kind: "external_a2a",
+    display_name: "Research Assistant",
+    role: "Paper search",
+    online: false,
+  },
+];
+
 function candidatesOf(hub: MockHub): RoomRosterCandidate[] {
-  return [...hub.agents.values()].map((agent) => ({
-    seat_id: `agent:${agent.name}`,
-    kind: "local",
-    display_name: agent.displayName,
-    role: agent.role,
-    online: agent.runState === "running",
-  }));
+  return [
+    ...[...hub.agents.values()].map((agent) => ({
+      seat_id: `agent:${agent.name}`,
+      kind: "local" as const,
+      display_name: agent.displayName,
+      role: agent.role,
+      online: agent.runState === "running",
+    })),
+    ...A2A_CANDIDATES,
+  ];
 }
 
 function seatFromId(hub: MockHub, seatId: string): RoomSeat {
@@ -87,6 +126,21 @@ function seatFromId(hub: MockHub, seatId: string): RoomSeat {
       kind: candidate.kind,
       display_name: candidate.display_name,
       role: candidate.role,
+      ...(candidate.instance === undefined ? {} : { instance: candidate.instance }),
+    };
+  }
+  // An id the candidate list doesn't know still seats, with its kind read off
+  // the id: `a2a:<instance>/<agent>` is a sibling, `a2a:<name>` external.
+  if (seatId.startsWith("a2a:")) {
+    const slug = seatId.slice("a2a:".length);
+    const slash = slug.indexOf("/");
+    const instance = slash > 0 ? slug.slice(0, slash) : undefined;
+    return {
+      seat_id: seatId,
+      kind: instance === undefined ? "external_a2a" : "sibling_a2a",
+      display_name: (slash > 0 ? slug.slice(slash + 1) : slug) || slug,
+      role: null,
+      ...(instance === undefined ? {} : { instance }),
     };
   }
   return {
@@ -239,6 +293,7 @@ async function createRoom(ctx: RouteContext): Promise<void> {
     minutes: { shared_path: null, archived_at_seq: 0, inbox_ref: null, updated_at: null },
     meetings: [],
     last_captured_seq: 0,
+    pinned: body?.pinned === true,
   };
   const entry: MockRoom = {
     detail,
@@ -278,6 +333,7 @@ async function patchRoom(ctx: RouteContext): Promise<void> {
     if (body.name !== undefined) entry.detail.name = body.name;
     if (body.topic !== undefined) entry.detail.topic = body.topic.trim() === "" ? null : body.topic;
     if (body.routing_mode !== undefined) entry.detail.routing_mode = body.routing_mode;
+    if (typeof body.pinned === "boolean") entry.detail.pinned = body.pinned;
     if (Array.isArray(body.remove_seats)) {
       const removed = new Set(body.remove_seats);
       const next = entry.detail.roster.filter((seat) => !removed.has(seat.seat_id));

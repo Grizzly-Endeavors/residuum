@@ -47,6 +47,7 @@ function makeSummary(id: string, overrides: Partial<RoomSummary> = {}): RoomSumm
     unread_count: 0,
     paused_at_cap: false,
     minutes_shared_path: null,
+    pinned: false,
     ...overrides,
   };
 }
@@ -80,6 +81,7 @@ function makeDetail(id: string, overrides: Partial<RoomDetail> = {}): RoomDetail
     minutes: { shared_path: null, archived_at_seq: 0, inbox_ref: null, updated_at: null },
     meetings: [],
     last_captured_seq: 0,
+    pinned: false,
     ...overrides,
   };
 }
@@ -102,6 +104,11 @@ function makeMessage(seq: number, overrides: Partial<RoomMessage> = {}): RoomMes
 
 function detailResponse(room: RoomDetail, messages: RoomMessage[]): RoomDetailResponse {
   return { room, messages, minutes_markdown: null };
+}
+
+/** The JSON body a mocked request sent. */
+function sentBody(init: RequestInit | undefined): Record<string, unknown> {
+  return JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
 }
 
 const ACTIVE_TURN = {
@@ -185,6 +192,99 @@ describe("RoomsStore", () => {
     const store = new RoomsStore();
     await store.refreshCandidates();
     expect(store.candidates).toEqual(candidates);
+  });
+
+  it("an older, slower refreshCandidates() never overwrites a newer one", async () => {
+    const slow: RoomRosterCandidate[] = [
+      {
+        seat_id: "a2a:slow/agent",
+        kind: "sibling_a2a",
+        display_name: "Slow",
+        role: null,
+        instance: "slow",
+        online: true,
+      },
+    ];
+    const fast: RoomRosterCandidate[] = [
+      {
+        seat_id: "agent:scout",
+        kind: "local",
+        display_name: "Scout",
+        role: "Researcher",
+        online: true,
+      },
+    ];
+    let releaseSlow: (() => void) | undefined;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url !== "/api/hub/rooms/candidates") {
+          return Promise.resolve(new Response("not found", { status: 404 }));
+        }
+        call += 1;
+        if (call === 1) {
+          return slowGate.then(() => jsonResponse({ candidates: slow }));
+        }
+        return Promise.resolve(jsonResponse({ candidates: fast }));
+      }),
+    );
+
+    const store = new RoomsStore();
+    const older = store.refreshCandidates();
+    // The newer call starts (and here finishes) while the older one is still in flight.
+    const newer = store.refreshCandidates();
+    await newer;
+    expect(store.candidates).toEqual(fast);
+    expect(store.candidatesLoading).toBe(false);
+
+    // The older response lands last: it must not overwrite the newer result
+    // nor flip any loading state.
+    releaseSlow?.();
+    await older;
+    expect(store.candidates).toEqual(fast);
+    expect(store.candidatesLoading).toBe(false);
+    expect(store.error).toBeNull();
+  });
+
+  it("an older refreshCandidates() cannot clear the loading flag of a newer in-flight call", async () => {
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let releaseSecond: (() => void) | undefined;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url !== "/api/hub/rooms/candidates") {
+          return Promise.resolve(new Response("not found", { status: 404 }));
+        }
+        call += 1;
+        const gate = call === 1 ? firstGate : secondGate;
+        return gate.then(() => jsonResponse({ candidates: [] }));
+      }),
+    );
+
+    const store = new RoomsStore();
+    const older = store.refreshCandidates();
+    const newer = store.refreshCandidates();
+    expect(store.candidatesLoading).toBe(true);
+
+    // The older call finishes first while the newer one is still loading.
+    releaseFirst?.();
+    await older;
+    expect(store.candidatesLoading).toBe(true);
+
+    releaseSecond?.();
+    await newer;
+    expect(store.candidatesLoading).toBe(false);
   });
 
   it("opens a room and loads older messages", async () => {
@@ -394,6 +494,8 @@ describe("RoomsStore", () => {
       topic: "API review",
       seat_ids: ["agent:scout", "agent:analyst"],
       routing_mode: "mentions_only",
+      // PR 3: a create that does not say pins nothing.
+      pinned: false,
     });
     expect(store.rooms[0]?.routing_mode).toBe("mentions_only");
     expect(store.currentRoom).toBeNull();
@@ -1163,5 +1265,144 @@ describe("RoomsStore", () => {
     expect(store.currentRoom?.meetings).toEqual([meeting]);
     expect(store.currentRoom?.last_captured_seq).toBe(2);
     expect(store.minutesMarkdown).toBe("# Captured notes");
+  });
+});
+
+describe("RoomsStore pinned rooms (PR 3)", () => {
+  const PINNED = "room_01jcv8k9m2p4r1";
+  const PINNED_ARCHIVED = "room_01jcv8k9m2p4r2";
+  const OTHER_PINNED = "room_01jcv8k9m2p4r3";
+
+  function pinnedList(): RoomSummary[] {
+    return [
+      makeSummary(OTHER, { name: "zeta planning", pinned: true }),
+      makeSummary(ROOM, { name: "Architecture Sync", pinned: false }),
+      makeSummary(PINNED, { name: "alpha sync", pinned: true, unread_count: 2 }),
+      makeSummary(OTHER_PINNED, { name: "Alpha Sync", pinned: true }),
+      // An archived room leaves the rail even while it stays pinned.
+      makeSummary(PINNED_ARCHIVED, {
+        name: "aaa archived",
+        status: "archived",
+        archived_at: "2026-11-14T09:00:00Z",
+        pinned: true,
+        unread_count: 9,
+      }),
+    ];
+  }
+
+  it("pinnedRooms lists active pinned rooms only, by name then id", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        url === "/api/hub/rooms"
+          ? Promise.resolve(jsonResponse({ rooms: pinnedList() }))
+          : Promise.resolve(new Response("not found", { status: 404 })),
+      ),
+    );
+    const store = new RoomsStore();
+    expect(store.pinnedRooms).toEqual([]);
+    await store.refreshList();
+
+    // "alpha sync" and "Alpha Sync" are the same name: the id breaks the tie.
+    expect(store.pinnedRooms.map((room) => room.id)).toEqual([PINNED, OTHER_PINNED, OTHER]);
+    // `rooms` keeps its newest-first order; the Rail re-sorts its own copy.
+    expect(store.rooms.map((room) => room.id)).toContain(ROOM);
+  });
+
+  it("setPinned PATCHes { pinned }, folds the answer, and leaves the list-view detail closed", async () => {
+    const detail = makeDetail(ROOM, { pinned: false });
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === `/api/hub/rooms/${ROOM}` && init?.method === "PATCH") {
+        return Promise.resolve(jsonResponse({ ...detail, ...sentBody(init) }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const store = new RoomsStore();
+    store.rooms = [makeSummary(ROOM)];
+
+    expect(await store.setPinned(ROOM, true)).toMatchObject({ pinned: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/hub/rooms/${ROOM}`,
+      expect.objectContaining({ method: "PATCH", body: JSON.stringify({ pinned: true }) }),
+    );
+    expect(store.pinnedRooms.map((room) => room.id)).toEqual([ROOM]);
+    expect(store.currentRoom).toBeNull();
+
+    expect(await store.setPinned(ROOM, false)).toMatchObject({ pinned: false });
+    expect(store.pinnedRooms).toEqual([]);
+    expect(store.error).toBeNull();
+  });
+
+  it("setPinned supersedes an in-flight open so its stale answer can't undo the pin", async () => {
+    let resolveOpen: ((res: Response) => void) | undefined;
+    const detail = makeDetail(ROOM, { pinned: false });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit): Promise<Response> => {
+        if (url === `/api/hub/rooms/${ROOM}?limit=200`) {
+          return new Promise<Response>((resolve) => {
+            resolveOpen = resolve;
+          });
+        }
+        if (url === `/api/hub/rooms/${ROOM}` && init?.method === "PATCH") {
+          return Promise.resolve(jsonResponse({ ...detail, ...sentBody(init) }));
+        }
+        return Promise.resolve(new Response("unexpected", { status: 500 }));
+      }),
+    );
+    const store = new RoomsStore();
+    store.rooms = [makeSummary(ROOM)];
+
+    const opening = store.openRoom(ROOM);
+    expect(store.loading).toBe(true);
+    expect(await store.setPinned(ROOM, true)).toMatchObject({ pinned: true });
+    expect(store.loading).toBe(false);
+    expect(store.currentRoom?.pinned).toBe(true);
+
+    resolveOpen?.(jsonResponse(detailResponse(makeDetail(ROOM, { pinned: false }), [])));
+    expect(await opening).toBeNull();
+    expect(store.currentRoom?.pinned).toBe(true);
+    expect(store.pinnedRooms.map((room) => room.id)).toEqual([ROOM]);
+  });
+
+  it("reports a failed setPinned and keeps the previous pin state", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(jsonResponse({ error: "down" }, 503))),
+    );
+    const store = new RoomsStore();
+    store.rooms = [makeSummary(ROOM, { pinned: true })];
+
+    expect(await store.setPinned(ROOM, false)).toBeNull();
+    expect(store.pinnedRooms.map((room) => room.id)).toEqual([ROOM]);
+    expect(store.error).toMatch(/pin the meeting room/i);
+  });
+
+  it("folds `pinned` from a room_updated frame into the list and the open room", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        url === `/api/hub/rooms/${ROOM}?limit=200`
+          ? Promise.resolve(jsonResponse(detailResponse(makeDetail(ROOM), [])))
+          : Promise.resolve(new Response("not found", { status: 404 })),
+      ),
+    );
+    const store = new RoomsStore();
+    store.rooms = [makeSummary(ROOM, { pinned: false })];
+    await store.openRoom(ROOM);
+    expect(store.currentRoom?.pinned).toBe(false);
+
+    store.handleFrame({ type: "room_updated", room: makeSummary(ROOM, { pinned: true }) });
+    expect(store.currentRoom?.pinned).toBe(true);
+    expect(store.pinnedRooms.map((room) => room.id)).toEqual([ROOM]);
+
+    // Pinned on another screen, then archived: it leaves the rail at once.
+    store.handleFrame({
+      type: "room_updated",
+      room: makeSummary(ROOM, { pinned: true, status: "archived" }),
+    });
+    expect(store.pinnedRooms).toEqual([]);
+    expect(store.currentRoom?.status).toBe("archived");
   });
 });

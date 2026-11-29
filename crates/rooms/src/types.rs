@@ -325,14 +325,28 @@ pub enum RoomRoutingMode {
 
 /// Where a room participant seat is hosted.
 ///
-/// PR 1 seats are local hub agents only; the variants for sibling-hub and
-/// external A2A seats arrive with PR 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum RoomSeatKind {
     /// Hosted locally on this Residuum hub (`agent:<name>`).
     Local,
+    /// An agent on one of this user's other Residuum hubs, reached over
+    /// sibling A2A (`a2a:<instance>/<agent>`). Trusted: its room session runs
+    /// on the sibling's main model and closes with the room.
+    SiblingA2a,
+    /// An agent from `a2a.json` on some other system, reached over A2A
+    /// (`a2a:<name>`). Untrusted: it only receives turns and closing notes.
+    ExternalA2a,
+}
+
+impl RoomSeatKind {
+    /// Whether the seat is served by the remote A2A driver rather than a
+    /// local hub agent.
+    #[must_use]
+    pub fn is_remote(self) -> bool {
+        matches!(self, Self::SiblingA2a | Self::ExternalA2a)
+    }
 }
 
 /// One seat on a room's active roster.
@@ -348,6 +362,11 @@ pub struct RoomSeat {
     /// Short role description shown to the speaker selector and UI.
     #[serde(default)]
     pub role: Option<String>,
+    /// Sibling hub instance slug when `kind` is [`RoomSeatKind::SiblingA2a`]
+    /// (`"ops"` for `"a2a:ops/planner"`); `None` otherwise.
+    #[serde(default)]
+    #[ts(optional)]
+    pub instance: Option<String>,
 }
 
 impl RoomSeat {
@@ -361,10 +380,14 @@ impl RoomSeat {
         }
     }
 
-    /// Full seat slug without its `agent:` scheme prefix.
+    /// Full seat slug without its `agent:` or `a2a:` scheme prefix
+    /// (`"ops/planner"` for `"a2a:ops/planner"`).
     #[must_use]
     pub fn full_slug(&self) -> &str {
-        self.seat_id.strip_prefix("agent:").unwrap_or(&self.seat_id)
+        self.seat_id
+            .strip_prefix("agent:")
+            .or_else(|| self.seat_id.strip_prefix("a2a:"))
+            .unwrap_or(&self.seat_id)
     }
 }
 
@@ -547,6 +570,10 @@ pub struct RoomRecord {
     #[serde(default)]
     #[ts(type = "number")]
     pub last_captured_seq: u64,
+    /// Whether the room is pinned under `Team -> Rooms` in the left rail.
+    /// Rooms on disk from before PR 3 are not pinned.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl RoomRecord {
@@ -610,6 +637,10 @@ pub struct RoomSummary {
     /// Workspace-relative path of the latest meeting minutes, if any.
     #[serde(default)]
     pub minutes_shared_path: Option<String>,
+    /// Whether the room is pinned in the rail (the client shows pinned
+    /// rooms that are active).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl RoomSummary {
@@ -630,6 +661,7 @@ impl RoomSummary {
             unread_count: record.unread_count,
             paused_at_cap: record.window.paused_at_cap,
             minutes_shared_path: record.minutes.shared_path.clone(),
+            pinned: record.pinned,
         }
     }
 }
@@ -684,6 +716,9 @@ pub struct RoomDetail {
     #[serde(default)]
     #[ts(type = "number")]
     pub last_captured_seq: u64,
+    /// Whether the room is pinned in the rail.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl RoomDetail {
@@ -709,6 +744,7 @@ impl RoomDetail {
             minutes: record.minutes.clone(),
             meetings: record.meetings.clone(),
             last_captured_seq: record.last_captured_seq,
+            pinned: record.pinned,
         }
     }
 }
@@ -816,6 +852,10 @@ pub struct RoomRosterCandidate {
     pub role: Option<String>,
     /// Whether the seat is currently running / reachable.
     pub online: bool,
+    /// Sibling hub instance slug for sibling A2A candidates.
+    #[serde(default)]
+    #[ts(optional)]
+    pub instance: Option<String>,
 }
 
 /// Response for `GET /api/hub/rooms`.
@@ -848,6 +888,9 @@ pub struct CreateRoomRequest {
     /// Speaker routing mode (defaults to `mentions_only`).
     #[serde(default)]
     pub routing_mode: RoomRoutingMode,
+    /// Pin the room in the rail (defaults to `false`).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Request body for `PATCH /api/hub/rooms/{id}`.
@@ -874,6 +917,10 @@ pub struct PatchRoomRequest {
     #[serde(default)]
     #[ts(optional)]
     pub remove_seats: Option<Vec<String>>,
+    /// Pin or unpin the room in the rail.
+    #[serde(default)]
+    #[ts(optional)]
+    pub pinned: Option<bool>,
 }
 
 /// Request body for `POST /api/hub/rooms/{id}/read`.
@@ -991,6 +1038,7 @@ mod tests {
                 kind: RoomSeatKind::Local,
                 display_name: "Scout".to_owned(),
                 role: Some("Researcher".to_owned()),
+                instance: None,
             }],
             historical_participants: vec!["agent:scout".to_owned()],
             last_seq: 4,
@@ -1001,6 +1049,7 @@ mod tests {
             minutes: RoomMinutesMeta::default(),
             meetings: Vec::new(),
             last_captured_seq: 0,
+            pinned: true,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
@@ -1165,9 +1214,10 @@ mod tests {
             minutes: RoomMinutesMeta::default(),
             meetings: Vec::new(),
             last_captured_seq: 0,
+            pinned: false,
         };
         let mut pr1_json = must(serde_json::to_value(&pr1));
-        for field in ["minutes", "meetings", "last_captured_seq"] {
+        for field in ["minutes", "meetings", "last_captured_seq", "pinned"] {
             if let Some(obj) = pr1_json.as_object_mut() {
                 assert!(obj.remove(field).is_some(), "{field} must serialize");
             }
@@ -1245,9 +1295,54 @@ mod tests {
             "minutes_markdown is an explicit nullable field"
         );
         assert!(
-            response_json.get("pinned").is_none()
-                && response_json.get("decision_model_active").is_none(),
-            "PR 3 fields stay out of the wire contract"
+            response_json.get("decision_model_active").is_none(),
+            "decision_model_active stays out of the wire contract"
+        );
+        // PR 3: a legacy PR 0 record with `pinned` set loads it; one without
+        // the field is not pinned, and local seats carry no instance.
+        assert!(!legacy.pinned, "the legacy record's stored flag loads");
+        let mut pinned_record = legacy.clone();
+        pinned_record.pinned = true;
+        assert!(RoomSummary::from_record(&pinned_record).pinned);
+        assert!(RoomDetail::from_record(&pinned_record, None).pinned);
+        assert_eq!(
+            must(serde_json::to_value(&pinned_record)).get("pinned"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        let mut unpinned_json = must(serde_json::to_value(&legacy));
+        if let Some(obj) = unpinned_json.as_object_mut() {
+            assert!(obj.remove("pinned").is_some());
+        }
+        let unpinned: RoomRecord = must(serde_json::from_value(unpinned_json));
+        assert!(
+            !unpinned.pinned,
+            "a record without `pinned` defaults to false"
+        );
+        assert!(
+            unpinned.roster.iter().all(|seat| seat.instance.is_none()),
+            "a seat without `instance` defaults to None"
+        );
+        let mut legacy_seat = must(serde_json::to_value(legacy.roster.first().cloned()));
+        if let Some(obj) = legacy_seat.as_object_mut() {
+            assert!(obj.remove("instance").is_some());
+        }
+        let seat: RoomSeat = must(serde_json::from_value(legacy_seat));
+        assert_eq!(
+            seat.instance, None,
+            "a seat without `instance` defaults to None"
+        );
+
+        let create: CreateRoomRequest = must(serde_json::from_str(
+            r#"{"name":"Sync","seat_ids":["agent:scout"]}"#,
+        ));
+        assert!(
+            !create.pinned,
+            "a create request without pinned defaults to false"
+        );
+        let patch: PatchRoomRequest = must(serde_json::from_str("{}"));
+        assert_eq!(
+            patch.pinned, None,
+            "an absent patch field leaves the flag alone"
         );
     }
 }

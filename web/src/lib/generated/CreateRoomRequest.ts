@@ -20,4 +20,8 @@ seat_ids: Array<string>,
 /**
  * Speaker routing mode (defaults to `mentions_only`).
  */
-routing_mode: RoomRoutingMode, };
+routing_mode: RoomRoutingMode, 
+/**
+ * Pin the room in the rail (defaults to `false`).
+ */
+pinned: boolean, };

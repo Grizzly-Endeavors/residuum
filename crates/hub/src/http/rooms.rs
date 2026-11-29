@@ -1,6 +1,7 @@
 //! `/api/hub/rooms/*`: HTTP handlers for multi-agent meeting rooms (`#860`).
 //!
-//! The seats are local hub agents only. Every path segment a client supplies is
+//! The seats are local hub agents plus sibling-hub and external A2A agents
+//! (Meeting Rooms PR 3). Every path segment a client supplies is
 //! validated before it reaches the store, and attachment bytes are both
 //! written and read through [`residuum_rooms::RoomStore`], so the handler
 //! never joins a client-controlled string onto a filesystem path.
@@ -107,9 +108,11 @@ async fn list_rooms(State(state): State<RoomsHttpState>) -> Response {
     Json(state.rooms.list_rooms().await).into_response()
 }
 
-/// `GET /api/hub/rooms/candidates`
+/// `GET /api/hub/rooms/candidates`. Refetches any remote agent card older
+/// than the driver's freshness limit before answering, so the list a client
+/// builds a roster from is current (bounded by the card-fetch timeout).
 async fn list_candidates(State(state): State<RoomsHttpState>) -> Response {
-    Json(state.rooms.list_candidates()).into_response()
+    Json(state.rooms.list_candidates().await).into_response()
 }
 
 /// `POST /api/hub/rooms`

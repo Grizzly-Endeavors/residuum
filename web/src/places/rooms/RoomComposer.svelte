@@ -8,11 +8,13 @@
   import { joinNames } from "../../lib/words";
   import {
     AttachmentChip,
+    Badge,
     Button,
     IconButton,
     VisuallyHidden,
     type AttachmentState,
   } from "../../lib/ui";
+  import { mentionTokenOf, seatBadge, siblingInstanceOf } from "./seat-labels";
 
   interface Props {
     room: RoomDetail;
@@ -29,6 +31,8 @@
     label: string;
     hint: string | null;
     kind: "everyone" | RoomSeatKind;
+    /** The badge a remote seat wears in the menu; null for `@everyone` and local agents. */
+    badge: { label: string; tone: "neutral" | "accent" | "positive" | "danger" } | null;
   }
 
   interface StagedRoomFile {
@@ -194,18 +198,16 @@
 
   const archived = $derived(room.status === "archived");
 
-  /** The `@handle` a seat answers to: the agent name after `agent:`. */
-  function slugOf(seatId: string): string {
-    return seatId.replace(/^agent:/, "");
-  }
-
   const allMentionOptions = $derived.by<MentionOption[]>(() => {
+    // A seat is `@`-ed by its leaf slug; when two seats share one, the full slug keeps them apart.
+    const seatIds = room.roster.map((seat) => seat.seat_id);
     const seats: MentionOption[] = room.roster.map((seat) => ({
       id: seat.seat_id,
-      token: slugOf(seat.seat_id),
+      token: mentionTokenOf(seat.seat_id, seatIds),
       label: seat.display_name,
       hint: seat.role,
       kind: seat.kind,
+      badge: seatBadge(seat.kind, seat.instance ?? siblingInstanceOf(seat.seat_id)),
     }));
     return [
       {
@@ -214,6 +216,7 @@
         label: "everyone",
         hint: "Queue every active participant once",
         kind: "everyone",
+        badge: null,
       },
       ...seats,
     ];
@@ -416,6 +419,9 @@
             <span class="mention-token">@{option.token}</span>
             {#if option.kind !== "everyone"}
               <span class="mention-label"> {option.label}</span>
+            {/if}
+            {#if option.badge !== null}
+              <Badge tone={option.badge.tone}>{option.badge.label}</Badge>
             {/if}
             {#if option.hint !== null && option.hint.trim() !== ""}
               <span class="mention-hint">{option.hint}</span>

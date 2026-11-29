@@ -468,6 +468,7 @@ mod tests {
                 topic: Some("Design sync".to_owned()),
                 seat_ids: vec!["agent:scout".to_owned(), "agent:helper".to_owned()],
                 routing_mode: residuum_rooms::RoomRoutingMode::default(),
+                pinned: false,
             })
             .await
             .unwrap();
@@ -503,6 +504,7 @@ mod tests {
                 topic: Some("Private ops".to_owned()),
                 seat_ids: vec!["agent:other".to_owned()],
                 routing_mode: residuum_rooms::RoomRoutingMode::default(),
+                pinned: false,
             })
             .await
             .unwrap();
@@ -861,6 +863,7 @@ mod tests {
                 topic: None,
                 seat_ids: vec!["agent:scout".to_owned()],
                 routing_mode: residuum_rooms::RoomRoutingMode::default(),
+                pinned: false,
             })
             .await
             .unwrap();
@@ -922,6 +925,7 @@ mod tests {
                 topic: None,
                 seat_ids: vec!["agent:scout".to_owned()],
                 routing_mode: residuum_rooms::RoomRoutingMode::default(),
+                pinned: false,
             })
             .await
             .unwrap();

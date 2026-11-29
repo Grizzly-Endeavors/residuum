@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use residuum_inference::system_one::{Answer, Question, SystemOneError, SystemOneService};
 
-use crate::types::{RoomMessage, RoomSeat};
+use crate::types::{RoomMessage, RoomSeat, RoomSeatKind};
 
 /// The question key sent to System 1 for room speaker selection.
 pub const SPEAKER_QUESTION_KEY: &str = "next_speaker";
@@ -143,7 +143,11 @@ pub(crate) fn build_choice_request(
         )),
     );
     for seat in eligible_seats {
-        let kind_label = "local";
+        let kind_label = match seat.kind {
+            RoomSeatKind::Local => "local",
+            RoomSeatKind::SiblingA2a => "sibling_a2a",
+            RoomSeatKind::ExternalA2a => "external_a2a",
+        };
         let role = seat
             .role
             .as_deref()
@@ -329,6 +333,7 @@ mod tests {
             kind: RoomSeatKind::Local,
             display_name: "Scout".to_owned(),
             role: Some("Research and fact finding".to_owned()),
+            instance: None,
         }]
     }
 
