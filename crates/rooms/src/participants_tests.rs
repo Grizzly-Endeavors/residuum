@@ -159,14 +159,14 @@ async fn spawn_mock_a2a_server(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let canceled = Arc::new(AtomicBool::new(false));
-    let srv_task = tokio::spawn(async move {
+    let srv_task = residuum_core::util::spawn_in_span(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
             let captured_conn = Arc::clone(&captured);
             let canceled_conn = Arc::clone(&canceled);
-            tokio::spawn(async move {
+            residuum_core::util::spawn_in_span(async move {
                 let mut buf = vec![0_u8; 16_384];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
@@ -203,12 +203,12 @@ async fn spawn_streaming_artifact_mock_server()
 -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let srv_task = tokio::spawn(async move {
+    let srv_task = residuum_core::util::spawn_in_span(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            tokio::spawn(async move {
+            residuum_core::util::spawn_in_span(async move {
                 let mut buf = vec![0_u8; 16_384];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
@@ -490,8 +490,9 @@ async fn a2a_driver_cancels_in_flight_and_input_required_tasks() {
     let dir_work = tempfile::tempdir().unwrap();
     let driver_work = Arc::new(A2aRoomDriver::new(hub_work, dir_work.path().to_path_buf()));
     let driver_bg = Arc::clone(&driver_work);
-    let turn_handle =
-        tokio::spawn(async move { driver_bg.run_remote_turn(turn_request("Long job")).await });
+    let turn_handle = residuum_core::util::spawn_in_span(async move {
+        driver_bg.run_remote_turn(turn_request("Long job")).await
+    });
 
     residuum_core::testing::wait::until("in_flight task recorded", || async {
         (!driver_work.in_flight.lock().await.is_empty()).then_some(())
@@ -860,10 +861,10 @@ async fn a2a_driver_candidates_refresh_stale_cards() {
 async fn spawn_blackhole_server() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    residuum_core::util::spawn_in_span(async move {
         while let Ok((socket, _)) = listener.accept().await {
             // Hold the connection open without reading or writing.
-            tokio::spawn(async move {
+            residuum_core::util::spawn_in_span(async move {
                 let _held = socket;
                 std::future::pending::<()>().await;
             });
@@ -879,7 +880,7 @@ async fn listing_candidates_does_not_wait_out_a_card_fetch_on_an_unreachable_rem
     // Registration records the sibling as pending (a retry due right away)
     // and then sits on a card fetch the remote never answers.
     let hub_bg = Arc::clone(&hub);
-    let registration = tokio::spawn(async move {
+    let registration = residuum_core::util::spawn_in_span(async move {
         hub_bg
             .register_external(
                 "ops/planner".to_owned(),

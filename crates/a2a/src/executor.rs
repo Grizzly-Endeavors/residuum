@@ -1783,6 +1783,13 @@ mod tests {
             SessionEventKind::TurnEnded {
                 turn_id: "turn-child".to_string(),
             },
+            // Positive sync point on the lossless FIFO session bus: arriving
+            // as Working proves TurnEnded was processed while the child was
+            // still live and kept the stream open instead of closing it.
+            SessionEventKind::Response {
+                turn_id: "turn-child".to_string(),
+                content: "still waiting on child".to_string(),
+            },
         ] {
             publish_session_event(&publisher, &address, "run-room-children", kind).await;
         }
@@ -1794,15 +1801,27 @@ mod tests {
             matches!(first, StreamResponse::StatusUpdate(ev) if ev.status.state == TaskState::Working),
             "expected Working status update"
         );
+        let second =
+            residuum_core::testing::wait::guarded("post-turn-ended working status", stream.next())
+                .await
+                .unwrap()
+                .unwrap();
         assert!(
-            matches!(
-                tokio::time::timeout(std::time::Duration::from_millis(300), stream.next()).await,
-                Err(tokio::time::error::Elapsed { .. })
-            ),
+            matches!(second, StreamResponse::StatusUpdate(ev) if ev.status.state == TaskState::Working),
             "room turn must keep streaming while a child subagent is live"
         );
 
-        // Child finishes: the next TurnEnded ends the turn as Failed.
+        // Child finishes after an error: the next TurnEnded ends the turn as Failed.
+        publish_session_event(
+            &publisher,
+            &address,
+            "run-room-children",
+            SessionEventKind::Error {
+                message: "tool exploded".to_string(),
+                details: None,
+            },
+        )
+        .await;
         registry.remove(&SessionAddress::from("child-session"), "run-child");
         publish_session_event(
             &publisher,

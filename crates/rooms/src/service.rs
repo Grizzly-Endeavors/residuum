@@ -5413,15 +5413,15 @@ mod tests {
     struct CloseOverlap {
         in_flight: AtomicU64,
         peak: AtomicU64,
-        arrived: tokio::sync::Notify,
+        barrier: tokio::sync::Barrier,
     }
 
     impl CloseOverlap {
-        fn new() -> Arc<Self> {
+        fn new(expected_concurrent: usize) -> Arc<Self> {
             Arc::new(Self {
                 in_flight: AtomicU64::new(0),
                 peak: AtomicU64::new(0),
-                arrived: tokio::sync::Notify::new(),
+                barrier: tokio::sync::Barrier::new(expected_concurrent),
             })
         }
     }
@@ -5563,23 +5563,9 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(overlap) = overlap {
-                // Register for the next arrival before counting ourselves in,
-                // so a close that arrives meanwhile cannot be missed.
-                let arrived = overlap.arrived.notified();
-                tokio::pin!(arrived);
-                let _ = arrived.as_mut().enable();
                 let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 overlap.peak.fetch_max(now, Ordering::SeqCst);
-                if now >= 2 {
-                    // Not alone: wake whoever was waiting for company (an
-                    // arrival of one must not wake itself).
-                    overlap.arrived.notify_waiters();
-                }
-                if now == 1 {
-                    // Alone so far: return once another close arrives, or
-                    // after a bounded wait when this one is on its own.
-                    drop(tokio::time::timeout(Duration::from_secs(3), arrived).await);
-                }
+                overlap.barrier.wait().await;
                 overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
             }
             Ok(())
@@ -6198,7 +6184,7 @@ mod tests {
                 true,
             ),
         ]);
-        let overlap = CloseOverlap::new();
+        let overlap = CloseOverlap::new(2);
         remote
             .close_overlap
             .lock()
@@ -6212,7 +6198,12 @@ mod tests {
         )
         .await;
 
-        service.delete_room(&room_id).await.unwrap();
+        residuum_core::testing::wait::guarded(
+            "concurrent remote closes",
+            service.delete_room(&room_id),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             overlap.peak.load(Ordering::SeqCst),

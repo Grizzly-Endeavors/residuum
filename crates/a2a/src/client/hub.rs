@@ -163,25 +163,6 @@ impl A2aClientHub {
         out
     }
 
-    /// [`snapshot`](Self::snapshot) without waiting on the lock, for callers
-    /// on a synchronous path (the rooms candidate list). `None` when another
-    /// task holds the registry: the background refresher keeps cards current,
-    /// so the caller can simply try again next request.
-    pub fn try_snapshot(&self) -> Option<Vec<AgentSnapshot>> {
-        let agents = self.agents.try_read().ok()?;
-        let mut out: Vec<AgentSnapshot> = agents
-            .iter()
-            .map(|(name, rec)| AgentSnapshot {
-                name: name.clone(),
-                url: rec.url.clone(),
-                source: rec.source,
-                status: rec.status.clone(),
-            })
-            .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Some(out)
-    }
-
     /// (Re)load agents from `config/a2a.json`. Config-sourced agents no
     /// longer in the file are removed. A name also registered as a sibling
     /// (relay-sibling discovery) is overridden by the config entry — config
@@ -595,11 +576,11 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A card server that holds each request until a second one is in flight
-    /// too (or `give_up` elapses), and records the most requests it ever saw
-    /// in flight at once.
+    /// A card server that holds each request at a barrier until
+    /// `expected_concurrent` requests are in flight together, and records the
+    /// most requests it ever saw in flight at once.
     async fn spawn_barrier_card_server(
-        give_up: std::time::Duration,
+        expected_concurrent: usize,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -608,7 +589,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let arrivals = Arc::new(tokio::sync::Semaphore::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(expected_concurrent));
         let served_peak = Arc::clone(&peak);
         residuum_core::util::spawn_in_span(async move {
             loop {
@@ -617,15 +598,12 @@ mod tests {
                 };
                 let in_flight = Arc::clone(&in_flight);
                 let served = Arc::clone(&served_peak);
-                let arrivals = Arc::clone(&arrivals);
+                let barrier = Arc::clone(&barrier);
                 residuum_core::util::spawn_in_span(async move {
                     let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                     served.fetch_max(now, Ordering::SeqCst);
                     let _read_result = socket.read(&mut [0_u8; 4096]).await;
-                    arrivals.add_permits(1);
-                    // Proceed once another request has also arrived (both then
-                    // take a permit), or when `give_up` passes for a lone one.
-                    drop(tokio::time::timeout(give_up, arrivals.acquire()).await);
+                    barrier.wait().await;
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                     let body = format!(
                         r#"{{"name":"partner","description":"a test agent","version":"1.0",
@@ -650,7 +628,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let hub = A2aClientHub::new();
-        let (url, peak) = spawn_barrier_card_server(std::time::Duration::from_secs(4)).await;
+        let (url, peak) = spawn_barrier_card_server(2).await;
         let desired: HashMap<String, A2aAgentEntry> = ["alpha", "beta"]
             .into_iter()
             .map(|name| {
@@ -665,7 +643,11 @@ mod tests {
             })
             .collect();
 
-        hub.set_config_agents(desired).await;
+        residuum_core::testing::wait::guarded(
+            "concurrent card fetches",
+            hub.set_config_agents(desired),
+        )
+        .await;
 
         assert!(
             matches!(hub.snapshot().await.as_slice(), [a, b]
