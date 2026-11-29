@@ -299,9 +299,13 @@ const SAMPLES: Record<RequestFunction, Sample[]> = {
         topic: "API review",
         seat_ids: ["agent:atlas"],
         routing_mode: "mentions_only",
+        pinned: true,
       }),
   ],
-  patchRoom: [(a) => a.patchRoom("room_01jcv8k9m2p4q7", { routing_mode: "auto" })],
+  patchRoom: [
+    (a) => a.patchRoom("room_01jcv8k9m2p4q7", { routing_mode: "auto" }),
+    (a) => a.patchRoom("room_01jcv8k9m2p4q7", { pinned: false }),
+  ],
   markRoomRead: [(a) => a.markRoomRead("room_01jcv8k9m2p4q7", 3)],
   postRoomMessage: [
     (a) => a.postRoomMessage("room_01jcv8k9m2p4q7", { content: "Hello", upload_ids: [] }),

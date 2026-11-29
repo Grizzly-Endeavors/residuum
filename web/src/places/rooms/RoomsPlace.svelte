@@ -9,11 +9,15 @@
   // PR 2: Capture notes asks the hub to write minutes for everything said
   // since the last capture. Minutes render in a collapsible card above the
   // transcript; each slice's file opens in the team file panel.
+  //
+  // PR 3: a room can be pinned to the rail, and seats can live on a sibling
+  // hub or outside the house over A2A. Those seats wear a badge wherever
+  // they're named, and an external seat gets one notice above the transcript.
   import { onDestroy, tick, untrack } from "svelte";
   import Prose from "../../feed/Prose.svelte";
   import { displayState } from "../../lib/agent-display-state";
   import { hub } from "../../lib/hub.svelte";
-  import type { RoomDetail, RoomMeetingRecord, RoomSeat } from "../../lib/hub-types";
+  import type { RoomDetail, RoomMeetingRecord, RoomMessage, RoomSeat } from "../../lib/hub-types";
   import { Icon } from "../../lib/icons";
   import { roomsStore, type RoomTurnStateSnapshot } from "../../lib/rooms.svelte";
   import { router } from "../../lib/router.svelte";
@@ -38,6 +42,7 @@
   import NewRoomDialog from "./NewRoomDialog.svelte";
   import RoomComposer from "./RoomComposer.svelte";
   import RoomRosterDrawer from "./RoomRosterDrawer.svelte";
+  import { seatBadge, siblingInstanceOf } from "./seat-labels";
 
   interface Props {
     room: string | null;
@@ -56,6 +61,7 @@
   let confirmDeleteOpen = $state(false);
   let confirmArchiveOpen = $state(false);
   let routingBusy = $state(false);
+  let pinning = $state(false);
   let capturingNotes = $state(false);
   let archiving = $state(false);
   let reopening = $state(false);
@@ -289,6 +295,33 @@
     routingBusy = false;
   }
 
+  /** Pin or unpin the room; a pinned room stays listed in the rail. */
+  async function togglePin(): Promise<void> {
+    if (openRoom === null || pinning || openRoom.status !== "active") return;
+    pinning = true;
+    await roomsStore.setPinned(openRoom.id, !openRoom.pinned);
+    pinning = false;
+  }
+
+  /** A roster seat's badge: `EXT A2A`, its sibling hub, or nothing for a local agent. */
+  function rosterSeatBadge(seat: RoomSeat): ReturnType<typeof seatBadge> {
+    return seatBadge(seat.kind, seat.instance ?? siblingInstanceOf(seat.seat_id));
+  }
+
+  /** An author's badge from the message alone: the roster knows its hub if it's seated. */
+  function authorBadge(
+    msg: Pick<RoomMessage, "seat_id" | "seat_kind">,
+  ): ReturnType<typeof seatBadge> {
+    if (msg.seat_kind === null) return null;
+    const seated = openRoom?.roster.find((seat) => seat.seat_id === msg.seat_id);
+    return seatBadge(msg.seat_kind, seated?.instance ?? siblingInstanceOf(msg.seat_id ?? ""));
+  }
+
+  /** True while an external A2A agent is seated: what the owner says here leaves the house. */
+  const hasExternalSeat = $derived(
+    openRoom?.roster.some((seat) => seat.kind === "external_a2a") ?? false,
+  );
+
   /** Capture notes for everything said since the last capture; the hub writes the minutes. */
   async function handleCaptureNotes(): Promise<void> {
     if (openRoom === null || capturingNotes) return;
@@ -423,6 +456,9 @@
                         {#if summary.paused_at_cap && summary.status === "active"}
                           <Badge tone="neutral">Paused</Badge>
                         {/if}
+                        {#if summary.pinned && summary.status === "active"}
+                          <Badge tone="neutral">Pinned</Badge>
+                        {/if}
                         <time
                           class="room-row-time"
                           datetime={summary.updated_at}
@@ -482,6 +518,20 @@
         {#if openRoom.status === "active"}
           <Button
             size="sm"
+            icon="pin"
+            pressed={openRoom.pinned}
+            loading={pinning}
+            title={openRoom.pinned
+              ? "Pinned to the rail under Rooms. Click to unpin."
+              : "Keep this room listed in the rail under Rooms."}
+            onclick={() => void togglePin()}
+          >
+            {openRoom.pinned ? "Unpin" : "Pin"}
+          </Button>
+        {/if}
+        {#if openRoom.status === "active"}
+          <Button
+            size="sm"
             icon="document"
             loading={capturingNotes}
             disabled={capturingNotes ||
@@ -520,13 +570,17 @@
   </PlaceHeader>
 
   {#if openRoom !== null}
-    <div class="room-roster-bar" aria-label="Room participants">
-      <ul class="room-seat-chips">
+    <div class="room-roster-bar">
+      <ul class="room-seat-chips" aria-label="Room participants">
         {#each openRoom.roster as seat (seat.seat_id)}
           {@const isWorking = turnState.activeTurn?.seat_id === seat.seat_id}
+          {@const badge = rosterSeatBadge(seat)}
           <li class="room-seat-chip" data-working={isWorking || undefined}>
             <StatusDot state={seatDotState(seat)} working={isWorking} />
             <span class="room-seat-name">{seat.display_name}</span>
+            {#if badge !== null}
+              <Badge tone={badge.tone}>{badge.label}</Badge>
+            {/if}
           </li>
         {/each}
       </ul>
@@ -549,6 +603,15 @@
         {/if}
       </button>
     </div>
+    {#if hasExternalSeat}
+      <p class="room-external-note" role="note">
+        <Icon name="info" size={14} />
+        <span>
+          An external agent sits in this room. Everything posted here, attachments included, is sent
+          outside this hub.
+        </span>
+      </p>
+    {/if}
     <div id={detailsBodyId} class="room-details" hidden={!detailsExpanded}>
       {#if openRoom.routing_mode === "auto"}
         <p>
@@ -764,6 +827,12 @@
                   <article class="room-agent-msg">
                     <header class="room-agent-head">
                       <span class="room-agent-author">{msg.author_name}</span>
+                      {#if msg.seat_kind !== null}
+                        {@const badge = authorBadge(msg)}
+                        {#if badge !== null}
+                          <Badge tone={badge.tone}>{badge.label}</Badge>
+                        {/if}
+                      {/if}
                       <time class="room-msg-time" datetime={msg.timestamp}>
                         {messageTimeLabel(msg.timestamp, now)}
                       </time>
@@ -868,7 +937,12 @@
       {/key}
     </footer>
 
-    <RoomRosterDrawer bind:open={rosterOpen} room={openRoom} candidates={roomsStore.candidates} />
+    <RoomRosterDrawer
+      bind:open={rosterOpen}
+      room={openRoom}
+      candidates={roomsStore.candidates}
+      loading={roomsStore.candidatesLoading}
+    />
 
     <ConfirmDialog
       bind:open={confirmArchiveOpen}
@@ -892,6 +966,7 @@
 <NewRoomDialog
   bind:open={newRoomOpen}
   candidates={roomsStore.candidates}
+  loading={roomsStore.candidatesLoading}
   oncreated={onRoomCreated}
 />
 
@@ -1046,6 +1121,26 @@
   .room-seat-name {
     color: var(--color-text);
     font-weight: var(--font-weight-medium);
+  }
+
+  .room-external-note {
+    display: flex;
+    flex: none;
+    align-items: flex-start;
+    gap: var(--space-8);
+    margin: 0;
+    padding: var(--space-6) var(--space-24);
+    border-bottom: 1px solid var(--color-line-soft);
+    background: var(--color-stone-2);
+    color: var(--color-text-2);
+    font-size: var(--font-size-xs);
+    --leading: var(--line-height-ui);
+
+    & :global(svg) {
+      flex: none;
+      margin-top: 1px;
+      color: var(--color-text-3);
+    }
   }
 
   .room-details-toggle {

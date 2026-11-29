@@ -61,9 +61,10 @@ export interface RoomErrorNotice {
   seatId: string | null;
 }
 
-/** What a create form sends when it doesn't care about routing. */
-export type NewRoomRequest = Omit<CreateRoomRequest, "routing_mode"> & {
+/** What a create form sends when it doesn't care about routing or pinning. */
+export type NewRoomRequest = Omit<CreateRoomRequest, "routing_mode" | "pinned"> & {
   routing_mode?: CreateRoomRequest["routing_mode"];
+  pinned?: boolean;
 };
 
 export interface RoomTurnStateSnapshot {
@@ -92,6 +93,16 @@ function byUpdatedDesc(a: RoomSummary, b: RoomSummary): number {
   return a.updated_at > b.updated_at ? -1 : 1;
 }
 
+/**
+ * Pinned rooms read in a stable order that doesn't jump as they get messages:
+ * by name with `localeCompare`, then by id when two names match.
+ */
+function byPinnedName(a: RoomSummary, b: RoomSummary): number {
+  const byName = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  if (byName !== 0) return byName;
+  return a.id < b.id ? -1 : 1;
+}
+
 function summaryFromDetail(detail: RoomDetail): RoomSummary {
   return {
     id: detail.id,
@@ -107,6 +118,7 @@ function summaryFromDetail(detail: RoomDetail): RoomSummary {
     unread_count: detail.unread_count,
     paused_at_cap: detail.window.paused_at_cap,
     minutes_shared_path: detail.minutes.shared_path,
+    pinned: detail.pinned,
   };
 }
 
@@ -151,8 +163,12 @@ function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T
 export class RoomsStore {
   /** All rooms (active + archived), newest update first. */
   rooms = $state<RoomSummary[]>([]);
-  /** Running local agents that can be seated in a room. */
+  /** Every seat a room can take: running local agents, sibling hubs, and external A2A agents. */
   candidates = $state<RoomRosterCandidate[]>([]);
+  /** Whether a candidates fetch is in flight (a remote peer can hold it for seconds). */
+  candidatesLoading = $state(false);
+  /** Whether the candidates have completed at least once. */
+  candidatesLoaded = $state(false);
   /** The currently opened room detail, or null. */
   currentRoom = $state<RoomDetail | null>(null);
   /** Transcript slice for `currentRoom`, oldest to newest. */
@@ -180,6 +196,14 @@ export class RoomsStore {
 
   readonly activeRooms = $derived(this.rooms.filter((room) => room.status === "active"));
   readonly archivedRooms = $derived(this.rooms.filter((room) => room.status === "archived"));
+  /**
+   * The Rail's nested list: pinned rooms that are still active, by name then
+   * id. An archived room leaves the list even while it stays pinned, so
+   * reopening puts it straight back.
+   */
+  readonly pinnedRooms = $derived(
+    this.rooms.filter((room) => room.status === "active" && room.pinned).sort(byPinnedName),
+  );
   /** Agent messages unread across every active room; the Rail's badge. */
   readonly unreadTotal = $derived(
     this.activeRooms.reduce((sum, room) => sum + room.unread_count, 0),
@@ -221,12 +245,16 @@ export class RoomsStore {
 
   /** Fetch the running local agents a room can seat. */
   async refreshCandidates(): Promise<void> {
+    this.candidatesLoading = true;
     try {
       const response = await fetchRoomCandidates();
       this.candidates = response.candidates;
+      this.candidatesLoaded = true;
       this.error = null;
     } catch (err) {
       this.error = userErrorMessage(err, { action: "Couldn't load eligible room participants." });
+    } finally {
+      this.candidatesLoading = false;
     }
   }
 
@@ -340,7 +368,7 @@ export class RoomsStore {
 
   /** Create a room; seats route by `@mention` unless the form says otherwise. */
   async createRoom(request: NewRoomRequest): Promise<RoomDetailResponse | null> {
-    const full: CreateRoomRequest = { routing_mode: "mentions_only", ...request };
+    const full: CreateRoomRequest = { routing_mode: "mentions_only", pinned: false, ...request };
     this.error = null;
     try {
       const response = await apiCreateRoom(full);
@@ -357,6 +385,22 @@ export class RoomsStore {
   }
 
   async patchRoom(id: string, request: PatchRoomRequest): Promise<RoomDetail | null> {
+    return this.sendPatch(id, request, "Couldn't update the meeting room.");
+  }
+
+  /**
+   * Pin or unpin a room. Sent on its own, so it can't collide with a roster
+   * or rename PATCH in flight, and folded like any other mutation answer.
+   */
+  async setPinned(id: string, pinned: boolean): Promise<RoomDetail | null> {
+    return this.sendPatch(id, { pinned }, "Couldn't pin the meeting room.");
+  }
+
+  private async sendPatch(
+    id: string,
+    request: PatchRoomRequest,
+    failure: string,
+  ): Promise<RoomDetail | null> {
     this.error = null;
     try {
       const detail = await apiPatchRoom(id, request);
@@ -364,7 +408,7 @@ export class RoomsStore {
       this.applyDetail(detail);
       return detail;
     } catch (err) {
-      this.error = userErrorMessage(err, { action: "Couldn't update the meeting room." });
+      this.error = userErrorMessage(err, { action: failure });
       return null;
     }
   }
@@ -543,6 +587,7 @@ export class RoomsStore {
             created_at: msg.room.created_at,
             updated_at: msg.room.updated_at,
             archived_at: msg.room.archived_at,
+            pinned: msg.room.pinned,
             roster: msg.room.roster,
             last_seq: msg.room.last_seq,
             unread_count: unread,
@@ -666,9 +711,16 @@ export class RoomsStore {
     this.upsertSummary(summaryFromDetail(detail));
   }
 
-  /** Adopt a detail-only answer (patch, stop, continue, reopen). */
+  /**
+   * Adopt a detail-only answer (patch, stop, continue, reopen). A mutation
+   * that lands while the viewed room is still loading is adopted too: it
+   * superseded that load, so nothing else was going to fill the view.
+   */
   private applyDetail(detail: RoomDetail): void {
-    if (this.viewingRoomId === detail.id && this.currentRoom?.id === detail.id) {
+    if (
+      this.viewingRoomId === detail.id &&
+      (this.currentRoom?.id === detail.id || this.currentRoom === null)
+    ) {
       this.currentRoom = detail;
     }
     this.turnStates = { ...this.turnStates, [detail.id]: turnStateFromDetail(detail) };

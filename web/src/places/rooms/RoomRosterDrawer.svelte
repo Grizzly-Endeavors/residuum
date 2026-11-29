@@ -5,17 +5,30 @@
     RoomRoutingMode,
     RoomRosterCandidate,
     RoomSeat,
+    RoomSeatKind,
   } from "../../lib/hub-types";
   import { roomsStore } from "../../lib/rooms.svelte";
-  import { Badge, Banner, Button, Dialog, StatusDot, TextField, Toggle } from "../../lib/ui";
+  import {
+    Badge,
+    Banner,
+    Button,
+    Dialog,
+    Spinner,
+    StatusDot,
+    TextField,
+    Toggle,
+  } from "../../lib/ui";
+  import { leafSlugOf, seatBadge, siblingInstanceOf } from "./seat-labels";
 
   interface Props {
     open: boolean;
     room: RoomDetail;
     candidates: readonly RoomRosterCandidate[];
+    /** True while the candidates are being fetched; a remote peer can hold that for seconds. */
+    loading?: boolean;
   }
 
-  let { open = $bindable(false), room, candidates }: Props = $props();
+  let { open = $bindable(false), room, candidates, loading = false }: Props = $props();
 
   let busySeatId = $state<string | null>(null);
   let actionError = $state<string | null>(null);
@@ -55,10 +68,12 @@
   const availableCandidates = $derived(
     candidates.filter((candidate) => !rosterIds.has(candidate.seat_id)),
   );
+  /** An empty list means "none to add" only once the candidates have loaded. */
+  const loadingCandidates = $derived(loading && availableCandidates.length === 0);
 
-  /** The `@handle` a seat answers to: the agent name after `agent:`. */
-  function slugOf(seatId: string): string {
-    return seatId.replace(/^agent:/, "");
+  /** A seated or addable seat's badge: `EXT A2A`, its sibling hub, or none for a local agent. */
+  function badgeOf(kind: RoomSeatKind, instance: string | null | undefined, seatId: string) {
+    return seatBadge(kind, instance ?? siblingInstanceOf(seatId));
   }
 
   async function setRouting(mode: RoomRoutingMode): Promise<void> {
@@ -123,7 +138,7 @@
 <Dialog
   bind:open
   title="Room roster"
-  description="Rename the room, change its topic, and manage who is in {room.name}."
+  description="Rename the room, change its topic, and manage who is in {room.name}: local agents, sibling hubs, or outside partners."
   size="md"
   fullscreenOnPhone
   onclose={() => {
@@ -181,13 +196,17 @@
       <ul class="roster-list">
         {#each room.roster as seat (seat.seat_id)}
           {@const used = room.window.per_seat_used[seat.seat_id] ?? 0}
-          {@const handle = slugOf(seat.seat_id)}
+          {@const handle = leafSlugOf(seat.seat_id)}
+          {@const badge = badgeOf(seat.kind, seat.instance, seat.seat_id)}
           <li class="roster-item">
             <div class="roster-info">
               <div class="roster-title-row">
                 <span class="roster-name">{seat.display_name}</span>
                 {#if handle !== "" && seat.display_name.toLowerCase() !== handle.toLowerCase()}
                   <span class="roster-handle">@{handle}</span>
+                {/if}
+                {#if badge !== null}
+                  <Badge tone={badge.tone}>{badge.label}</Badge>
                 {/if}
                 {#if used > 0}
                   <span class="roster-turns">{used}/3 turns</span>
@@ -217,12 +236,18 @@
 
     <section class="roster-section" aria-label="Add participants">
       <h3 class="roster-heading">Add participants</h3>
-      {#if availableCandidates.length === 0}
+      {#if loadingCandidates}
+        <p class="roster-empty roster-loading" role="status">
+          <Spinner size={14} />
+          Loading participants…
+        </p>
+      {:else if availableCandidates.length === 0}
         <p class="roster-empty">All eligible agents are already on this roster.</p>
       {:else}
         <ul class="roster-list">
           {#each availableCandidates as candidate (candidate.seat_id)}
-            {@const handle = slugOf(candidate.seat_id)}
+            {@const handle = leafSlugOf(candidate.seat_id)}
+            {@const badge = badgeOf(candidate.kind, candidate.instance, candidate.seat_id)}
             <li class="roster-item">
               <StatusDot state={candidate.online ? "running" : "stopped"} />
               <div class="roster-info">
@@ -230,6 +255,9 @@
                   <span class="roster-name">{candidate.display_name}</span>
                   {#if handle !== "" && candidate.display_name.toLowerCase() !== handle.toLowerCase()}
                     <span class="roster-handle">@{handle}</span>
+                  {/if}
+                  {#if badge !== null}
+                    <Badge tone={badge.tone}>{badge.label}</Badge>
                   {/if}
                   {#if !candidate.online}
                     <Badge tone="neutral">offline</Badge>
@@ -290,6 +318,12 @@
     color: var(--color-text-3);
     font-size: var(--font-size-xs);
     --leading: var(--line-height-ui);
+  }
+
+  .roster-loading {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
   }
 
   .roster-form {

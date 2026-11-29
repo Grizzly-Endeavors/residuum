@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tick } from "svelte";
+import { within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { render, screen, stubWebSocket } from "../test/component";
 import { activityFrame, snapshot } from "../test/hub-frames";
@@ -67,6 +68,7 @@ function roomSummary(id: string, overrides: Partial<RoomSummary> = {}): RoomSumm
     unread_count: 0,
     paused_at_cap: false,
     minutes_shared_path: null,
+    pinned: false,
     ...overrides,
   };
 }
@@ -328,7 +330,7 @@ describe("Rail", () => {
       "/team/workbench",
       "/team/files",
     ]);
-    // PR 1 has no pinned rooms: the Team list holds one row per place and nothing nested.
+    // No room is pinned: the Team list holds one row per place and nothing nested.
     expect(teamList.querySelectorAll("ul")).toHaveLength(0);
 
     const roomsLink = screen.getByRole("link", { name: /Rooms/ });
@@ -348,5 +350,71 @@ describe("Rail", () => {
     await router.replacePlace({ kind: "rooms", room: "room_01jcv8k9m2p4q7", tab: "active" });
     await tick();
     expect(roomsLink).toHaveAttribute("aria-current", "page");
+  });
+
+  it("nests active pinned rooms under Team → Rooms with unread counts, and leaves the rest out", async () => {
+    const user = userEvent.setup();
+    const navigate = vi.spyOn(router, "open");
+    roomsStore.rooms = [
+      roomSummary("room_01jcv8k9m2p4q7", { name: "zeta planning", pinned: true, unread_count: 2 }),
+      roomSummary("room_01jcv8k9m2p4q8", { name: "Loose Room", pinned: false, unread_count: 5 }),
+      roomSummary("room_01jcv8k9m2p4q9", {
+        name: "Alpha Sync",
+        pinned: true,
+        unread_count: 0,
+      }),
+      roomSummary("room_01jcv8k9m2p4ra", {
+        name: "Old Pinned Retro",
+        status: "archived",
+        archived_at: "2026-11-14T09:00:00Z",
+        pinned: true,
+        unread_count: 7,
+      }),
+    ];
+
+    render(Rail, { accordion: new RailAccordion(), actions: actions() });
+
+    // The nested list hangs off the Rooms row, under the Team list.
+    const roomsLi = screen.getByRole("link", { name: /Rooms/ }).closest("li");
+    expect(roomsLi).not.toBeNull();
+    const pinnedList = within(roomsLi as HTMLElement).getByRole("list", { name: "Pinned rooms" });
+    const pinnedLinks = [...pinnedList.querySelectorAll("a")];
+    expect(pinnedLinks.map((el) => el.querySelector(".rail-label")?.textContent)).toEqual([
+      "Alpha Sync",
+      "zeta planning",
+    ]);
+    // By name, case-insensitively; each opens its room.
+    expect(pinnedLinks[0]).toHaveAttribute("href", "/team/rooms/room_01jcv8k9m2p4q9");
+    expect(pinnedLinks[1]).toHaveAttribute("href", "/team/rooms/room_01jcv8k9m2p4q7");
+    expect(screen.queryByRole("link", { name: /Loose Room/ })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Old Pinned Retro/ })).toBeNull();
+
+    // Unread: a count for the room that has some, nothing for the one that doesn't.
+    expect(screen.getByRole("link", { name: "zeta planning 2 unread" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Alpha Sync" })).toBeTruthy();
+    const roomsLink = screen.getByRole("link", { name: /Rooms/ });
+    // The parent badge still counts every active room, pinned or not.
+    expect(roomsLink).toHaveTextContent("7");
+
+    // The open pinned room reads as the current page, under its row.
+    await router.replacePlace({ kind: "rooms", room: "room_01jcv8k9m2p4q9", tab: "active" });
+    await tick();
+    expect(screen.getByRole("link", { name: "Alpha Sync" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.getByRole("link", { name: "zeta planning 2 unread" })).not.toHaveAttribute(
+      "aria-current",
+    );
+
+    // Pinned rows take the arrow keys like every other row.
+    screen.getByRole("link", { name: "zeta planning 2 unread" }).focus();
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: "Alpha Sync" }));
+
+    await user.click(screen.getByRole("link", { name: "zeta planning 2 unread" }));
+    expect(navigate).toHaveBeenLastCalledWith(
+      locationAt({ kind: "rooms", room: "room_01jcv8k9m2p4q7", tab: "active" }),
+    );
   });
 });

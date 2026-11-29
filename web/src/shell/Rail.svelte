@@ -36,7 +36,8 @@
   import type { ShellActions } from "./shell-actions";
 
   // The rail: the search row, Home and Inbox, every agent with its places in
-  // an accordion, the team's places, and a footer with help and Settings. When
+  // an accordion, the team's places (the user's pinned rooms hang under
+  // Rooms), and a footer with help and Settings. When
   // the user has more than one instance, a switcher sits above the search row. At
   // phone width the same rail opens in the drawer.
 
@@ -108,19 +109,23 @@
   };
 </script>
 
+{#snippet rowLink(target: Place, label: string, icon: IconName, count = 0, countLabel = "")}
+  <a
+    class="rail-row"
+    href={formatLocation(locationAt(target))}
+    data-rail-row
+    aria-current={isCurrent(target) ? "page" : undefined}
+    onclick={(event) => follow(event, locationAt(target))}
+  >
+    <Icon name={icon} size={15} />
+    <span class="rail-label">{label}</span>
+    <Badge {count} label={countLabel} solid={target.kind === "inbox"} />
+  </a>
+{/snippet}
+
 {#snippet placeRow(target: Place, label: string, icon: IconName, count = 0, countLabel = "")}
   <li>
-    <a
-      class="rail-row"
-      href={formatLocation(locationAt(target))}
-      data-rail-row
-      aria-current={isCurrent(target) ? "page" : undefined}
-      onclick={(event) => follow(event, locationAt(target))}
-    >
-      <Icon name={icon} size={15} />
-      <span class="rail-label">{label}</span>
-      <Badge {count} label={countLabel} solid={target.kind === "inbox"} />
-    </a>
+    {@render rowLink(target, label, icon, count, countLabel)}
   </li>
 {/snippet}
 
@@ -238,7 +243,32 @@
 
     <div class="rail-heading"><span id="{uid}-team">Team</span></div>
     <ul class="rail-list" aria-labelledby="{uid}-team">
-      {@render placeRow(ROOMS, "Rooms", "users", roomsUnread, "unread")}
+      <li class="rail-rooms-item">
+        {@render rowLink(ROOMS, "Rooms", "users", roomsUnread, "unread")}
+        <!-- Pinned rooms stay in reach without opening Rooms; only active ones hang here. -->
+        {#if roomsStore.pinnedRooms.length > 0}
+          <ul class="rail-places rail-rooms" aria-label="Pinned rooms">
+            {#each roomsStore.pinnedRooms as pinned (pinned.id)}
+              {@const target = { kind: "rooms", room: pinned.id, tab: "active" } satisfies Place}
+              {@const viewing = place.kind === "rooms" && place.room === pinned.id}
+              {@const unread = viewing ? 0 : pinned.unread_count}
+              <li>
+                <a
+                  class="rail-place"
+                  href={formatLocation(locationAt(target))}
+                  data-rail-row
+                  data-room={pinned.id}
+                  aria-current={viewing ? "page" : undefined}
+                  onclick={(event) => follow(event, locationAt(target))}
+                >
+                  <span class="rail-label">{pinned.name}</span>
+                  <Badge count={unread} label="unread" />
+                </a>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </li>
       {@render placeRow(WORKBENCH, "Workbench", "grid")}
       {@render placeRow(SHARED_FILES, "Shared files", "folder")}
     </ul>
@@ -528,6 +558,12 @@
       background: var(--color-vein-bright);
       box-shadow: 0 0 6px var(--color-vein-line);
     }
+  }
+
+  /* Pinned rooms hang from the Rooms row on the same vein an agent's places use. */
+  .rail-rooms {
+    padding-bottom: var(--space-2);
+    margin-bottom: var(--space-4);
   }
 
   .rail-foot {
