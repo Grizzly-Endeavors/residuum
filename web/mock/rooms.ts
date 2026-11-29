@@ -1,8 +1,8 @@
 // The hub's `/api/hub/rooms*` routes, mirroring `crates/hub/src/http/rooms.rs`:
 // method, path, body, and status code for status code.
 //
-// PR 1 only: local seats, no minutes, no pinning, no sibling or external A2A
-// candidates. The mock stores rooms but runs no seats: a post is stored and
+// Local seats only (PR 2): no pinning, no sibling or external A2A candidates.
+// Capture notes and archive write canned minutes; no model runs. The mock stores rooms but runs no seats: a post is stored and
 // answered, and nothing replies unless a scenario says a seat would.
 import type {
   CreateRoomRequest,
@@ -13,6 +13,7 @@ import type {
   RoomDetail,
   RoomDetailResponse,
   RoomListResponse,
+  RoomMeetingRecord,
   RoomMessage,
   RoomRosterCandidate,
   RoomSeat,
@@ -20,7 +21,7 @@ import type {
   RoomSummary,
 } from "../src/lib/hub-types";
 import { Buffer } from "node:buffer";
-import { json, readJsonObject } from "./http";
+import { json, readBody, readJsonObject } from "./http";
 import { decodedParam, type Route, type RouteContext } from "./routes";
 import type { MockHub } from "./state";
 
@@ -29,6 +30,8 @@ interface MockRoom {
   messages: RoomMessage[];
   /** Attachments by id, with the bytes the GET route serves. */
   attachments: Map<string, RoomAttachment & { bytes: Buffer }>;
+  /** The latest minutes as markdown, as the real hub serves from `team/minutes/`. */
+  minutesMarkdown: string | null;
 }
 
 const roomsByHub = new WeakMap<MockHub, Map<string, MockRoom>>();
@@ -62,6 +65,7 @@ function summaryOf(detail: RoomDetail): RoomSummary {
     last_seq: detail.last_seq,
     unread_count: detail.unread_count,
     paused_at_cap: detail.window.paused_at_cap,
+    minutes_shared_path: detail.minutes.shared_path,
   };
 }
 
@@ -94,7 +98,61 @@ function seatFromId(hub: MockHub, seatId: string): RoomSeat {
 }
 
 function responseOf(entry: MockRoom): RoomDetailResponse {
-  return { room: entry.detail, messages: entry.messages };
+  const response: RoomDetailResponse = {
+    room: entry.detail,
+    messages: entry.messages,
+    minutes_markdown: entry.minutesMarkdown,
+  };
+  return response;
+}
+
+/** The highest message `seq` already covered by notes: whichever watermark is newer. */
+function capturedWatermark(detail: RoomDetail): number {
+  return Math.max(detail.last_captured_seq, detail.minutes.archived_at_seq);
+}
+
+function minutesPath(name: string, id: string, now: string, index: number): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  const suffix = index > 1 ? `-${String(index)}` : "";
+  return `team/minutes/${now.slice(0, 10)}-${slug || id}${suffix}.md`;
+}
+
+interface MinutesRange {
+  start_seq: number;
+  end_seq: number;
+  /** `null` for the final slice an archive writes; it adds no divider. */
+  divider_seq: number | null;
+  summary: string;
+}
+
+/** Append one notes slice to a room's `meetings`, minutes metadata, and markdown. */
+function writeMinutes(ctx: RouteContext, entry: MockRoom, range: MinutesRange): string {
+  const now = ctx.hub.env.clock.iso();
+  const index = entry.detail.meetings.length + 1;
+  const inboxRef = `${entry.detail.id}/user/minutes-${String(index)}`;
+  const sharedPath = minutesPath(entry.detail.name, entry.detail.id, now, index);
+  const meeting: RoomMeetingRecord = {
+    id: `rmtg_${String(index).padStart(8, "0")}`,
+    start_seq: range.start_seq,
+    end_seq: range.end_seq,
+    divider_seq: range.divider_seq,
+    shared_path: sharedPath,
+    inbox_ref: inboxRef,
+    created_at: now,
+    updated_at: now,
+  };
+  entry.detail.meetings.push(meeting);
+  entry.detail.minutes = {
+    shared_path: sharedPath,
+    archived_at_seq: range.divider_seq ?? range.end_seq,
+    inbox_ref: inboxRef,
+    updated_at: now,
+  };
+  entry.minutesMarkdown = `# Meeting Minutes: ${entry.detail.name}\n\n## Summary\n\n${range.summary}\n\n## Decisions\n\n- None recorded.\n\n## Action Items\n\n- Follow up on open items.\n`;
+  return sharedPath;
 }
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
@@ -178,8 +236,16 @@ async function createRoom(ctx: RouteContext): Promise<void> {
       selector_error: null,
     },
     active_turn: null,
+    minutes: { shared_path: null, archived_at_seq: 0, inbox_ref: null, updated_at: null },
+    meetings: [],
+    last_captured_seq: 0,
   };
-  const entry: MockRoom = { detail, messages: [], attachments: new Map() };
+  const entry: MockRoom = {
+    detail,
+    messages: [],
+    attachments: new Map(),
+    minutesMarkdown: null,
+  };
   store.set(id, entry);
   json(res, 201, responseOf(entry));
 }
@@ -360,10 +426,87 @@ function setStatus(ctx: RouteContext, entry: MockRoom, status: RoomStatus): void
   entry.detail.updated_at = now;
 }
 
-/** `POST /api/hub/rooms/{id}/archive` → 200 with detail and transcript; idempotent. */
+/**
+ * `POST /api/hub/rooms/{id}/capture-notes` → 200 with the detail, transcript, and minutes.
+ * A `409` answers an archived room or one with nothing new since the last notes.
+ */
+async function captureRoomNotes(ctx: RouteContext): Promise<void> {
+  const { req, res } = ctx;
+  const entry = findRoom(ctx);
+  if (entry === null) return;
+  // An empty body is `{}`; anything that isn't a JSON object is a bad request.
+  const raw = (await readBody(req)).trim();
+  let mode: unknown = undefined;
+  if (raw !== "") {
+    try {
+      const body: unknown = JSON.parse(raw);
+      if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error();
+      mode = (body as { mode?: unknown }).mode;
+    } catch {
+      json(res, 400, { error: "invalid JSON body" });
+      return;
+    }
+  }
+  if (mode !== undefined && mode !== "new") {
+    const shown = typeof mode === "string" ? mode : JSON.stringify(mode);
+    json(res, 400, { error: `unknown capture mode '${shown}'` });
+    return;
+  }
+  if (entry.detail.status === "archived") {
+    json(res, 409, { error: "cannot capture notes on an archived room" });
+    return;
+  }
+  const watermark = capturedWatermark(entry.detail);
+  if (entry.detail.last_seq <= watermark) {
+    json(res, 409, { error: "no new messages to capture since last meeting notes" });
+    return;
+  }
+  const endSeq = entry.detail.last_seq;
+  const dividerSeq = endSeq + 1;
+  const now = ctx.hub.env.clock.iso();
+  const sharedPath = writeMinutes(ctx, entry, {
+    start_seq: watermark + 1,
+    end_seq: endSeq,
+    divider_seq: dividerSeq,
+    summary: `Captured notes covering messages ${String(watermark + 1)} to ${String(endSeq)}.`,
+  });
+  entry.messages.push({
+    seq: dividerSeq,
+    id: `rmsg_${String(dividerSeq).padStart(12, "0")}`,
+    room_id: entry.detail.id,
+    kind: "system",
+    seat_id: null,
+    author_name: "System",
+    seat_kind: null,
+    content: `Notes captured — saved to \`${sharedPath}\`.`,
+    attachments: [],
+    timestamp: now,
+  });
+  entry.detail.last_seq = dividerSeq;
+  entry.detail.last_read_seq = dividerSeq;
+  entry.detail.unread_count = 0;
+  entry.detail.last_captured_seq = dividerSeq;
+  entry.detail.updated_at = now;
+  json(res, 200, responseOf(entry));
+}
+
+/**
+ * `POST /api/hub/rooms/{id}/archive` → 200 with detail, transcript, and minutes; idempotent.
+ * Archiving writes notes for anything said since the last capture and leaves
+ * the existing minutes alone when the room is already caught up.
+ */
 function archiveRoom(ctx: RouteContext): void {
   const entry = findRoom(ctx);
   if (entry === null) return;
+  const watermark = capturedWatermark(entry.detail);
+  if (entry.detail.last_seq > watermark) {
+    writeMinutes(ctx, entry, {
+      start_seq: watermark + 1,
+      end_seq: entry.detail.last_seq,
+      divider_seq: null,
+      summary: `Final notes covering messages ${String(watermark + 1)} to ${String(entry.detail.last_seq)}.`,
+    });
+  }
   setStatus(ctx, entry, "archived");
   json(ctx.res, 200, responseOf(entry));
 }
@@ -426,6 +569,11 @@ export const roomsRoutes: readonly Route[] = [
   { method: "POST", pattern: /^\/api\/hub\/rooms\/([^/]+)\/messages$/, handler: postMessage },
   { method: "POST", pattern: /^\/api\/hub\/rooms\/([^/]+)\/continue$/, handler: continueRoom },
   { method: "POST", pattern: /^\/api\/hub\/rooms\/([^/]+)\/stop$/, handler: stopRoom },
+  {
+    method: "POST",
+    pattern: /^\/api\/hub\/rooms\/([^/]+)\/capture-notes$/,
+    handler: captureRoomNotes,
+  },
   { method: "POST", pattern: /^\/api\/hub\/rooms\/([^/]+)\/archive$/, handler: archiveRoom },
   { method: "POST", pattern: /^\/api\/hub\/rooms\/([^/]+)\/reopen$/, handler: reopenRoom },
 ];

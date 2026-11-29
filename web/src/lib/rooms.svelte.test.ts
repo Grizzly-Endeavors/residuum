@@ -45,6 +45,7 @@ function makeSummary(id: string, overrides: Partial<RoomSummary> = {}): RoomSumm
     last_seq: 2,
     unread_count: 0,
     paused_at_cap: false,
+    minutes_shared_path: null,
     ...overrides,
   };
 }
@@ -75,6 +76,9 @@ function makeDetail(id: string, overrides: Partial<RoomDetail> = {}): RoomDetail
       selector_error: null,
     },
     active_turn: null,
+    minutes: { shared_path: null, archived_at_seq: 0, inbox_ref: null, updated_at: null },
+    meetings: [],
+    last_captured_seq: 0,
     ...overrides,
   };
 }
@@ -96,7 +100,7 @@ function makeMessage(seq: number, overrides: Partial<RoomMessage> = {}): RoomMes
 }
 
 function detailResponse(room: RoomDetail, messages: RoomMessage[]): RoomDetailResponse {
-  return { room, messages };
+  return { room, messages, minutes_markdown: null };
 }
 
 const ACTIVE_TURN = {
@@ -947,5 +951,140 @@ describe("RoomsStore", () => {
       });
       expect(store.errors[ROOM]).toBeUndefined();
     });
+  });
+
+  it("captureNotes posts mode='new', updates room detail/messages/minutes, and handles 409 errors", async () => {
+    const id = "room_01jcv8k9m2p4q7";
+    const capturedMeeting = {
+      id: "rmtg_01jcv8m9000001",
+      start_seq: 1,
+      end_seq: 2,
+      divider_seq: 3,
+      shared_path: "team/minutes/2026-11-14-architecture-sync.md",
+      inbox_ref: "scout/user/min-1",
+      created_at: "2026-11-14T10:06:00Z",
+      updated_at: "2026-11-14T10:06:00Z",
+    };
+    const dividerMsg = makeMessage(3, {
+      kind: "system",
+      seat_id: null,
+      author_name: "System",
+      seat_kind: null,
+      content: "Notes captured — saved to `team/minutes/2026-11-14-architecture-sync.md`.",
+    });
+    let failNext = false;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === `/api/hub/rooms/${id}?limit=200` && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(
+          jsonResponse(detailResponse(makeDetail(id), [makeMessage(1), makeMessage(2)])),
+        );
+      }
+      if (url === `/api/hub/rooms/${id}/capture-notes` && init?.method === "POST") {
+        if (failNext) {
+          return Promise.resolve(jsonResponse({ error: "no new messages to capture" }, 409));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            room: makeDetail(id, {
+              last_seq: 3,
+              last_read_seq: 3,
+              last_captured_seq: 3,
+              meetings: [capturedMeeting],
+              minutes: {
+                shared_path: capturedMeeting.shared_path,
+                archived_at_seq: 3,
+                inbox_ref: capturedMeeting.inbox_ref,
+                updated_at: "2026-11-14T10:06:00Z",
+              },
+            }),
+            messages: [makeMessage(1), makeMessage(2), dividerMsg],
+            minutes_markdown: "# Meeting Minutes\n\n## Summary\nCaptured slice 1.",
+          } satisfies RoomDetailResponse),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const store = new RoomsStore();
+    await store.openRoom(id);
+    expect(store.minutesMarkdown).toBeNull();
+
+    const ok = await store.captureNotes(id);
+    expect(ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/hub/rooms/${id}/capture-notes`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ mode: "new" }),
+      }),
+    );
+    expect(store.currentRoom?.meetings).toEqual([capturedMeeting]);
+    expect(store.currentRoom?.last_captured_seq).toBe(3);
+    expect(store.messages.map((m) => m.seq)).toEqual([1, 2, 3]);
+    expect(store.minutesMarkdown).toContain("Captured slice 1.");
+    expect(store.rooms[0]?.minutes_shared_path).toBe(capturedMeeting.shared_path);
+
+    failNext = true;
+    const failed = await store.captureNotes(id);
+    expect(failed).toBe(false);
+    expect(store.error).toMatch(/no new messages to capture/i);
+    // The failed call leaves the last good state alone.
+    expect(store.minutesMarkdown).toContain("Captured slice 1.");
+  });
+
+  it("room_updated changing minutes_shared_path refreshes the open room's detail and minutesMarkdown", async () => {
+    const id = "room_01jcv8k9m2p4q7";
+    const fetched = detailResponse(makeDetail(id), [makeMessage(1)]);
+    const captured = detailResponse(
+      makeDetail(id, {
+        last_seq: 2,
+        minutes: {
+          shared_path: "team/minutes/2026-11-14-architecture-sync.md",
+          archived_at_seq: 2,
+          inbox_ref: null,
+          updated_at: "2026-11-14T10:06:00Z",
+        },
+      }),
+      [makeMessage(1), makeMessage(2)],
+    );
+    captured.minutes_markdown = "# Captured elsewhere";
+    let serveCaptured = false;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === `/api/hub/rooms/${id}?limit=200` && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(jsonResponse(serveCaptured ? captured : fetched));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const store = new RoomsStore();
+    await store.openRoom(id);
+    expect(store.minutesMarkdown).toBeNull();
+
+    // A frame that doesn't touch the minutes path must not refetch.
+    store.handleFrame({
+      type: "room_updated",
+      room: makeSummary(id, { name: "Renamed" }),
+    });
+    expect(store.currentRoom?.name).toBe("Renamed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Another client captured notes: the summary's minutes path changed.
+    serveCaptured = true;
+    store.handleFrame({
+      type: "room_updated",
+      room: makeSummary(id, {
+        last_seq: 2,
+        minutes_shared_path: "team/minutes/2026-11-14-architecture-sync.md",
+      }),
+    });
+    await waitFor(() => {
+      expect(store.minutesMarkdown).toBe("# Captured elsewhere");
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(store.currentRoom?.minutes.shared_path).toBe(
+      "team/minutes/2026-11-14-architecture-sync.md",
+    );
   });
 });

@@ -53,6 +53,7 @@ import type {
   AgentListResponse,
   AgentSummary,
   CreateAgentRequest,
+  CaptureRoomNotesRequest,
   CreateRoomRequest,
   DeleteOutcome,
   DeletedAgent,
@@ -1625,7 +1626,24 @@ export async function continueRoom(id: string): Promise<RoomDetail> {
   });
 }
 
-/** Archive a room; its detail and transcript come back, and posting is refused until reopened. */
+/**
+ * Capture meeting notes for everything said since the last capture. The hub
+ * writes the minutes, adds a "Notes captured" divider, and answers with the
+ * room, its transcript, and the minutes; a `409` means the room is archived
+ * or nothing new was said.
+ */
+export async function captureRoomNotes(
+  id: string,
+  request: CaptureRoomNotesRequest = { mode: "new" },
+): Promise<RoomDetailResponse> {
+  return apiFetch<RoomDetailResponse>(roomPath(id, "capture-notes"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+}
+
+/** Archive a room; its detail, transcript, and final minutes come back. */
 export async function archiveRoom(id: string): Promise<RoomDetailResponse> {
   return apiFetch<RoomDetailResponse>(roomPath(id, "archive"), {
     method: "POST",
