@@ -231,6 +231,161 @@ async fn post_message(h: &Harness, room_id: &str, body: Value, want: StatusCode)
     .await
 }
 
+/// Serve one agent card for `GET` on a loopback listener, as a sibling or
+/// external hub would. Returns the base URL to register.
+async fn serve_agent_card() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0_u8; 4096];
+            let _n = sock.read(&mut buf).await.unwrap_or(0);
+            let body = format!(
+                r#"{{"name":"Planner","description":"Ops planner","version":"1.0",
+                    "supportedInterfaces":[{{"url":"http://{addr}/","protocolBinding":"JSONRPC","protocolVersion":"1.0"}}],
+                    "capabilities":{{"streaming":false}},"defaultInputModes":["text/plain"],
+                    "defaultOutputModes":["text/plain"],"skills":[]}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.ok();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn create_and_patch_room_pinned_roundtrip() {
+    let h = Harness::new();
+    scout_with(&h, Ok("Here.".to_owned()), None);
+
+    let plain = h
+        .expect(
+            Method::POST,
+            "/api/hub/rooms",
+            Some(json!({ "name": "Plain", "seat_ids": ["agent:scout"] })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let plain_id = plain["room"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        plain["room"]["pinned"],
+        json!(false),
+        "a room created without `pinned` is not pinned: {plain}"
+    );
+
+    let pinned = h
+        .expect(
+            Method::POST,
+            "/api/hub/rooms",
+            Some(json!({ "name": "Pinned", "seat_ids": ["agent:scout"], "pinned": true })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let pinned_id = pinned["room"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(pinned["room"]["pinned"], json!(true), "{pinned}");
+
+    let by_name = |list: &Value, id: &str| {
+        list["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|room| room["id"] == id)
+            .unwrap_or_else(|| panic!("room {id} missing from {list}"))
+            .clone()
+    };
+    let list = h.get_expect("/api/hub/rooms", StatusCode::OK).await;
+    assert_eq!(by_name(&list, &plain_id)["pinned"], json!(false));
+    assert_eq!(by_name(&list, &pinned_id)["pinned"], json!(true));
+    let detail = h
+        .get_expect(&format!("/api/hub/rooms/{pinned_id}"), StatusCode::OK)
+        .await;
+    assert_eq!(detail["room"]["pinned"], json!(true), "{detail}");
+
+    // Toggling one room leaves the other alone, and every read sees it.
+    for (id, want) in [(&plain_id, true), (&pinned_id, false)] {
+        let patched = h
+            .expect(
+                Method::PATCH,
+                &format!("/api/hub/rooms/{id}"),
+                Some(json!({ "pinned": want })),
+                StatusCode::OK,
+            )
+            .await;
+        // `PATCH` answers with the bare `RoomDetail`, unlike `POST`'s wrapper.
+        assert_eq!(patched["pinned"], json!(want), "{patched}");
+    }
+    let list_after = h.get_expect("/api/hub/rooms", StatusCode::OK).await;
+    assert_eq!(by_name(&list_after, &plain_id)["pinned"], json!(true));
+    assert_eq!(by_name(&list_after, &pinned_id)["pinned"], json!(false));
+    let detail_after = h
+        .get_expect(&format!("/api/hub/rooms/{plain_id}"), StatusCode::OK)
+        .await;
+    assert_eq!(
+        detail_after["room"]["pinned"],
+        json!(true),
+        "{detail_after}"
+    );
+}
+
+#[tokio::test]
+async fn candidates_endpoint_surfaces_remote_a2a_seats() {
+    let h = Harness::new();
+    scout_with(&h, Ok("Here.".to_owned()), None);
+    let url = serve_agent_card().await;
+    h.rooms_a2a
+        .register_external(
+            "aether/planner".to_owned(),
+            format!("{url}/planner"),
+            std::collections::HashMap::new(),
+            residuum_a2a::AgentSource::Sibling,
+        )
+        .await;
+    h.rooms_a2a
+        .register_external(
+            "partner".to_owned(),
+            format!("{url}/partner"),
+            std::collections::HashMap::new(),
+            residuum_a2a::AgentSource::Config,
+        )
+        .await;
+
+    let cands = h
+        .get_expect("/api/hub/rooms/candidates", StatusCode::OK)
+        .await;
+    let by_seat = |seat: &str| {
+        cands["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cand| cand["seat_id"] == seat)
+            .unwrap_or_else(|| panic!("seat {seat} missing from {cands}"))
+            .clone()
+    };
+    assert_eq!(cands["candidates"].as_array().map(Vec::len), Some(3));
+    let local = by_seat("agent:scout");
+    assert_eq!(local["kind"], json!("local"));
+    assert_eq!(local["instance"], Value::Null);
+    // The listing refreshed the cards, so both remotes are online with
+    // the names their cards advertise.
+    let sibling = by_seat("a2a:aether/planner");
+    assert_eq!(sibling["kind"], json!("sibling_a2a"), "{sibling}");
+    assert_eq!(sibling["instance"], json!("aether"));
+    assert_eq!(sibling["display_name"], json!("Planner"));
+    assert_eq!(sibling["online"], json!(true), "{sibling}");
+    let external = by_seat("a2a:partner");
+    assert_eq!(external["kind"], json!("external_a2a"), "{external}");
+    assert_eq!(external["instance"], Value::Null);
+    assert_eq!(external["online"], json!(true), "{external}");
+    assert!(
+        !cands.to_string().contains("decision_model_active"),
+        "never: the decision-model flag stays off the wire"
+    );
+}
+
 #[tokio::test]
 async fn rooms_start_empty_and_validate_the_create_request() {
     let h = Harness::new();

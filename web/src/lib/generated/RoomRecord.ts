@@ -84,4 +84,9 @@ meetings: Array<RoomMeetingRecord>,
  * Highest `seq` already covered by captured notes (a divider's `seq` for
  * an active room, the last message for an archived one).
  */
-last_captured_seq: number, };
+last_captured_seq: number, 
+/**
+ * Whether the room is pinned under `Team -> Rooms` in the left rail.
+ * Rooms on disk from before PR 3 are not pinned.
+ */
+pinned: boolean, };

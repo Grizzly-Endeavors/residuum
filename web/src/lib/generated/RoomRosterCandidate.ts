@@ -24,4 +24,8 @@ role: string | null,
 /**
  * Whether the seat is currently running / reachable.
  */
-online: boolean, };
+online: boolean, 
+/**
+ * Sibling hub instance slug for sibling A2A candidates.
+ */
+instance?: string, };

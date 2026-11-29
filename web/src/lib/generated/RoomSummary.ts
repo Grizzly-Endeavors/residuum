@@ -59,4 +59,9 @@ paused_at_cap: boolean,
 /**
  * Workspace-relative path of the latest meeting minutes, if any.
  */
-minutes_shared_path: string | null, };
+minutes_shared_path: string | null, 
+/**
+ * Whether the room is pinned in the rail (the client shows pinned
+ * rooms that are active).
+ */
+pinned: boolean, };

@@ -517,9 +517,10 @@ impl RoomService {
     }
 
     /// List eligible candidate seats: running local agents first, then the
-    /// remote A2A agents the registry last saw (their cards refresh in the
-    /// background). This stays synchronous for the HTTP route.
-    pub fn list_candidates(&self) -> RoomCandidatesResponse {
+    /// remote A2A agents the driver knows. The driver refetches any card
+    /// older than its freshness limit first, so a remote seat's `online`
+    /// flag and name are current rather than a stale cached read.
+    pub async fn list_candidates(&self) -> RoomCandidatesResponse {
         let mut candidates: Vec<RoomRosterCandidate> = self
             .all_local_agents()
             .into_iter()
@@ -532,7 +533,7 @@ impl RoomService {
                 online: true,
             })
             .collect();
-        candidates.extend(self.remote().sync_candidates());
+        candidates.extend(self.remote().candidates().await);
         RoomCandidatesResponse { candidates }
     }
 
@@ -5343,6 +5344,8 @@ mod tests {
         fail_wrap_up: StdMutex<Vec<String>>,
         /// When set, every remote turn holds at this gate until it opens.
         turn_gate: StdMutex<Option<Arc<Gate>>>,
+        /// Times the service asked the driver for a refreshed candidate list.
+        candidate_refreshes: AtomicU64,
     }
 
     impl MockRemoteDriver {
@@ -5355,6 +5358,7 @@ mod tests {
                 wrap_ups: tokio::sync::Mutex::new(Vec::new()),
                 fail_wrap_up: StdMutex::new(Vec::new()),
                 turn_gate: StdMutex::new(None),
+                candidate_refreshes: AtomicU64::new(0),
             })
         }
 
@@ -5409,14 +5413,8 @@ mod tests {
     #[async_trait]
     impl RemoteRoomDriver for MockRemoteDriver {
         async fn candidates(&self) -> Vec<RoomRosterCandidate> {
+            self.candidate_refreshes.fetch_add(1, Ordering::SeqCst);
             self.candidates.read().await.clone()
-        }
-
-        fn sync_candidates(&self) -> Vec<RoomRosterCandidate> {
-            self.candidates
-                .try_read()
-                .map(|guard| guard.clone())
-                .unwrap_or_default()
         }
 
         async fn resolve_seat(&self, seat_id: &str) -> Option<RoomRosterCandidate> {
@@ -5670,7 +5668,15 @@ mod tests {
         let scout: Arc<dyn RoomParticipantBridge> = Arc::new(MockBridge::default());
         let service = setup_remote(&temp, &remote, vec![("scout", "Scout", scout)]).await;
 
-        let listed = service.list_candidates().candidates;
+        // Listing goes through the driver's async refresh (a real driver
+        // refetches stale cards there), not a cached read.
+        let before = remote.candidate_refreshes.load(Ordering::SeqCst);
+        let listed = service.list_candidates().await.candidates;
+        assert_eq!(
+            remote.candidate_refreshes.load(Ordering::SeqCst),
+            before + 1,
+            "listing candidates asks the driver for a refreshed list"
+        );
         assert_eq!(listed.len(), 3, "local + sibling + external");
         assert_eq!(at(&listed, 0).seat_id, "agent:scout");
         assert_eq!(at(&listed, 1).seat_id, "a2a:ops/planner");

@@ -20,4 +20,9 @@ display_name: string,
 /**
  * Short role description shown to the speaker selector and UI.
  */
-role: string | null, };
+role: string | null, 
+/**
+ * Sibling hub instance slug when `kind` is [`RoomSeatKind::SiblingA2a`]
+ * (`"ops"` for `"a2a:ops/planner"`); `None` otherwise.
+ */
+instance?: string, };

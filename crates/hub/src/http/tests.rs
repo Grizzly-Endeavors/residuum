@@ -476,6 +476,36 @@ impl AgentDirectory for FakeDirectory {
     }
 }
 
+/// The harness's Meeting Rooms: no decision model, so a test that registers
+/// a participant decides who speaks through `@mentions`. Minutes go to the
+/// same team directory the router serves, and inbox items to each agent's
+/// workspace under `root`. Remote (A2A) seats come from the returned client
+/// hub, wired the way the real hub wires it but with no background refresher
+/// spawned, so an idle test never touches the network.
+fn test_rooms(
+    hub_dir: &Path,
+    root: &Path,
+    system_one: &Arc<residuum_inference::system_one::SystemOneService>,
+) -> (
+    Arc<residuum_rooms::RoomService>,
+    Arc<residuum_a2a::A2aClientHub>,
+) {
+    let rooms_a2a = residuum_a2a::A2aClientHub::new_shared();
+    let rooms_root = hub_dir.join("rooms");
+    let room_store = residuum_rooms::RoomStore::open_empty_sync(rooms_root.clone()).unwrap();
+    let rooms = residuum_rooms::RoomService::new_empty_sync(
+        room_store,
+        Arc::clone(system_one),
+        TeamWriteCoordinator::new(&TeamPaths::new(root.join("team"))),
+        Arc::new(test_mailboxes(root)),
+    )
+    .with_remote_driver(Arc::new(residuum_rooms::A2aRoomDriver::new(
+        Arc::clone(&rooms_a2a),
+        rooms_root,
+    )));
+    (rooms, rooms_a2a)
+}
+
 /// A hub router over a fake directory and temp directories, with the
 /// receiving ends of the channels the hub signals on.
 struct Harness {
@@ -488,6 +518,9 @@ struct Harness {
     uploads: crate::uploads::UploadStore,
     /// Meeting rooms coordinator used by `/api/hub/rooms/*` and `/api/hub/ws`.
     rooms: Arc<residuum_rooms::RoomService>,
+    /// The rooms' remote-seat registry: sibling and external A2A agents a
+    /// test registers directly, as the hub does at startup and on reload.
+    rooms_a2a: Arc<residuum_a2a::A2aClientHub>,
     reload_rx: mpsc::UnboundedReceiver<ReloadSignal>,
     shutdown_rx: mpsc::Receiver<()>,
     team_bus: residuum_bus::BusHandle,
@@ -552,17 +585,7 @@ impl Harness {
         let pairing = residuum_net::pairing::DevicePairing::open(&hub_dir);
         let uploads = crate::uploads::UploadStore::open(&hub_dir).unwrap();
         let system_one = residuum_inference::system_one::SystemOneService::new(None);
-        // Rooms: local seats only, no decision model, so a test that registers
-        // a participant decides who speaks through `@mentions`. Minutes go to
-        // the same team directory the router serves, and inbox items to each
-        // agent's workspace under the harness root.
-        let room_store = residuum_rooms::RoomStore::open_empty_sync(hub_dir.join("rooms")).unwrap();
-        let rooms = residuum_rooms::RoomService::new_empty_sync(
-            room_store,
-            Arc::clone(&system_one),
-            TeamWriteCoordinator::new(&TeamPaths::new(root.path().join("team"))),
-            Arc::new(test_mailboxes(root.path())),
-        );
+        let (rooms, rooms_a2a) = test_rooms(&hub_dir, root.path(), &system_one);
         let hub = HubHttpState {
             assets: crate::testing::fixture_assets,
             hub_dir: hub_dir.clone(),
@@ -617,6 +640,7 @@ impl Harness {
             root,
             uploads,
             rooms,
+            rooms_a2a,
             reload_rx,
             shutdown_rx,
             team_bus,

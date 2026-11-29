@@ -18,7 +18,8 @@ pub mod types;
 pub use agent_view::{RoomAgentView, RoomReadResult};
 pub use mentions::{parse_agent_baton_mentions, parse_owner_mentions};
 pub use participants::{
-    LocalRoomFlushRequest, LocalRoomTurnRequest, RoomParticipantBridge, RoomTurnOutput,
+    A2aRoomDriver, LocalRoomFlushRequest, LocalRoomTurnRequest, RoomParticipantBridge,
+    RoomTurnOutput,
 };
 pub use selector::{PickSource, SelectorOutcome, SpeakerSelector, SystemOneSpeakerSelector};
 pub use service::{LocalRoomAgentInfo, RoomEvent, RoomService, RoomServiceError};

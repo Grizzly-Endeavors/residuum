@@ -213,8 +213,13 @@ pub struct HubServices {
     /// The staged uploads, shared by the hub routes and every send that
     /// consumes one.
     pub uploads: UploadStore,
-    /// Multi-agent meeting room coordinator and store (`<hub_dir>/rooms`).
-    /// PR 1: local hub seats only.
+    /// Remote A2A client hub shared by Meeting Rooms: sibling hubs (fed by
+    /// `sibling_fanout`) and the agents configured in `a2a.json`. Its own
+    /// registry, separate from each agent's, so a room seat never depends on
+    /// which agent happened to register a remote.
+    pub rooms_a2a: Arc<residuum_a2a::A2aClientHub>,
+    /// Multi-agent meeting room coordinator and store (`<hub_dir>/rooms`):
+    /// local hub seats plus the `rooms_a2a` remote seats.
     pub rooms: Arc<residuum_rooms::RoomService>,
 }
 
@@ -276,38 +281,18 @@ impl HubServices {
             remote_access.discovery_receiver(),
         );
         let system_one = SystemOneService::new(hub.system_one.as_ref());
-        let room_store = residuum_rooms::RoomStore::open(hub_dir.join("rooms"))
-            .await
-            .map_err(|e| {
-                FatalError::Config(format!(
-                    "failed to open the room store under {}: {e}",
-                    hub_dir.display()
-                ))
-            })?;
         // Created here, bound to the directory once agents are hosted below:
         // the room service only needs to look mailboxes up by agent name.
         let mailboxes = residuum_workspace::inbox::mail::MailboxDirectoryHandle::unbound();
-        let rooms = residuum_rooms::RoomService::new(
-            room_store,
-            Arc::clone(&system_one),
-            team.clone(),
-            Arc::new(mailboxes.clone()),
+        let (rooms_a2a, rooms) = Self::open_rooms(
+            &hub_dir,
+            &system_one,
+            &team,
+            mailboxes.clone(),
+            &sibling_fanout,
         )
-        .await
-        .map_err(|e| {
-            FatalError::Config(format!(
-                "failed to start the room service under {}: {e}",
-                hub_dir.display()
-            ))
-        })?;
-        for err in rooms.load_errors() {
-            tracing::warn!(
-                room_id = %err.room_id,
-                error = %err.error,
-                "a room record could not be loaded; it is skipped"
-            );
-        }
-        Ok(Self {
+        .await?;
+        let services = Self {
             root: root.to_path_buf(),
             a2a_keys: residuum_a2a::A2aKeys::new_shared(&hub_dir),
             push: PushService::new(&hub_dir, hub.push.contact.as_deref()),
@@ -331,8 +316,122 @@ impl HubServices {
             pairing,
             remote_access,
             uploads,
+            rooms_a2a,
             rooms,
-        })
+        };
+        // An `a2a.json` that names agents is read once here; later changes
+        // arrive through each agent's config reload.
+        services.sync_rooms_a2a().await;
+        Ok(services)
+    }
+
+    /// Open Meeting Rooms under `hub_dir`: the room store, and the
+    /// remote-agent registry the room service's seats are served from.
+    ///
+    /// That registry learns sibling hubs the way every agent's does (the
+    /// fanout), keeps its cards current on its own schedule, and is held by
+    /// the fanout and the returned services together, so its refresher lives
+    /// exactly as long as they do. Remote replies' attachments persist under
+    /// the store's root.
+    async fn open_rooms(
+        hub_dir: &Path,
+        system_one: &Arc<SystemOneService>,
+        team: &TeamWriteCoordinator,
+        mailboxes: residuum_workspace::inbox::mail::MailboxDirectoryHandle,
+        sibling_fanout: &residuum_a2a::SiblingFanout,
+    ) -> Result<
+        (
+            Arc<residuum_a2a::A2aClientHub>,
+            Arc<residuum_rooms::RoomService>,
+        ),
+        FatalError,
+    > {
+        let rooms_a2a = residuum_a2a::A2aClientHub::new_shared();
+        sibling_fanout
+            .register("__hub_rooms__", Arc::clone(&rooms_a2a))
+            .await;
+        rooms_a2a.spawn_background_refresh();
+        let rooms_root = hub_dir.join("rooms");
+        let room_store = residuum_rooms::RoomStore::open(rooms_root.clone())
+            .await
+            .map_err(|e| {
+                FatalError::Config(format!(
+                    "failed to open the room store under {}: {e}",
+                    hub_dir.display()
+                ))
+            })?;
+        let rooms = residuum_rooms::RoomService::new(
+            room_store,
+            Arc::clone(system_one),
+            team.clone(),
+            Arc::new(mailboxes),
+        )
+        .await
+        .map_err(|e| {
+            FatalError::Config(format!(
+                "failed to start the room service under {}: {e}",
+                hub_dir.display()
+            ))
+        })?
+        .with_remote_driver(Arc::new(residuum_rooms::A2aRoomDriver::new(
+            Arc::clone(&rooms_a2a),
+            rooms_root,
+        )));
+        for err in rooms.load_errors() {
+            tracing::warn!(
+                room_id = %err.room_id,
+                error = %err.error,
+                "a room record could not be loaded; it is skipped"
+            );
+        }
+        Ok((rooms_a2a, rooms))
+    }
+
+    /// Bring the rooms' configured external A2A agents in line with
+    /// `<hub_dir>/a2a.json` and every local agent's `config/a2a.json`, the
+    /// same sources each agent's own client hub reads. Sibling hubs are left
+    /// alone: only the fanout changes those. A file that is missing is empty;
+    /// one that cannot be read or parsed is skipped with a warning and its
+    /// previous entries stand.
+    pub async fn sync_rooms_a2a(&self) {
+        let snapshot = match self.agent_keys.snapshot().await {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "skipping the rooms A2A config sync: agent key store unavailable"
+                );
+                return;
+            }
+        };
+        let mut desired = std::collections::HashMap::new();
+        let hub_a2a = self.hub_dir.join("a2a.json");
+        match residuum_a2a::client::load_a2a_agents_map(&hub_a2a, &snapshot.store) {
+            Ok(map) => desired.extend(map),
+            Err(err) => tracing::warn!(
+                error = %err,
+                path = %hub_a2a.display(),
+                "failed to read the hub a2a.json for rooms"
+            ),
+        }
+        if let Ok(agent_names) = residuum_config::discover_agents(&self.root) {
+            for name in agent_names {
+                let path = residuum_config::WorkspaceLayout::new(
+                    residuum_config::paths::agent_dir(&self.root, &name),
+                )
+                .a2a_agents_json();
+                match residuum_a2a::client::load_a2a_agents_map(&path, &snapshot.store) {
+                    Ok(map) => desired.extend(map),
+                    Err(err) => tracing::warn!(
+                        agent = %name,
+                        error = %err,
+                        path = %path.display(),
+                        "failed to read an agent a2a.json for rooms"
+                    ),
+                }
+            }
+        }
+        self.rooms_a2a.set_config_agents(desired).await;
     }
 
     /// Shared services over a throwaway hub rooted at `root`, with a

@@ -1,8 +1,8 @@
 # Rooms
 
-A room is a multi-agent conversation hosted by the hub, opened from **Team → Rooms** in the web UI. The owner posts in one place and several local agents on the hub take turns answering, instead of the owner pasting the same message into each agent's chat by hand. An agent's part in a room never touches its own main conversation.
+A room is a multi-agent conversation hosted by the hub, opened from **Team → Rooms** in the web UI. The owner posts in one place and several agents take turns answering, instead of the owner pasting the same message into each agent's chat by hand. An agent's part in a room never touches its own main conversation.
 
-This page covers rooms whose seats are local agents. Seats for agents on other Residuum hubs or external A2A agents are not part of it.
+Most seats are agents on this hub. A seat can also be an agent on another Residuum hub (a **sibling**, reached over the relay) or any other A2A agent listed in `config/a2a.json` (**external**); see [Sibling and external seats](#sibling-and-external-seats).
 
 ## What a room is
 
@@ -23,7 +23,9 @@ A room id is `room_` followed by 8 to 32 lowercase letters and digits. The trans
 
 Captured notes are part of a room's state too: `room.json` also holds the list of captured meetings, the newest sequence number captured, and where the latest minutes file is.
 
-A room is `active` or `archived`. An archived room is read-only and keeps its transcript. Rooms are listed by `GET /api/hub/rooms`, created with `POST /api/hub/rooms` (name, optional topic, at least one seat), changed with `PATCH /api/hub/rooms/{id}` (name, topic, add or remove seats), and read with `GET /api/hub/rooms/{id}`.
+A room is `active` or `archived`. An archived room is read-only and keeps its transcript. Rooms are listed with `GET /api/hub/rooms`, created with `POST /api/hub/rooms` (name, optional topic, at least one seat), changed with `PATCH /api/hub/rooms/{id}` (name, topic, add or remove seats, pin), and read with `GET /api/hub/rooms/{id}`.
+
+**Pinned rooms.** Any active room can be pinned, by sending `pinned: true` when it is created or in a later `PATCH`. Pinned rooms are listed under **Rooms** in the left rail with their own unread badge, so a room used daily is one click away instead of one search away. Pinning is a flag on the room, stored in `room.json` and returned by every room read; unpinning changes nothing else. A room created before pinning existed is not pinned. Archiving does not unpin a room, but an archived room is not shown in the rail until it is reopened.
 
 ## Speaker selection
 
@@ -50,6 +52,22 @@ Each local seat speaks from a session of its own on its agent, addressed `extern
 **Catch-up is bounded.** A seat is given at most 50 messages and about 16,000 characters, newest first, back to the room's start if the room is shorter than that. When older messages were left out, the message says so and points at `room_read` for them. Images attached to the owner's message are sent inline when they are a supported type under the inline size limit; every other attachment is named with the path it was saved to under the room's `attachments/` directory, where the agent can read it with `read_file`. The reply is the turn's final text, posted to the transcript as that seat's message. A seat's reply is text only: a local seat cannot attach files to its reply, and paths it writes in its text are not turned into links.
 
 **Failure.** If a seat's turn fails to start, or ends with an error, nothing is written to the transcript: the owner is told on the hub WebSocket with a `room_error` frame naming the room and the seat, with a plain-language `message` and the cause under `details` (see [Resync and errors](#resync-and-errors)). The seat simply has no message for that turn.
+
+## Sibling and external seats
+
+A seat's `kind` says where its agent runs. `local` is an agent on this hub. `sibling_a2a` is an agent on another Residuum hub of the same account, found through the relay; its seat id is `a2a:<instance>/<agent>` and it carries the `instance` slug, so two hubs can both seat an agent called `planner` without colliding. `external_a2a` is an agent named in a local agent's `config/a2a.json`, reached at the URL given there, with whatever headers it names for auth; it has no instance.
+
+**Who can be seated.** `GET /api/hub/rooms/candidates` lists the local agents that are running and every remote agent the hub currently knows, each with `kind`, `instance`, a display name, and `online`. For a remote agent the name comes from its agent card and `online` means the card was fetched; an agent whose card could not be fetched is listed as offline. Before answering, the route refetches any card more than a minute old, so the list reflects an agent that just came up or went away; a hub that cannot be reached costs the request one fetch timeout, no more. A remote agent that is offline can be seen in the list but not added to a room. Cards are also refreshed in the background on their own, so a seat's name and reachability do not depend on someone opening the picker.
+
+**How a remote turn runs.** The hub sends the remote agent the same turn a local seat gets, the room's name and topic, the roster, and the messages since that seat last spoke in the same escaped framing, over A2A `message/send`. The message is marked as a room turn (`residuum.room`) with the room's id and name, which is what lets a sibling hub seat it properly (below). If the agent's card offers streaming the reply is read as it arrives; if not, the hub polls the task until it completes, within a bounded time. The reply's text becomes the seat's message in the transcript. Files the remote agent returns with its reply are saved under the room's `attachments/` and shown on its message, the way the owner's are. **Stop** cancels the remote task where the protocol allows it and abandons it otherwise; nothing partial is written. A remote turn that fails or times out is reported the same way a local one is, with a `room_error` frame, and leaves no message.
+
+Remote turns count against the same turn window as local ones, so a remote agent cannot keep a room talking past the cap.
+
+**On the sibling's side.** A Residuum hub that receives a room turn from a sibling hub runs it as a session of its own for that room, `external-room-<room_id>`, on the agent's main model, exactly as it would for a room it hosts. The agent there sees the room and takes part without any setup of its own: nothing needs to be configured on the far hub for its agent to join a room hosted elsewhere. Only a sibling hub's message is treated this way. A room-marked message from any other caller is delivered like any other A2A message, on the tier that caller normally gets, and can neither open a room session nor close one.
+
+**Wrap-up.** When a capture, an archive or a removal ends a sibling seat's part in the room, the hosting hub sends that seat's hub the minutes together with whatever the seat had not yet seen, marked as a room close (`residuum.room_close`). The sibling hub ends the room session with that text, no model turn, so what was said lands in its agent's memory as it does for a local seat. No reply is expected, and the request is bounded so a sibling that is down cannot hold up the archive. An external seat is sent the minutes and its unseen messages as an ordinary closing message that says no reply is needed; what it does with them is up to it. A remote seat whose hub could not be reached at wrap-up is marked as not having seen that part of the room, and is not told it did.
+
+**Where remote agents come from.** Siblings are discovered through the relay and come and go with it. External agents are read from `a2a.json` when the hub starts, each time an agent starts, and whenever an agent's `a2a.json` is reloaded. Saving `a2a.json` from the web UI therefore reaches rooms on the next reload, as it does for the agent's own A2A client. A file that cannot be read is skipped with a warning and the agents already listed stay.
 
 ## Stop
 
@@ -102,9 +120,9 @@ Failures are surfaced, not logged away. A turn that fails to start, a reply that
 |---|---|
 | `GET /api/hub/rooms` | Every active and archived room, newest first |
 | `POST /api/hub/rooms` | Create a room (`201 Created`) |
-| `GET /api/hub/rooms/candidates` | Local agents that can be added as seats, with whether they are running |
+| `GET /api/hub/rooms/candidates` | Every agent that can be added as a seat: local agents that are running, sibling-hub agents (`kind: sibling_a2a`, with `instance`) and external A2A agents (`kind: external_a2a`), each with whether it is online |
 | `GET /api/hub/rooms/{id}` | A room's metadata (including its captured meetings), roster, recent transcript, unread count, active turn and latest `minutes_markdown` |
-| `PATCH /api/hub/rooms/{id}` | Rename, change the topic or routing mode (`mentions_only` / `auto`), add or remove seats |
+| `PATCH /api/hub/rooms/{id}` | Rename, change the topic or routing mode (`mentions_only` / `auto`), add or remove seats, pin or unpin (`pinned`) |
 | `POST /api/hub/rooms/{id}/messages` | The owner's post, with upload ids from `/api/hub/uploads`. `202 Accepted` with the stored message; the turns it starts arrive on the socket |
 | `GET /api/hub/rooms/{id}/attachments/{att_id}` | The bytes of one attachment on a message in the room |
 | `POST /api/hub/rooms/{id}/read` | Mark everything up to `seq` as read |
@@ -119,4 +137,4 @@ Failures are surfaced, not logged away. A turn that fails to start, a reply that
 
 ## Code
 
-`crates/rooms/src/`: `service.rs` (lifecycle, posting, routing, the turn window, stop, capture notes, minutes and their fan-out, archive and delete), `selector.rs` (the decision-model speaker question), `mentions.rs` (`@Name` matching), `store.rs` (`room.json` and `transcript.jsonl`), `participants.rs` (the local seat trait the gateway implements), `agent_view.rs` (the `ROOMS` block and `room_read`'s data) and `types.rs`. The agent side is `crates/gateway/src/rooms.rs` (the `external-room-<room_id>` session, the turn message, the wrap-up flush and the minutes completion). The tool is `RoomReadTool` in `crates/tools/src/rooms.rs`; the HTTP routes are `crates/hub/src/http/rooms.rs`. Log lines come from the `residuum_rooms` crate, so `RUST_LOG=residuum_rooms=trace` follows a room.
+`crates/rooms/src/`: `service.rs` (lifecycle, posting, routing, the turn window, stop, capture notes, minutes and their fan-out, archive and delete), `selector.rs` (the decision-model speaker question), `mentions.rs` (`@Name` matching), `store.rs` (`room.json` and `transcript.jsonl`), `participants.rs` (the local seat trait the gateway implements, and `A2aRoomDriver`, which serves sibling and external seats over the hub's shared A2A client registry), `agent_view.rs` (the `ROOMS` block and `room_read`'s data) and `types.rs`. The agent side is `crates/gateway/src/rooms.rs` (the `external-room-<room_id>` session, the turn message, the wrap-up flush and the minutes completion). The tool is `RoomReadTool` in `crates/tools/src/rooms.rs`; the HTTP routes are `crates/hub/src/http/rooms.rs`. The hub builds the rooms' remote-agent registry and reads `a2a.json` into it in `crates/hub/src/services.rs` (`sync_rooms_a2a`); the receiving side on a sibling hub is in `crates/a2a/src/executor.rs`. Log lines come from the `residuum_rooms` crate, so `RUST_LOG=residuum_rooms=trace` follows a room.

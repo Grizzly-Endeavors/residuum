@@ -83,4 +83,8 @@ meetings: Array<RoomMeetingRecord>,
 /**
  * Highest `seq` already covered by captured notes.
  */
-last_captured_seq: number, };
+last_captured_seq: number, 
+/**
+ * Whether the room is pinned in the rail.
+ */
+pinned: boolean, };

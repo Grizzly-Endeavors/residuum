@@ -390,12 +390,6 @@ pub trait RemoteRoomDriver: Send + Sync {
     /// Every registered remote agent that can be added to a room.
     async fn candidates(&self) -> Vec<RoomRosterCandidate>;
 
-    /// The last known candidate list without any network refresh, for
-    /// callers on a synchronous path. Cards are refreshed in the background.
-    fn sync_candidates(&self) -> Vec<RoomRosterCandidate> {
-        Vec::new()
-    }
-
     /// Resolve a remote seat ID (`a2a:...`) into its candidate entry.
     async fn resolve_seat(&self, seat_id: &str) -> Option<RoomRosterCandidate>;
 
@@ -841,16 +835,6 @@ impl RemoteRoomDriver for A2aRoomDriver {
             .iter()
             .map(snapshot_to_candidate)
             .collect()
-    }
-
-    fn sync_candidates(&self) -> Vec<RoomRosterCandidate> {
-        // Best-effort read of the registry: a concurrently written entry
-        // simply yields the previous list; the background refresher keeps the
-        // cards current.
-        self.a2a_hub
-            .try_snapshot()
-            .map(|snaps| snaps.iter().map(snapshot_to_candidate).collect())
-            .unwrap_or_default()
     }
 
     async fn resolve_seat(&self, seat_id: &str) -> Option<RoomRosterCandidate> {
