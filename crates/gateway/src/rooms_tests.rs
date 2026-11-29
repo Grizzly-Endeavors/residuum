@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use wiremock::matchers::{method, path};
@@ -13,17 +14,21 @@ use residuum_background::registry::SessionRegistry;
 use residuum_background::store::{RunFilter, SessionStore};
 use residuum_background::{SessionRuntime, SessionRuntimeHandles, spawn_listener};
 use residuum_bus::session::SessionState;
-use residuum_bus::{AgentResultStatus, SessionEvent, SessionEventKind, Subscriber, topics};
+use residuum_bus::{
+    AgentResultStatus, SessionEvent, SessionEventKind, Subscriber, UserInboxAddedEvent, topics,
+};
 use residuum_config::{BackgroundConfig, ModelSelector, ProviderSpec};
 use residuum_core::testing::gate::Gate;
 use residuum_core::testing::wait;
 use residuum_inference::system_one::SystemOneService;
+use residuum_inference::{UsageComponent, UsageRecorder};
 use residuum_memory::observer::{Observer, ObserverConfig};
 use residuum_rooms::types::{RoomAttachment, RoomMessage, RoomMessageKind, RoomSeatKind};
 use residuum_rooms::{
     CreateRoomRequest, LocalRoomAgentInfo, LocalRoomFlushRequest, LocalRoomTurnRequest, RoomId,
     RoomParticipantBridge, RoomRoutingMode, RoomService, RoomStore,
 };
+use residuum_workspace::testing::{StaticMailboxDirectory, TeamHub};
 
 use super::*;
 
@@ -88,6 +93,7 @@ fn enabled_observer() -> Arc<Observer> {
 /// participant around a room service rooted in a tempdir.
 async fn build_harness(main_provider_specs: Vec<ProviderSpec>) -> Harness {
     let rooms_dir = tempfile::tempdir().expect("rooms tempdir");
+    let team_hub = TeamHub::new();
     let (layout, _disabled, merge_writer) = residuum_background::testing::test_memory_extras();
     tokio::fs::create_dir_all(layout.root())
         .await
@@ -130,11 +136,14 @@ async fn build_harness(main_provider_specs: Vec<ProviderSpec>) -> Harness {
         .await
         .expect("spawn listener");
     let (spawn_context_tx, spawn_context_rx) = watch::channel(Arc::clone(&spawn_context));
+    let mailboxes = StaticMailboxDirectory::for_team_hub(&team_hub, &["test-agent"]);
     let rooms = RoomService::new(
         RoomStore::open(rooms_dir.path().join("rooms"))
             .await
             .expect("room store"),
         SystemOneService::new(None),
+        team_hub.coordinator.clone(),
+        Arc::new(mailboxes),
     )
     .await
     .expect("room service");
@@ -671,6 +680,7 @@ async fn flush_and_close_appends_the_unseen_tail_without_a_model_turn_and_merges
                 "<room_message seq=\"6\" role=\"owner\" sender=\"Josh\">\nWrap up.\n</room_message>"
                     .to_owned(),
             ),
+            shared_minutes_path: None,
         })
         .await
         .expect("flush and close succeeds");
@@ -769,6 +779,7 @@ async fn flush_and_close_with_no_unseen_tail_closes_the_idle_session() {
             from_seq: 9,
             end_seq: 9,
             unseen_transcript: None,
+            shared_minutes_path: None,
         })
         .await
         .expect("flush and close succeeds");
@@ -799,6 +810,238 @@ async fn flush_and_close_with_no_unseen_tail_closes_the_idle_session() {
             .expect("requests")
             .is_empty(),
         "closing without a tail runs zero model turns"
+    );
+    h.listener_handle.abort();
+}
+
+async fn minutes_harness(response: ResponseTemplate) -> (MockServer, Harness) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    let h = build_harness(vec![mock_provider_spec(&server.uri())]).await;
+    (server, h)
+}
+
+/// Usage records the layout holds, newest last.
+async fn usage_records(h: &Harness) -> Vec<residuum_inference::UsageRecord> {
+    UsageRecorder::new(&h.layout)
+        .load(DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC, None)
+        .await
+        .expect("load usage")
+}
+
+#[tokio::test]
+async fn generate_minutes_uses_main_provider_chain_records_usage_and_handles_empty_error() {
+    const MINUTES: &str = "# Meeting Minutes\n- Status reviewed.";
+    let (server, h) = minutes_harness(ResponseTemplate::new(200).set_body_json(json!({
+        "choices": [{ "message": { "role": "assistant", "content": MINUTES } }],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 9}
+    })))
+    .await;
+
+    let minutes = h
+        .participant
+        .generate_minutes("Write minutes for this transcript.".to_owned())
+        .await
+        .expect("minutes come back");
+    assert_eq!(minutes, MINUTES);
+
+    let body = only_request_body(&server).await;
+    let messages = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .expect("messages array");
+    assert_eq!(
+        messages.len(),
+        2,
+        "a system prompt and the user prompt: {body}"
+    );
+    assert_eq!(
+        messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str),
+        Some("system")
+    );
+    assert_eq!(
+        messages.last().and_then(|m| m.get("content")),
+        Some(&json!("Write minutes for this transcript."))
+    );
+    assert!(
+        body.get("tools").is_none_or(Value::is_null),
+        "minutes are written without tools: {body}"
+    );
+
+    let records = usage_records(&h).await;
+    assert_eq!(records.len(), 1, "one usage record for the one call");
+    let record = records.first().expect("the record");
+    assert_eq!(
+        record.component,
+        UsageComponent::Session {
+            kind: "room_minutes".to_owned()
+        }
+    );
+    assert!(record.usage.is_some(), "token usage is recorded");
+    assert!(
+        !h.layout.recent_messages_json().exists(),
+        "minutes never touch the agent's 1:1 history"
+    );
+    let runs = h
+        .store
+        .list_completed_runs(RunFilter::default(), None, 10)
+        .await
+        .expect("list completed runs");
+    assert!(
+        runs.runs.is_empty(),
+        "minutes start no session run: {:?}",
+        runs.runs
+    );
+    h.listener_handle.abort();
+}
+
+#[tokio::test]
+async fn generate_minutes_rejects_a_blank_completion_and_a_provider_failure() {
+    {
+        let (_server, h) = minutes_harness(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "  \n" } }]
+        })))
+        .await;
+        let blank = h
+            .participant
+            .generate_minutes("Write minutes.".to_owned())
+            .await;
+        assert!(blank.is_err(), "a blank completion is an error: {blank:?}");
+        assert!(
+            blank
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("empty") || e.contains("blank")),
+            "the error says the completion came back empty: {blank:?}"
+        );
+        let blank_runs = h
+            .store
+            .list_completed_runs(RunFilter::default(), None, 10)
+            .await
+            .expect("list completed runs");
+        assert!(blank_runs.runs.is_empty(), "no session run for minutes");
+        h.listener_handle.abort();
+    }
+    let (_server, h) = minutes_harness(ResponseTemplate::new(500)).await;
+    let failed = h
+        .participant
+        .generate_minutes("Write minutes.".to_owned())
+        .await;
+    assert!(
+        failed.is_err(),
+        "a provider failure is an error: {failed:?}"
+    );
+    h.listener_handle.abort();
+}
+
+#[tokio::test]
+async fn flush_and_close_with_shared_minutes_path_records_minutes_assistant_note() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "Noted." } }]
+        })))
+        .mount(&server)
+        .await;
+    let h = build_harness(vec![mock_provider_spec(&server.uri())]).await;
+    let mut events = session_events(&h).await;
+    let (req, _tool_status) = turn_request("[Owner]: Status?", None);
+    h.participant
+        .run_room_turn(req)
+        .await
+        .expect("room turn succeeds");
+    wait::until_true("the session is idle before the meeting wraps up", || {
+        h.registry
+            .get(&room_session_address(ROOM_ID))
+            .is_some_and(|info| info.state == SessionState::Idle)
+    })
+    .await;
+    server.reset().await;
+
+    h.participant
+        .flush_and_close_local_session(LocalRoomFlushRequest {
+            room_id: ROOM_ID.to_owned(),
+            room_name: "Design Sync".to_owned(),
+            from_seq: 5,
+            end_seq: 7,
+            unseen_transcript: Some(
+                "<room_message seq=\"6\" role=\"owner\" sender=\"Josh\">\nWrap up.\n</room_message>"
+                    .to_owned(),
+            ),
+            shared_minutes_path: Some("team/minutes/2026-11-28-sync.md".to_owned()),
+        })
+        .await
+        .expect("flush and close succeeds");
+
+    wait::guarded("the wrapped-up session completes and merges", async {
+        loop {
+            let kind = next_session_event("the wrapped-up room session", &mut events)
+                .await
+                .kind;
+            if let SessionEventKind::MemoryMerged { .. } = kind {
+                break;
+            }
+        }
+    })
+    .await;
+    let runs = h
+        .store
+        .list_completed_runs(RunFilter::default(), None, 10)
+        .await
+        .expect("list completed runs");
+    let (_, transcript) = h
+        .store
+        .read_run(&runs.runs.first().expect("the run").run_id)
+        .await
+        .expect("read run")
+        .expect("the run exists");
+    let texts: Vec<&str> = transcript.iter().map(|m| m.content.as_str()).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Wrap up.")),
+        "the unseen tail is appended: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains(
+            "[Meeting wrapped up — minutes saved to `team/minutes/2026-11-28-sync.md`.]"
+        )),
+        "the minutes note names the shared file: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("[Room archived — session closed.]")),
+        "a wrap-up with minutes is not an archive: {texts:?}"
+    );
+    h.listener_handle.abort();
+}
+
+#[tokio::test]
+async fn announce_user_inbox_publishes_user_inbox_added_event() {
+    let (_server, h) = minutes_harness(ResponseTemplate::new(500)).await;
+    let mut inbox = h
+        .participant
+        .bus_handle
+        .subscribe::<_, UserInboxAddedEvent>(topics::UserInbox)
+        .await
+        .expect("subscribe to the user inbox topic");
+    h.participant.announce_user_inbox("item-1").await;
+    let event = wait::guarded("the user inbox announcement", inbox.recv())
+        .await
+        .expect("inbox stream open")
+        .expect("inbox event");
+    assert_eq!(
+        event,
+        UserInboxAddedEvent {
+            item_id: "item-1".to_owned()
+        }
     );
     h.listener_handle.abort();
 }

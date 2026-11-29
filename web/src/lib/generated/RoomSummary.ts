@@ -55,4 +55,8 @@ unread_count: number,
 /**
  * True when the current turn window paused at its cap.
  */
-paused_at_cap: boolean, };
+paused_at_cap: boolean, 
+/**
+ * Workspace-relative path of the latest meeting minutes, if any.
+ */
+minutes_shared_path: string | null, };

@@ -34,12 +34,13 @@ pub fn is_room_session_address(address: &str) -> bool {
 }
 
 pub use types::{
-    CreateRoomRequest, MAX_ROOM_NAME_CHARS, MAX_SEAT_TURNS_PER_WINDOW, MarkRoomReadRequest,
-    PatchRoomRequest, PostRoomMessageRequest, RoomActiveTurn, RoomAttachment,
-    RoomCandidatesResponse, RoomDetail, RoomDetailResponse, RoomId, RoomListResponse, RoomMessage,
-    RoomMessageKind, RoomRecord, RoomRosterCandidate, RoomRoutingMode, RoomSeat, RoomSeatKind,
-    RoomServiceLimits, RoomStatus, RoomSummary, RoomValidationError, RoomWindowState,
-    generate_room_id, validate_room_id, validate_room_name, window_cap_for_roster,
+    CaptureRoomNotesMode, CaptureRoomNotesRequest, CreateRoomRequest, MAX_ROOM_NAME_CHARS,
+    MAX_SEAT_TURNS_PER_WINDOW, MarkRoomReadRequest, PatchRoomRequest, PostRoomMessageRequest,
+    RoomActiveTurn, RoomAttachment, RoomCandidatesResponse, RoomDetail, RoomDetailResponse, RoomId,
+    RoomListResponse, RoomMeetingRecord, RoomMessage, RoomMessageKind, RoomMinutesMeta, RoomRecord,
+    RoomRosterCandidate, RoomRoutingMode, RoomSeat, RoomSeatKind, RoomServiceLimits, RoomStatus,
+    RoomSummary, RoomValidationError, RoomWindowState, generate_meeting_id, generate_room_id,
+    validate_meeting_id, validate_room_id, validate_room_name, window_cap_for_roster,
 };
 
 #[cfg(test)]

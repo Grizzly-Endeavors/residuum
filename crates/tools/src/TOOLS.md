@@ -1233,7 +1233,7 @@ On error (returned as `is_error = true`): `action` or `checkpoint_id` is missing
 **Source:** `rooms.rs` · `RoomReadTool`
 
 **Description sent to LLM:**
-> List meeting rooms you participate in (active or archived), or read a specific room's metadata, roster, and recent transcript messages. Omit room_id to list your accessible rooms; pass room_id to read that room's details and newest messages (up to limit, default 50, max 200).
+> List meeting rooms you participate in (active or archived), or read a specific room's metadata, roster, recent transcript messages, and captured meeting minutes. Omit room_id to list your accessible rooms (a room that has notes names its minutes file); pass room_id to read that room's details and newest messages (up to limit, default 50, max 200), its captured meetings, and the latest minutes.
 
 ### Input
 
@@ -1248,12 +1248,19 @@ On error (returned as `is_error = true`): `action` or `checkpoint_id` is missing
 - When the agent participates in one or more rooms (active or archived, including rooms where it is only in `historical_participants`):
 ```
 {N} room(s):
-- "{name}" (id: {room_id}, status: {active|archived}, roster ({R}): {names}, messages: {last_seq}, updated: {RFC3339}[, topic: {topic}])
+- "{name}" (id: {room_id}, status: {active|archived}, roster ({R}): {names}, messages: {last_seq}, updated: {RFC3339}[, topic: {topic}][, minutes: {minutes file}])
 ```
+`minutes` is the workspace-relative path of the latest meeting minutes file, present once notes have been captured in the room.
 - When the agent participates in no rooms: `"No meeting rooms found."`
 
 **Read mode (`room_id` provided):**
-Returns the room header (`Room`, `Status`, optional `Topic`, `Roster` with display name and seat id, `Messages: {total} total (showing {shown})`), then `## Transcript (newest {shown} of {total})` with lines formatted as `[{seq}] {RFC3339} {author_name} ({owner|agent|system}): {content}` plus `  Attachments: {filenames}` when attachments exist, or `(no messages yet)` for an empty room.
+Returns the room header (`Room`, `Status`, optional `Topic`, `Minutes path: {minutes file}` when the room has notes, `Roster` with display name and seat id, `Messages: {total} total (showing {shown})`), then `## Transcript (newest {shown} of {total})` with lines formatted as `[{seq}] {RFC3339} {author_name} ({owner|agent|system}): {content}` plus `  Attachments: {filenames}` when attachments exist, or `(no messages yet)` for an empty room.
+
+When notes have been captured in the room (Capture Notes in the UI, or archiving it), two more sections follow:
+- `## Captured Meetings ({n})`, one line per captured slice: `- {captured at, RFC3339} (seq {first}–{last}): {minutes file}`.
+- `## Minutes`, the latest minutes markdown in full. Earlier slices are the files named in the list.
+
+A room that never captured notes has neither section. The minutes file paths are relative to the shared team directory (for example `team/minutes/2026-11-28-ops-sync.md`).
 
 On error:
 - Non-string `room_id`, or negative / non-integer `limit` → `ToolError::InvalidArguments`

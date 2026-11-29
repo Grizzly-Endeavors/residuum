@@ -5,11 +5,15 @@
   //   - a seat's failure is a dismissible banner, never a transcript entry;
   //   - after `room_resync` the store refetches, and this view simply follows
   //     `currentRoom` / `currentTurn`, so a stale "typing" bar clears itself.
+  //
+  // PR 2: Capture notes asks the hub to write minutes for everything said
+  // since the last capture. Minutes render in a collapsible card above the
+  // transcript; each slice's file opens in the team file panel.
   import { onDestroy, tick, untrack } from "svelte";
   import Prose from "../../feed/Prose.svelte";
   import { displayState } from "../../lib/agent-display-state";
   import { hub } from "../../lib/hub.svelte";
-  import type { RoomDetail, RoomSeat } from "../../lib/hub-types";
+  import type { RoomDetail, RoomMeetingRecord, RoomSeat } from "../../lib/hub-types";
   import { Icon } from "../../lib/icons";
   import { roomsStore, type RoomTurnStateSnapshot } from "../../lib/rooms.svelte";
   import { router } from "../../lib/router.svelte";
@@ -45,18 +49,22 @@
   const uid = $props.id();
   const detailsToggleId = `${uid}-details-toggle`;
   const detailsBodyId = `${uid}-details-body`;
+  const minutesBodyId = `${uid}-minutes-body`;
 
   let newRoomOpen = $state(false);
   let rosterOpen = $state(false);
   let confirmDeleteOpen = $state(false);
   let confirmArchiveOpen = $state(false);
   let routingBusy = $state(false);
+  let capturingNotes = $state(false);
   let archiving = $state(false);
   let reopening = $state(false);
   let stopping = $state(false);
   let continuing = $state(false);
   let deleting = $state(false);
   let detailsExpanded = $state(false);
+  let minutesExpanded = $state(false);
+  let lastMinutesKey = "";
   let scrollEl = $state<HTMLDivElement>();
   let scrolledRoomId = "";
   let lastTailSeq = 0;
@@ -74,6 +82,7 @@
           confirmDeleteOpen = false;
           confirmArchiveOpen = false;
           detailsExpanded = false;
+          minutesExpanded = false;
           roomsStore.error = null;
         }
         prevRoomProp = id;
@@ -104,6 +113,17 @@
       now = Date.now();
     }, 30_000);
     return () => window.clearInterval(timer);
+  });
+
+  // An archived room is read for its minutes, so they start open; an active
+  // room is read for its transcript, so they start closed. Either toggles.
+  $effect(() => {
+    const key = openRoom === null ? "" : `${openRoom.id}:${openRoom.status}`;
+    if (key === lastMinutesKey) return;
+    lastMinutesKey = key;
+    if (openRoom !== null) {
+      minutesExpanded = openRoom.status === "archived";
+    }
   });
 
   /** The room whose detail is on screen: null while it loads or after it was deleted. */
@@ -175,8 +195,40 @@
   const hasQueuedTurns = $derived(!turnState.pausedAtCap && turnState.queuedSeatIds.length > 0);
   const turnBusy = $derived(turnState.activeTurn !== null || hasQueuedTurns);
 
+  /** The latest minutes file, as the team file panel addresses it (`team/` stripped). */
+  const minutesPanelPath = $derived.by<string | null>(() => {
+    const raw = openRoom?.minutes.shared_path ?? null;
+    return raw === null ? null : panelPath(raw);
+  });
+
+  /** Every captured slice but the latest, newest first; the latest has its own button. */
+  const earlierMeetings = $derived.by<RoomMeetingRecord[]>(() => {
+    if (openRoom === null || openRoom.meetings.length <= 1) return [];
+    return openRoom.meetings.slice(0, -1).reverse();
+  });
+
   /** The `room_error` notice for the open room (Bear #8), or null. */
   const roomError = $derived(openRoom === null ? null : roomsStore.currentError);
+
+  /** A `team/…` workspace path as the team file panel names it: without the `team/` folder. */
+  function panelPath(sharedPath: string): string {
+    return sharedPath.replace(/^team\//, "");
+  }
+
+  /** The slice whose "Notes captured" divider is this `seq`: empty for every other message. */
+  function meetingsForDividerSeq(seq: number): RoomMeetingRecord[] {
+    if (openRoom === null) return [];
+    return openRoom.meetings.filter((meeting) => meeting.divider_seq === seq);
+  }
+
+  /** A slice's filename, for its button: `team/minutes/` is implied where it opens. */
+  function meetingFileLabel(sharedPath: string): string {
+    return sharedPath.replace(/^team\/minutes\//, "").replace(/^team\//, "");
+  }
+
+  function openMinutesFile(path: string): void {
+    void router.openPanel({ kind: "file", path, agent: null });
+  }
 
   function followsInPlace(event: MouseEvent): boolean {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
@@ -237,8 +289,17 @@
     routingBusy = false;
   }
 
+  /** Capture notes for everything said since the last capture; the hub writes the minutes. */
+  async function handleCaptureNotes(): Promise<void> {
+    if (openRoom === null || capturingNotes) return;
+    capturingNotes = true;
+    const ok = await roomsStore.captureNotes(openRoom.id);
+    capturingNotes = false;
+    if (ok) minutesExpanded = true;
+  }
+
   async function handleArchive(): Promise<void> {
-    if (openRoom === null || archiving) return;
+    if (openRoom === null || archiving || capturingNotes) return;
     confirmArchiveOpen = false;
     archiving = true;
     await roomsStore.archiveRoom(openRoom.id);
@@ -419,7 +480,25 @@
           Roster ({openRoom.roster.length})
         </Button>
         {#if openRoom.status === "active"}
-          <Button size="sm" icon="archive" onclick={() => (confirmArchiveOpen = true)}>
+          <Button
+            size="sm"
+            icon="document"
+            loading={capturingNotes}
+            disabled={capturingNotes ||
+              archiving ||
+              openRoom.last_seq <=
+                Math.max(openRoom.last_captured_seq, openRoom.minutes.archived_at_seq)}
+            onclick={() => void handleCaptureNotes()}
+          >
+            Capture notes
+          </Button>
+          <Button
+            size="sm"
+            icon="archive"
+            loading={archiving}
+            disabled={capturingNotes}
+            onclick={() => (confirmArchiveOpen = true)}
+          >
             Archive room
           </Button>
         {:else}
@@ -540,6 +619,68 @@
           {/snippet}
         </EmptyState>
       {:else}
+        {#if roomsStore.minutesMarkdown !== null || minutesPanelPath !== null}
+          <section class="room-minutes-card" aria-label="Meeting minutes">
+            <div class="room-minutes-bar">
+              {#if roomsStore.minutesMarkdown !== null}
+                <button
+                  type="button"
+                  class="room-minutes-toggle"
+                  aria-expanded={minutesExpanded}
+                  aria-controls={minutesBodyId}
+                  onclick={() => (minutesExpanded = !minutesExpanded)}
+                >
+                  <span class="room-minutes-chevron" data-open={minutesExpanded || undefined}>
+                    <Icon name="chevron-right" size={15} />
+                  </span>
+                  <span>Meeting minutes</span>
+                </button>
+              {:else}
+                <span class="room-minutes-title">Meeting minutes</span>
+              {/if}
+              {#if minutesPanelPath !== null}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="document"
+                  onclick={() => openMinutesFile(minutesPanelPath)}
+                >
+                  Open minutes file
+                </Button>
+              {/if}
+            </div>
+            {#if roomsStore.minutesMarkdown !== null}
+              <div id={minutesBodyId} class="room-minutes-body" hidden={!minutesExpanded}>
+                <Prose
+                  content={roomsStore.minutesMarkdown}
+                  agent={null}
+                  teamFolder
+                  filePath={minutesPanelPath ?? undefined}
+                />
+              </div>
+            {/if}
+            {#if earlierMeetings.length > 0}
+              <div class="room-earlier-meetings">
+                <span class="room-earlier-label">Earlier notes:</span>
+                <ul class="room-earlier-list" aria-label="Earlier captured notes">
+                  {#each earlierMeetings as meeting (meeting.id)}
+                    <li>
+                      <Button
+                        size="sm"
+                        variant="quiet"
+                        icon="document"
+                        onclick={() => openMinutesFile(panelPath(meeting.shared_path))}
+                      >
+                        {meetingFileLabel(meeting.shared_path)}
+                      </Button>
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+          </section>
+        {/if}
+
         {#if roomsStore.hasMoreMessages}
           <div class="room-load-older">
             <Button
@@ -567,6 +708,16 @@
                   <div class="room-system-notice" role="status">
                     <Icon name="info" size={14} />
                     <span class="room-system-text">{msg.content}</span>
+                    {#each meetingsForDividerSeq(msg.seq) as capturedMeeting (capturedMeeting.id)}
+                      <Button
+                        variant="quiet"
+                        size="sm"
+                        icon="document"
+                        onclick={() => openMinutesFile(panelPath(capturedMeeting.shared_path))}
+                      >
+                        Open notes
+                      </Button>
+                    {/each}
                     <time class="room-msg-time" datetime={msg.timestamp}>
                       {messageTimeLabel(msg.timestamp, now)}
                     </time>
@@ -984,6 +1135,97 @@
     max-width: calc(var(--layout-reading-width) + 2 * var(--space-24));
     margin-inline: auto;
     padding: var(--space-20) var(--space-24) var(--space-32);
+  }
+
+  .room-minutes-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-10);
+    min-width: 0;
+    padding: var(--space-12) var(--space-16);
+    border: 1px solid var(--color-line);
+    border-radius: var(--corner-md);
+    background: var(--color-stone-1);
+  }
+
+  .room-minutes-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-10);
+  }
+
+  .room-minutes-title {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 0 var(--space-8) 0 var(--space-4);
+    color: var(--color-text);
+    font-size: var(--font-size-sm);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  .room-minutes-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-8);
+    min-height: 32px;
+    min-width: 0;
+    padding: 0 var(--space-8) 0 var(--space-4);
+    border-radius: var(--corner-sm);
+    color: var(--color-text);
+    font-size: var(--font-size-sm);
+    font-weight: var(--font-weight-semibold);
+    transition: color var(--duration-fast) var(--ease-out);
+
+    &:hover {
+      color: var(--color-vein-bright);
+    }
+  }
+
+  .room-minutes-chevron {
+    display: grid;
+    transition: transform var(--duration-base) var(--ease-out);
+
+    &[data-open] {
+      transform: rotate(90deg);
+    }
+  }
+
+  .room-minutes-body {
+    width: 100%;
+    min-width: 0;
+    padding-top: var(--space-4);
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  .room-earlier-meetings {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-6);
+    min-width: 0;
+    padding-top: var(--space-8);
+    border-top: 1px solid var(--color-line-soft);
+  }
+
+  .room-earlier-label {
+    color: var(--color-text-3);
+    font-size: var(--font-size-xs);
+    font-weight: var(--font-weight-medium);
+  }
+
+  .room-earlier-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+    list-style: none;
   }
 
   .room-load-older {

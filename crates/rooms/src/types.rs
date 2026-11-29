@@ -28,6 +28,11 @@ pub enum RoomValidationError {
     /// The room name is empty after trimming or exceeds [`MAX_ROOM_NAME_CHARS`].
     #[error("invalid room name: {0}")]
     InvalidRoomName(String),
+    /// The meeting ID does not match `^rmtg_[a-z0-9]{1,64}$`.
+    #[error(
+        "invalid meeting id '{0}': expected 'rmtg_' followed by 1 to 64 lowercase alphanumeric characters"
+    )]
+    InvalidMeetingId(String),
 }
 
 /// A validated meeting room identifier (`^room_[a-z0-9]{8,32}$`).
@@ -186,6 +191,32 @@ pub fn generate_room_id() -> RoomId {
 #[must_use]
 pub fn generate_message_id() -> String {
     format!("rmsg_{}", encode_base36_suffix())
+}
+
+/// Validate a meeting (captured notes slice) ID against `^rmtg_[a-z0-9]{1,64}$`,
+/// so it is always a single safe path component.
+///
+/// # Errors
+/// Returns [`RoomValidationError::InvalidMeetingId`] if the ID does not match.
+pub fn validate_meeting_id(id: &str) -> Result<(), RoomValidationError> {
+    let Some(suffix) = id.strip_prefix("rmtg_") else {
+        return Err(RoomValidationError::InvalidMeetingId(id.to_owned()));
+    };
+    let valid_len = (1..=64).contains(&suffix.len());
+    let valid_chars = suffix
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if valid_len && valid_chars {
+        Ok(())
+    } else {
+        Err(RoomValidationError::InvalidMeetingId(id.to_owned()))
+    }
+}
+
+/// Generate a fresh meeting ID formatted as `"rmtg_" + 14 lowercase base36 chars`.
+#[must_use]
+pub fn generate_meeting_id() -> String {
+    format!("rmtg_{}", encode_base36_suffix())
 }
 
 /// Validate and normalize a room display name (trimmed, non-empty, `<= 120` chars).
@@ -392,6 +423,72 @@ impl RoomWindowState {
     }
 }
 
+/// Metadata about the latest meeting minutes written for a room.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RoomMinutesMeta {
+    /// Workspace-relative path under `team/minutes/` of the latest minutes.
+    pub shared_path: Option<String>,
+    /// Highest message `seq` the latest minutes cover (`0` if never written).
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub archived_at_seq: u64,
+    /// Inbox ref of the owner's inbox item for the latest minutes.
+    pub inbox_ref: Option<String>,
+    /// When the latest minutes were written.
+    #[ts(type = "string | null")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// One captured meeting-notes slice: a transcript range, its minutes files,
+/// and where they were delivered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RoomMeetingRecord {
+    /// Meeting capture identifier (`rmtg_...`), also the slice's filename stem.
+    pub id: String,
+    /// First transcript `seq` included in this slice.
+    #[ts(type = "number")]
+    pub start_seq: u64,
+    /// Last transcript `seq` included in this slice (before any divider).
+    #[ts(type = "number")]
+    pub end_seq: u64,
+    /// `seq` of the "Notes captured" system divider, when the room stayed active.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub divider_seq: Option<u64>,
+    /// Workspace-relative path under `team/minutes/` of this slice's notes.
+    pub shared_path: String,
+    /// Owner inbox ref this slice's notes were delivered under.
+    #[serde(default)]
+    pub inbox_ref: Option<String>,
+    /// Creation timestamp (UTC).
+    #[ts(type = "string")]
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp (UTC).
+    #[ts(type = "string")]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Mode for `POST /api/hub/rooms/{id}/capture-notes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CaptureRoomNotesMode {
+    /// Capture everything since the previous capture.
+    #[default]
+    New,
+}
+
+/// Request body for `POST /api/hub/rooms/{id}/capture-notes` (empty body = `{}`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CaptureRoomNotesRequest {
+    /// Capture mode (defaults to `new`).
+    #[serde(default)]
+    pub mode: CaptureRoomNotesMode,
+}
+
 /// Persistent `room.json` record for a meeting room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -439,9 +536,36 @@ pub struct RoomRecord {
     /// Current turn window and queue state.
     #[serde(default)]
     pub window: RoomWindowState,
+    /// The latest meeting minutes. Rooms on disk from before PR 2 have none.
+    #[serde(default)]
+    pub minutes: RoomMinutesMeta,
+    /// Every captured notes slice, oldest first.
+    #[serde(default)]
+    pub meetings: Vec<RoomMeetingRecord>,
+    /// Highest `seq` already covered by captured notes (a divider's `seq` for
+    /// an active room, the last message for an archived one).
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub last_captured_seq: u64,
 }
 
 impl RoomRecord {
+    /// Advance `last_seen_seq` to `target` (never backward) for each seat in
+    /// `seat_ids` — only seats whose sessions were actually flushed.
+    pub(crate) fn mark_seats_seen(&mut self, target: u64, seat_ids: &[String]) {
+        for seat_id in seat_ids {
+            let entry = self.last_seen_seq.entry(seat_id.clone()).or_insert(0);
+            *entry = (*entry).max(target);
+        }
+    }
+
+    /// Highest `seq` already captured into notes. A room archived by a build
+    /// without `last_captured_seq` is covered through its archive.
+    #[must_use]
+    pub fn effective_captured_seq(&self) -> u64 {
+        self.last_captured_seq.max(self.minutes.archived_at_seq)
+    }
+
     /// Whether `seat_id` is currently on the active roster or was ever a participant.
     #[must_use]
     pub fn is_participant(&self, seat_id: &str) -> bool {
@@ -483,6 +607,9 @@ pub struct RoomSummary {
     pub unread_count: u64,
     /// True when the current turn window paused at its cap.
     pub paused_at_cap: bool,
+    /// Workspace-relative path of the latest meeting minutes, if any.
+    #[serde(default)]
+    pub minutes_shared_path: Option<String>,
 }
 
 impl RoomSummary {
@@ -502,6 +629,7 @@ impl RoomSummary {
             last_seq: record.last_seq,
             unread_count: record.unread_count,
             paused_at_cap: record.window.paused_at_cap,
+            minutes_shared_path: record.minutes.shared_path.clone(),
         }
     }
 }
@@ -546,6 +674,16 @@ pub struct RoomDetail {
     pub window: RoomWindowState,
     /// In-flight speaker turn if a seat is currently thinking/running tools.
     pub active_turn: Option<RoomActiveTurn>,
+    /// The latest meeting minutes.
+    #[serde(default)]
+    pub minutes: RoomMinutesMeta,
+    /// Every captured notes slice, oldest first.
+    #[serde(default)]
+    pub meetings: Vec<RoomMeetingRecord>,
+    /// Highest `seq` already covered by captured notes.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub last_captured_seq: u64,
 }
 
 impl RoomDetail {
@@ -568,6 +706,9 @@ impl RoomDetail {
             unread_count: record.unread_count,
             window: record.window.clone(),
             active_turn,
+            minutes: record.minutes.clone(),
+            meetings: record.meetings.clone(),
+            last_captured_seq: record.last_captured_seq,
         }
     }
 }
@@ -763,6 +904,9 @@ pub struct RoomDetailResponse {
     pub room: RoomDetail,
     /// Transcript slice, oldest-to-newest.
     pub messages: Vec<RoomMessage>,
+    /// Latest meeting minutes, when the room has any (capture and archive).
+    #[serde(default)]
+    pub minutes_markdown: Option<String>,
 }
 
 #[cfg(test)]
@@ -854,6 +998,9 @@ mod tests {
             unread_count: 1,
             last_seen_seq: BTreeMap::from([("agent:scout".to_owned(), 4)]),
             window: RoomWindowState::fresh(1, 2),
+            minutes: RoomMinutesMeta::default(),
+            meetings: Vec::new(),
+            last_captured_seq: 0,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
@@ -918,5 +1065,189 @@ mod tests {
         ] {
             assert_eq!(kind.0.as_str(), kind.1);
         }
+    }
+
+    /// Unwrap a `Result` in a test, failing the test with the error instead of
+    /// relying on `unwrap`/`expect` (denied in this crate's new code).
+    fn must<T, E: std::fmt::Debug>(outcome: Result<T, E>) -> T {
+        match outcome {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+    }
+
+    const LEGACY_PR0_ROOM_JSON: &str = r#"{
+      "id": "room_01jdhc2w000001",
+      "name": "Personal Agent Protocol Blog response",
+      "topic": null,
+      "status": "archived",
+      "pinned": false,
+      "instance": "aether",
+      "decision_model_fallback": false,
+      "created_at": "2026-11-18T21:00:00Z",
+      "updated_at": "2026-11-18T21:37:38.414361579Z",
+      "archived_at": "2026-11-18T21:37:38.414361579Z",
+      "roster": [
+        {"seat_id": "agent:vex", "kind": "local", "display_name": "Vex", "role": null}
+      ],
+      "historical_participants": ["agent:vex"],
+      "last_seq": 15,
+      "last_read_seq": 15,
+      "last_seen_seq": {"agent:vex": 15},
+      "minutes": {
+        "shared_path": "team/minutes/2026-11-18-personal-agent-protocol-blog-response.md",
+        "archived_at_seq": 15,
+        "inbox_ref": "vex/user/20261118_meeting_minutes_personal_agent_protocol_blog_response",
+        "updated_at": "2026-11-18T21:37:38.414361579Z"
+      },
+      "meetings": [
+        {
+          "id": "rmtg_mwmn6zxpzo9w75",
+          "start_seq": 1,
+          "end_seq": 14,
+          "divider_seq": 15,
+          "shared_path": "team/minutes/2026-11-18-personal-agent-protocol-blog-response.md",
+          "inbox_ref": "vex/user/20261118_meeting_minutes_personal_agent_protocol_blog_response",
+          "created_at": "2026-11-18T21:37:38.414361579Z",
+          "updated_at": "2026-11-18T21:37:38.414361579Z"
+        }
+      ],
+      "last_captured_seq": 15
+    }"#;
+
+    #[test]
+    fn validate_meeting_id_and_legacy_room_compat() {
+        let generated = generate_meeting_id();
+        assert!(
+            validate_meeting_id(&generated).is_ok(),
+            "generated meeting id {generated:?} should validate"
+        );
+        assert_eq!(
+            generated.len(),
+            19,
+            "generated meeting id should be rmtg_ + 14 base36 chars"
+        );
+        for invalid in [
+            "",
+            "rmtg_",
+            "rmtg_ABC",
+            "../etc",
+            "rmtg_../etc",
+            "room_12345678",
+        ] {
+            assert!(
+                matches!(
+                    validate_meeting_id(invalid),
+                    Err(RoomValidationError::InvalidMeetingId(_))
+                ),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+
+        // A PR 1 record has none of the minutes fields: they default.
+        let now = must(DateTime::parse_from_rfc3339("2026-11-14T13:30:00Z")).with_timezone(&Utc);
+        let pr1 = RoomRecord {
+            id: RoomId::parse("room_01jcv8k9m2p4q7").unwrap_or_else(|e| panic!("{e}")),
+            name: "Kitchen Table".to_owned(),
+            topic: None,
+            status: RoomStatus::Active,
+            routing_mode: RoomRoutingMode::MentionsOnly,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            roster: Vec::new(),
+            historical_participants: Vec::new(),
+            last_seq: 4,
+            last_read_seq: 2,
+            unread_count: 1,
+            last_seen_seq: BTreeMap::new(),
+            window: RoomWindowState::fresh(1, 2),
+            minutes: RoomMinutesMeta::default(),
+            meetings: Vec::new(),
+            last_captured_seq: 0,
+        };
+        let mut pr1_json = must(serde_json::to_value(&pr1));
+        for field in ["minutes", "meetings", "last_captured_seq"] {
+            if let Some(obj) = pr1_json.as_object_mut() {
+                assert!(obj.remove(field).is_some(), "{field} must serialize");
+            }
+        }
+        let loaded: RoomRecord = must(serde_json::from_value(pr1_json));
+        assert_eq!(loaded.minutes, RoomMinutesMeta::default());
+        assert!(loaded.meetings.is_empty(), "no meetings on a PR 1 record");
+        assert_eq!(loaded.last_captured_seq, 0);
+        assert_eq!(loaded.effective_captured_seq(), 0);
+
+        // A legacy PR 0 record: extra fields ignored, minutes state kept.
+        let legacy: RoomRecord = must(serde_json::from_str(LEGACY_PR0_ROOM_JSON));
+        assert_eq!(legacy.status, RoomStatus::Archived);
+        assert_eq!(legacy.routing_mode, RoomRoutingMode::MentionsOnly);
+        assert_eq!(legacy.meetings.len(), 1);
+        let meeting = legacy
+            .meetings
+            .first()
+            .unwrap_or_else(|| panic!("legacy meeting record missing"));
+        assert_eq!(meeting.id, "rmtg_mwmn6zxpzo9w75");
+        assert_eq!(meeting.divider_seq, Some(15));
+        assert_eq!(
+            meeting
+                .inbox_ref
+                .as_deref()
+                .unwrap_or_else(|| panic!("legacy inbox_ref missing")),
+            "vex/user/20261118_meeting_minutes_personal_agent_protocol_blog_response"
+        );
+        assert_eq!(legacy.effective_captured_seq(), 15);
+
+        // A meeting record older than `divider_seq`/`inbox_ref` still loads.
+        let older: RoomMeetingRecord = must(serde_json::from_str(
+            r#"{"id":"rmtg_00000000000001","start_seq":1,"end_seq":2,
+                "shared_path":"team/minutes/x.md","created_at":"2026-11-18T21:37:38Z",
+                "updated_at":"2026-11-18T21:37:38Z"}"#,
+        ));
+        assert_eq!(older.divider_seq, None);
+        assert_eq!(older.inbox_ref, None);
+
+        // A partial `minutes` block without `archived_at_seq` defaults to 0.
+        let partial_minutes: RoomMinutesMeta = must(serde_json::from_str(
+            r#"{"shared_path":"team/minutes/x.md"}"#,
+        ));
+        assert_eq!(partial_minutes.archived_at_seq, 0);
+        assert_eq!(
+            partial_minutes.shared_path.as_deref(),
+            Some("team/minutes/x.md")
+        );
+    }
+
+    #[test]
+    fn minutes_fields_project_into_summary_detail_and_response() {
+        let legacy: RoomRecord = must(serde_json::from_str(LEGACY_PR0_ROOM_JSON));
+
+        let summary = RoomSummary::from_record(&legacy);
+        assert_eq!(
+            summary.minutes_shared_path.as_deref(),
+            Some("team/minutes/2026-11-18-personal-agent-protocol-blog-response.md")
+        );
+        let detail = RoomDetail::from_record(&legacy, None);
+        assert_eq!(detail.meetings, legacy.meetings);
+        assert_eq!(detail.last_captured_seq, 15);
+
+        let req: CaptureRoomNotesRequest = must(serde_json::from_str("{}"));
+        assert_eq!(req.mode, CaptureRoomNotesMode::New);
+        let response = RoomDetailResponse {
+            room: detail.clone(),
+            messages: Vec::new(),
+            minutes_markdown: None,
+        };
+        let response_json = must(serde_json::to_value(&response));
+        assert_eq!(
+            response_json.get("minutes_markdown"),
+            Some(&serde_json::Value::Null),
+            "minutes_markdown is an explicit nullable field"
+        );
+        assert!(
+            response_json.get("pinned").is_none()
+                && response_json.get("decision_model_active").is_none(),
+            "PR 3 fields stay out of the wire contract"
+        );
     }
 }

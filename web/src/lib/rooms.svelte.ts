@@ -17,6 +17,7 @@
 import {
   ApiError,
   archiveRoom as apiArchiveRoom,
+  captureRoomNotes as apiCaptureRoomNotes,
   continueRoom as apiContinueRoom,
   createRoom as apiCreateRoom,
   deleteRoom as apiDeleteRoom,
@@ -105,6 +106,7 @@ function summaryFromDetail(detail: RoomDetail): RoomSummary {
     last_seq: detail.last_seq,
     unread_count: detail.unread_count,
     paused_at_cap: detail.window.paused_at_cap,
+    minutes_shared_path: detail.minutes.shared_path,
   };
 }
 
@@ -155,6 +157,8 @@ export class RoomsStore {
   currentRoom = $state<RoomDetail | null>(null);
   /** Transcript slice for `currentRoom`, oldest to newest. */
   messages = $state<RoomMessage[]>([]);
+  /** The open room's latest meeting minutes as markdown, or null when it has none. */
+  minutesMarkdown = $state<string | null>(null);
   /** Whether the initial list has completed at least once. */
   loaded = $state(false);
   /** Whether a room detail load is currently in flight. */
@@ -340,6 +344,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const response = await apiCreateRoom(full);
+      this.supersedePendingOpen(response.room.id);
       this.applyDetailResponse(response);
       if (this.viewingRoomId === response.room.id) {
         this.hasMoreMessages = false;
@@ -355,6 +360,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiPatchRoom(id, request);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -394,6 +400,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiContinueRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -406,6 +413,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiStopRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -414,10 +422,29 @@ export class RoomsStore {
     }
   }
 
+  /**
+   * Capture notes for everything said since the last capture. Resolves `false`
+   * when the hub refused (archived, nothing new) or couldn't be reached; the
+   * open room keeps its previous minutes and transcript.
+   */
+  async captureNotes(id: string): Promise<boolean> {
+    this.error = null;
+    try {
+      const response = await apiCaptureRoomNotes(id, { mode: "new" });
+      this.supersedePendingOpen(id);
+      this.applyDetailResponse(response);
+      return true;
+    } catch (err) {
+      this.error = userErrorMessage(err, { action: "Couldn't capture the meeting notes." });
+      return false;
+    }
+  }
+
   async archiveRoom(id: string): Promise<RoomDetailResponse | null> {
     this.error = null;
     try {
       const response = await apiArchiveRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetailResponse(response);
       return response;
     } catch (err) {
@@ -430,6 +457,7 @@ export class RoomsStore {
     this.error = null;
     try {
       const detail = await apiReopenRoom(id);
+      this.supersedePendingOpen(id);
       this.applyDetail(detail);
       return detail;
     } catch (err) {
@@ -502,6 +530,10 @@ export class RoomsStore {
         this.upsertSummary(msg.room);
         if (this.currentRoom?.id === msg.room.id) {
           const unread = this.viewingRoomId === msg.room.id ? 0 : msg.room.unread_count;
+          // Notes captured on another screen change the minutes path; the
+          // summary can't carry the markdown, meetings, or divider, so refetch.
+          const minutesChanged =
+            msg.room.minutes_shared_path !== this.currentRoom.minutes.shared_path;
           this.currentRoom = {
             ...this.currentRoom,
             name: msg.room.name,
@@ -517,7 +549,12 @@ export class RoomsStore {
             last_read_seq:
               unread === 0 ? msg.room.last_seq : Math.max(0, msg.room.last_seq - unread),
             window: { ...this.currentRoom.window, paused_at_cap: msg.room.paused_at_cap },
+            minutes: {
+              ...this.currentRoom.minutes,
+              shared_path: msg.room.minutes_shared_path,
+            },
           };
+          if (minutesChanged && this.viewingRoomId === msg.room.id) void this.openRoom(msg.room.id);
         }
         break;
       case "room_message":
@@ -591,7 +628,18 @@ export class RoomsStore {
   private clearOpenRoom(): void {
     this.currentRoom = null;
     this.messages = [];
+    this.minutesMarkdown = null;
     this.hasMoreMessages = false;
+  }
+
+  /**
+   * Drop any earlier in-flight `openRoom` for the currently viewed room so its
+   * stale response cannot overwrite a fresher mutation answer.
+   */
+  private supersedePendingOpen(roomId: string): void {
+    if (this.viewingRoomId !== roomId) return;
+    this.openRequest += 1;
+    this.loading = false;
   }
 
   /** Adopt a detail+messages answer. The open room keeps pages it already loaded. */
@@ -614,6 +662,7 @@ export class RoomsStore {
     const detail: RoomDetail = { ...response.room, last_seq: maxSeq, updated_at: updatedAt };
     this.currentRoom = detail;
     this.messages = mergedMessages;
+    this.minutesMarkdown = response.minutes_markdown;
     this.upsertSummary(summaryFromDetail(detail));
   }
 

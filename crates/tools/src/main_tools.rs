@@ -261,6 +261,7 @@ pub fn init_tool_registry(
 #[cfg(test)]
 mod tests {
     use crate::testing::RegistryHarness;
+    use std::sync::Arc;
 
     /// Tools that must stay main-only, never registered for a session. This
     /// is the one documented exclusion from the session registry
@@ -491,9 +492,14 @@ mod tests {
         let store = residuum_rooms::RoomStore::open(dir.path().join("hub").join("rooms"))
             .await
             .expect("room store");
+        let mailboxes = residuum_workspace::testing::StaticMailboxDirectory::new([]);
         let room_service = residuum_rooms::RoomService::new(
             store,
             residuum_inference::system_one::SystemOneService::new(None),
+            residuum_workspace::team_files::TeamWriteCoordinator::new(
+                &residuum_config::paths::TeamPaths::new(dir.path().join("team")),
+            ),
+            Arc::new(mailboxes),
         )
         .await
         .expect("room service");
@@ -537,10 +543,6 @@ mod tests {
             .into_iter()
             .find(|d| d.name == "room_read")
             .expect("room_read definition present");
-        assert!(
-            !room_def.description.to_lowercase().contains("minutes"),
-            "PR 1 room_read description must not mention minutes"
-        );
         let expected_quote = format!("\n{}\n", quote_as_tools_md(&room_def.description));
         assert!(
             tools_md.contains(&expected_quote),

@@ -21,7 +21,8 @@ use tokio::sync::RwLock;
 
 use crate::types::{
     RoomAttachment, RoomMessage, RoomMessageKind, RoomRecord, RoomSeatKind, RoomSummary,
-    RoomValidationError, generate_message_id, sanitize_attachment_filename, validate_room_id,
+    RoomValidationError, generate_message_id, sanitize_attachment_filename, validate_meeting_id,
+    validate_room_id,
 };
 
 /// A room directory that could not be loaded at startup.
@@ -458,6 +459,91 @@ impl RoomStore {
         }
     }
 
+    /// Atomically write `<rooms_root>/<room_id>/minutes.md`, the latest-minutes cache.
+    ///
+    /// # Errors
+    /// Returns [`RoomStoreError::InvalidRoomId`], [`RoomStoreError::NotFound`], or write errors.
+    pub async fn write_minutes(&self, room_id: &str, markdown: &str) -> Result<(), RoomStoreError> {
+        validate_room_id(room_id)?;
+        let guard = self.rooms.write().await;
+        if !guard.contains_key(room_id) {
+            return Err(RoomStoreError::NotFound(room_id.to_owned()));
+        }
+        let path = self.room_dir(room_id).join("minutes.md");
+        atomic_write(&path, markdown.as_bytes())
+            .await
+            .map_err(|err| RoomStoreError::Write(err.to_string()))
+    }
+
+    /// Read `<rooms_root>/<room_id>/minutes.md`, or `None` when never written.
+    ///
+    /// # Errors
+    /// Returns [`RoomStoreError::InvalidRoomId`], [`RoomStoreError::NotFound`], or I/O errors.
+    pub async fn read_minutes(&self, room_id: &str) -> Result<Option<String>, RoomStoreError> {
+        validate_room_id(room_id)?;
+        let guard = self.rooms.read().await;
+        if !guard.contains_key(room_id) {
+            return Err(RoomStoreError::NotFound(room_id.to_owned()));
+        }
+        read_optional_text(&self.room_dir(room_id).join("minutes.md")).await
+    }
+
+    /// Atomically write one immutable notes slice to
+    /// `<rooms_root>/<room_id>/meetings/<meeting_id>.md`.
+    ///
+    /// # Errors
+    /// Returns [`RoomStoreError::InvalidRoomId`] (also for an invalid
+    /// `meeting_id`), [`RoomStoreError::NotFound`], or write errors.
+    pub async fn write_meeting_minutes(
+        &self,
+        room_id: &str,
+        meeting_id: &str,
+        markdown: &str,
+    ) -> Result<(), RoomStoreError> {
+        validate_room_id(room_id)?;
+        validate_meeting_id(meeting_id)?;
+        let guard = self.rooms.write().await;
+        if !guard.contains_key(room_id) {
+            return Err(RoomStoreError::NotFound(room_id.to_owned()));
+        }
+        let meetings_dir = self.room_dir(room_id).join("meetings");
+        tokio::fs::create_dir_all(&meetings_dir).await?;
+        let path = meetings_dir.join(format!("{meeting_id}.md"));
+        atomic_write(&path, markdown.as_bytes())
+            .await
+            .map_err(|err| RoomStoreError::Write(err.to_string()))
+    }
+
+    /// Read `<rooms_root>/<room_id>/meetings/<meeting_id>.md`, or `None` when absent.
+    ///
+    /// # Errors
+    /// Returns [`RoomStoreError::InvalidRoomId`] (also for an invalid
+    /// `meeting_id`), [`RoomStoreError::NotFound`], or I/O errors.
+    ///
+    /// Nothing in the workspace reads one slice back yet: a room's latest
+    /// minutes come from [`Self::read_minutes`], and earlier slices are read
+    /// from `team/minutes/`. Kept for the tests that pin the on-disk format.
+    #[cfg(test)]
+    pub async fn read_meeting_minutes(
+        &self,
+        room_id: &str,
+        meeting_id: &str,
+    ) -> Result<Option<String>, RoomStoreError> {
+        validate_room_id(room_id)?;
+        validate_meeting_id(meeting_id)?;
+        let guard = self.rooms.read().await;
+        if !guard.contains_key(room_id) {
+            return Err(RoomStoreError::NotFound(room_id.to_owned()));
+        }
+        read_optional_text(
+            &self
+                .room_dir(room_id)
+                .join("meetings")
+                .join(format!("{meeting_id}.md")),
+        )
+        .await
+    }
+
     /// Delete `<rooms_root>/<room_id>/` and remove the room from memory.
     ///
     /// # Errors
@@ -520,6 +606,14 @@ fn count_unread_agent_messages(raw: &[u8], target_read_seq: u64) -> u64 {
     decode_transcript(raw, "")
         .filter(|m| m.kind == RoomMessageKind::Agent && m.seq > target_read_seq)
         .count() as u64
+}
+
+async fn read_optional_text(path: &Path) -> Result<Option<String>, RoomStoreError> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(RoomStoreError::Io(err)),
+    }
 }
 
 async fn write_room_json(room_dir: &Path, record: &RoomRecord) -> Result<(), RoomStoreError> {
@@ -597,7 +691,8 @@ async fn load_room_from_dir(room_dir: &Path, dir_name: &str) -> Result<RoomRecor
 mod tests {
     use super::*;
     use crate::types::{
-        RoomRoutingMode, RoomSeat, RoomSeatKind, RoomStatus, RoomWindowState, generate_room_id,
+        RoomMinutesMeta, RoomRoutingMode, RoomSeat, RoomSeatKind, RoomStatus, RoomWindowState,
+        generate_room_id,
     };
 
     fn sample_record(now: DateTime<Utc>) -> RoomRecord {
@@ -622,6 +717,9 @@ mod tests {
             unread_count: 0,
             last_seen_seq: BTreeMap::new(),
             window: RoomWindowState::fresh(1, 2),
+            minutes: RoomMinutesMeta::default(),
+            meetings: Vec::new(),
+            last_captured_seq: 0,
         }
     }
 
@@ -702,7 +800,6 @@ mod tests {
         assert_eq!(rec.last_seq, 3);
         assert_eq!(rec.unread_count, 1, "reload must preserve unread_count");
         assert_eq!(reloaded.load_errors().len(), 0);
-
         let slice = reloaded.read_messages(&room_id, 2, None).await.unwrap();
         assert_eq!(slice.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2, 3]);
         let before = reloaded.read_messages(&room_id, 10, Some(3)).await.unwrap();
@@ -959,6 +1056,220 @@ mod tests {
         assert_eq!(
             rec.unread_count, 2,
             "startup must reconcile unread_count from agent messages past last_read_seq"
+        );
+    }
+
+    fn must<T, E: std::fmt::Debug>(outcome: Result<T, E>) -> T {
+        match outcome {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+    }
+
+    fn legacy_room_json(room_id: &str) -> String {
+        format!(
+            r#"{{"id":"{room_id}","name":"Legacy","topic":null,"status":"archived",
+            "pinned":false,"created_at":"2026-11-18T21:00:00Z","updated_at":"2026-11-18T21:37:38Z",
+            "archived_at":"2026-11-18T21:37:38Z","roster":[],"historical_participants":[],
+            "last_seq":2,"last_read_seq":1,"last_seen_seq":{{}},
+            "minutes":{{"shared_path":"team/minutes/old.md","archived_at_seq":2,
+            "inbox_ref":null,"updated_at":null}},
+            "meetings":[{{"id":"rmtg_00000000000001","start_seq":1,"end_seq":2,
+            "shared_path":"team/minutes/old.md","created_at":"2026-11-18T21:37:38Z",
+            "updated_at":"2026-11-18T21:37:38Z"}}],
+            "last_captured_seq":2}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn store_writes_and_reads_minutes_and_meeting_slices_and_rejects_traversal() {
+        let temp = must(tempfile::tempdir());
+        let rooms_root = temp.path().join("rooms");
+        let now = Utc::now();
+        let store = must(RoomStore::open(rooms_root.clone()).await);
+        let record = sample_record(now);
+        let room_id = record.id.to_string();
+        must(store.create_room(record).await);
+
+        assert_eq!(
+            must(store.read_minutes(&room_id).await),
+            None,
+            "no minutes file yet"
+        );
+        assert_eq!(
+            must(
+                store
+                    .read_meeting_minutes(&room_id, "rmtg_00000000000001")
+                    .await
+            ),
+            None,
+            "no meeting slice yet"
+        );
+
+        must(store.write_minutes(&room_id, "# Latest").await);
+        assert_eq!(
+            must(store.read_minutes(&room_id).await).as_deref(),
+            Some("# Latest")
+        );
+        assert!(
+            rooms_root.join(&room_id).join("minutes.md").is_file(),
+            "minutes.md lives in the room directory"
+        );
+
+        must(
+            store
+                .write_meeting_minutes(&room_id, "rmtg_00000000000001", "# Slice 1")
+                .await,
+        );
+        assert_eq!(
+            must(
+                store
+                    .read_meeting_minutes(&room_id, "rmtg_00000000000001")
+                    .await
+            )
+            .as_deref(),
+            Some("# Slice 1")
+        );
+        assert!(
+            rooms_root
+                .join(&room_id)
+                .join("meetings")
+                .join("rmtg_00000000000001.md")
+                .is_file(),
+            "the slice file lives under meetings/"
+        );
+        assert!(
+            !rooms_root
+                .join(&room_id)
+                .join("meetings")
+                .join("rmtg_00000000000001.md.tmp")
+                .exists(),
+            "atomic write leaves no temp file behind"
+        );
+
+        for bad in ["../evil", "rmtg_../etc", "rmtg_ABC", ""] {
+            assert!(
+                matches!(
+                    store.write_meeting_minutes(&room_id, bad, "x").await,
+                    Err(RoomStoreError::InvalidRoomId(
+                        RoomValidationError::InvalidMeetingId(_)
+                    ))
+                ),
+                "write must reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    store.read_meeting_minutes(&room_id, bad).await,
+                    Err(RoomStoreError::InvalidRoomId(
+                        RoomValidationError::InvalidMeetingId(_)
+                    ))
+                ),
+                "read must reject {bad:?}"
+            );
+        }
+        assert!(
+            !rooms_root.join("evil").exists(),
+            "no traversal write escaped the room directory"
+        );
+        assert!(
+            matches!(
+                store.write_minutes("room_doesnotexist00", "x").await,
+                Err(RoomStoreError::NotFound(_))
+            ),
+            "minutes need an existing room"
+        );
+        // A reload keeps reading both files.
+        let reloaded = must(RoomStore::open(rooms_root.clone()).await);
+        assert_eq!(
+            must(reloaded.read_minutes(&room_id).await).as_deref(),
+            Some("# Latest")
+        );
+        assert_eq!(reloaded.load_errors().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn store_reload_handles_pr1_and_legacy_pr0_room_directories() {
+        let temp = must(tempfile::tempdir());
+        let rooms_root = temp.path().join("rooms");
+        let pr1_id = "room_pr1reload0001";
+
+        // A PR 1 directory on disk (no minutes fields, no minutes files) reloads.
+        let pr1_dir = rooms_root.join(pr1_id);
+        must(tokio::fs::create_dir_all(&pr1_dir).await);
+        let pr1_json = r#"{"id":"room_pr1reload0001","name":"PR1","topic":null,"status":"active",
+            "routing_mode":"mentions_only","created_at":"2026-11-28T13:00:00Z",
+            "updated_at":"2026-11-28T13:00:00Z","archived_at":null,"roster":[],
+            "historical_participants":[],"last_seq":3,"last_read_seq":1,
+            "unread_count":9,"last_seen_seq":{},"window":{"roster_size_at_start":1,
+            "window_cap":2,"window_used":0}}"#;
+        must(tokio::fs::write(pr1_dir.join("room.json"), pr1_json).await);
+        let line = |seq: u64, kind: &str, content: &str| {
+            format!(
+                r#"{{"seq":{seq},"id":"rmsg_{seq:014}","room_id":"{pr1_id}","kind":"{kind}","seat_id":null,"author_name":"Owner","seat_kind":null,"content":"{content}","attachments":[],"timestamp":"2026-11-28T13:00:0{seq}Z"}}"#
+            )
+        };
+        let transcript = format!(
+            "{}\n{}\n{}\n",
+            line(1, "owner", "one"),
+            line(2, "agent", "two"),
+            line(3, "system", "notice")
+        );
+        must(tokio::fs::write(pr1_dir.join("transcript.jsonl"), transcript).await);
+
+        // A legacy PR 0 directory (minutes + meetings/ + minutes.md, no unread_count).
+        let legacy_id = "room_legacyrl0001";
+        let legacy_dir = rooms_root.join(legacy_id);
+        must(tokio::fs::create_dir_all(legacy_dir.join("meetings")).await);
+        must(tokio::fs::write(legacy_dir.join("room.json"), legacy_room_json(legacy_id)).await);
+        must(tokio::fs::write(legacy_dir.join("minutes.md"), "# Old minutes").await);
+        must(
+            tokio::fs::write(
+                legacy_dir.join("meetings").join("rmtg_00000000000001.md"),
+                "# Old slice",
+            )
+            .await,
+        );
+        let legacy_line = |seq: u64, kind: &str| {
+            format!(
+                r#"{{"seq":{seq},"id":"rmsg_{seq:014}","room_id":"{legacy_id}","kind":"{kind}","seat_id":"agent:scout","author_name":"Scout","seat_kind":"local","content":"m","attachments":[],"timestamp":"2026-11-18T21:00:00Z"}}"#
+            )
+        };
+        must(
+            tokio::fs::write(
+                legacy_dir.join("transcript.jsonl"),
+                format!("{}\n{}\n", legacy_line(1, "agent"), legacy_line(2, "agent")),
+            )
+            .await,
+        );
+
+        let all = must(RoomStore::open(rooms_root.clone()).await);
+        assert_eq!(all.load_errors().len(), 0, "both formats load");
+        let pr1 = must(all.get_record(pr1_id).await);
+        assert_eq!(
+            pr1.unread_count, 1,
+            "reconciled: one agent reply after seq 1"
+        );
+        assert_eq!(pr1.minutes, RoomMinutesMeta::default());
+        assert!(pr1.meetings.is_empty(), "no meetings on a PR 1 room");
+        assert_eq!(must(all.read_minutes(pr1_id).await), None);
+        let legacy = must(all.get_record(legacy_id).await);
+        assert_eq!(
+            legacy.unread_count, 1,
+            "legacy record without unread_count reconciles"
+        );
+        assert_eq!(legacy.effective_captured_seq(), 2);
+        assert_eq!(legacy.meetings.len(), 1);
+        assert_eq!(
+            must(all.read_minutes(legacy_id).await).as_deref(),
+            Some("# Old minutes")
+        );
+        assert_eq!(
+            must(
+                all.read_meeting_minutes(legacy_id, "rmtg_00000000000001")
+                    .await
+            )
+            .as_deref(),
+            Some("# Old slice")
         );
     }
 }

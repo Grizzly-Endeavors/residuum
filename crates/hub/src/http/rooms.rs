@@ -1,6 +1,6 @@
 //! `/api/hub/rooms/*`: HTTP handlers for multi-agent meeting rooms (`#860`).
 //!
-//! PR 1 serves local hub seats only. Every path segment a client supplies is
+//! The seats are local hub agents only. Every path segment a client supplies is
 //! validated before it reaches the store, and attachment bytes are both
 //! written and read through [`residuum_rooms::RoomStore`], so the handler
 //! never joins a client-controlled string onto a filesystem path.
@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Body;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
@@ -22,9 +22,9 @@ use crate::file_server::mark_agent_file;
 use crate::uploads::{StagedUpload, UploadError, UploadStore};
 use residuum_bus::attachment::detect_mime_type;
 use residuum_rooms::{
-    CreateRoomRequest, MarkRoomReadRequest, PatchRoomRequest, PostRoomMessageRequest,
-    RoomAttachment, RoomMessage, RoomService, RoomServiceError, RoomStatus, RoomStoreError,
-    validate_room_id,
+    CaptureRoomNotesMode, CaptureRoomNotesRequest, CreateRoomRequest, MarkRoomReadRequest,
+    PatchRoomRequest, PostRoomMessageRequest, RoomAttachment, RoomMessage, RoomService,
+    RoomServiceError, RoomStatus, RoomStoreError, validate_room_id,
 };
 
 /// Shared state for `/api/hub/rooms/*` routes.
@@ -48,6 +48,7 @@ pub(super) fn routes(state: RoomsHttpState) -> Router {
         .route("/api/hub/rooms/{id}/continue", post(continue_window))
         .route("/api/hub/rooms/{id}/stop", post(stop_room))
         .route("/api/hub/rooms/{id}/archive", post(archive_room))
+        .route("/api/hub/rooms/{id}/capture-notes", post(capture_notes))
         .route("/api/hub/rooms/{id}/reopen", post(reopen_room))
         .route(
             "/api/hub/rooms/{id}/attachments/{att_id}",
@@ -381,6 +382,51 @@ async fn archive_room(State(state): State<RoomsHttpState>, Path(id): Path<String
         Ok(detail) => Json(detail).into_response(),
         Err(err) => room_error_response(&err),
     }
+}
+
+/// `POST /api/hub/rooms/{id}/capture-notes`
+///
+/// Write minutes for everything said since the last capture and keep the room
+/// open. The body is optional: an empty one is `{ "mode": "new" }`, and
+/// any other `mode` or a body that isn't JSON is `400`. `409` on an archived
+/// room or one with nothing new to capture.
+async fn capture_notes(
+    State(state): State<RoomsHttpState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let req = match parse_capture_notes_body(body) {
+        Ok(req) => req,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match state.rooms.capture_notes(&id, req).await {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => room_error_response(&err),
+    }
+}
+
+/// The capture-notes request in `body`: the default when the body is empty
+/// or blank, else the JSON `CaptureRoomNotesRequest`.
+fn parse_capture_notes_body(
+    body: Result<Bytes, BytesRejection>,
+) -> Result<CaptureRoomNotesRequest, HttpRefusal> {
+    let bytes = body.map_err(|rejection| {
+        HttpRefusal(
+            StatusCode::BAD_REQUEST,
+            format!("could not read the request body: {}", rejection.body_text()),
+        )
+    })?;
+    if std::str::from_utf8(&bytes).is_ok_and(|text| text.trim().is_empty()) {
+        return Ok(CaptureRoomNotesRequest {
+            mode: CaptureRoomNotesMode::New,
+        });
+    }
+    serde_json::from_slice::<CaptureRoomNotesRequest>(&bytes).map_err(|err| {
+        HttpRefusal(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {err}"),
+        )
+    })
 }
 
 /// `POST /api/hub/rooms/{id}/reopen`

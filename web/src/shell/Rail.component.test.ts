@@ -66,6 +66,7 @@ function roomSummary(id: string, overrides: Partial<RoomSummary> = {}): RoomSumm
     last_seq: 3,
     unread_count: 0,
     paused_at_cap: false,
+    minutes_shared_path: null,
     ...overrides,
   };
 }

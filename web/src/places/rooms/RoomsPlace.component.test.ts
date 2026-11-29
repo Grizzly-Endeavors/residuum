@@ -21,6 +21,7 @@ import type {
   RoomActiveTurn,
   RoomDetail,
   RoomDetailResponse,
+  RoomMeetingRecord,
   RoomMessage,
   RoomRosterCandidate,
   RoomSeat,
@@ -87,6 +88,7 @@ function makeSummary(id: string, overrides: Partial<RoomSummary> = {}): RoomSumm
     last_seq: 2,
     unread_count: 0,
     paused_at_cap: false,
+    minutes_shared_path: null,
     ...overrides,
   };
 }
@@ -122,6 +124,9 @@ function makeDetail(id: string, overrides: Partial<RoomDetail> = {}): RoomDetail
     unread_count: 0,
     window: makeWindow(),
     active_turn: null,
+    minutes: { shared_path: null, archived_at_seq: 0, inbox_ref: null, updated_at: null },
+    meetings: [],
+    last_captured_seq: 0,
     ...overrides,
   };
 }
@@ -143,7 +148,7 @@ function makeMessage(seq: number, overrides: Partial<RoomMessage> = {}): RoomMes
 }
 
 function detailResponse(room: RoomDetail, messages: RoomMessage[]): RoomDetailResponse {
-  return { room, messages };
+  return { room, messages, minutes_markdown: null };
 }
 
 function turnFrame(
@@ -183,6 +188,7 @@ function resetRoomsStore(): void {
   roomsStore.candidates = [];
   roomsStore.currentRoom = null;
   roomsStore.messages = [];
+  roomsStore.minutesMarkdown = null;
   roomsStore.loaded = false;
   roomsStore.loading = false;
   roomsStore.loadingOlder = false;
@@ -1373,6 +1379,318 @@ describe("RoomsPlace (PR 1)", () => {
       unmount();
       expect(uploadSignal?.aborted).toBe(true);
       expect(roomsStore.viewingRoomId).toBeNull();
+    });
+  });
+
+  describe("minutes and capture notes (PR 2)", () => {
+    const divider = (seq: number, sharedPath: string): RoomMessage =>
+      makeMessage(seq, {
+        kind: "system",
+        seat_id: null,
+        author_name: "System",
+        seat_kind: null,
+        content: `Notes captured — saved to \`${sharedPath}\`.`,
+      });
+
+    const meeting1: RoomMeetingRecord = {
+      id: "rmtg_01jcv8m9000001",
+      start_seq: 1,
+      end_seq: 2,
+      divider_seq: 3,
+      shared_path: "team/minutes/2026-11-14-architecture-sync.md",
+      inbox_ref: "scout/user/min-1",
+      created_at: "2026-11-14T10:06:00Z",
+      updated_at: "2026-11-14T10:06:00Z",
+    };
+
+    const meeting2: RoomMeetingRecord = {
+      id: "rmtg_01jcv8m9000002",
+      start_seq: 4,
+      end_seq: 5,
+      divider_seq: 6,
+      shared_path: "team/minutes/2026-11-14-architecture-sync-2.md",
+      inbox_ref: "scout/user/min-2",
+      created_at: "2026-11-14T10:20:00Z",
+      updated_at: "2026-11-14T10:20:00Z",
+    };
+
+    it("captures notes on an active room, disables Capture notes when caught up, and opens divider & earlier meeting files", async () => {
+      const user = userEvent.setup();
+      const before: RoomDetailResponse = {
+        room: makeDetail(ROOM_ID, {
+          last_seq: 5,
+          last_read_seq: 5,
+          last_captured_seq: 3,
+          meetings: [meeting1],
+          minutes: {
+            shared_path: meeting1.shared_path,
+            archived_at_seq: 3,
+            inbox_ref: meeting1.inbox_ref,
+            updated_at: meeting1.updated_at,
+          },
+        }),
+        messages: [
+          makeMessage(1),
+          makeMessage(2),
+          divider(3, meeting1.shared_path),
+          makeMessage(4),
+          makeMessage(5),
+        ],
+        minutes_markdown: "# Slice 1",
+      };
+      const after: RoomDetailResponse = {
+        room: makeDetail(ROOM_ID, {
+          last_seq: 6,
+          last_read_seq: 6,
+          last_captured_seq: 6,
+          meetings: [meeting1, meeting2],
+          minutes: {
+            shared_path: meeting2.shared_path,
+            archived_at_seq: 6,
+            inbox_ref: meeting2.inbox_ref,
+            updated_at: meeting2.updated_at,
+          },
+        }),
+        messages: [
+          makeMessage(1),
+          makeMessage(2),
+          divider(3, meeting1.shared_path),
+          makeMessage(4),
+          makeMessage(5),
+          divider(6, meeting2.shared_path),
+        ],
+        minutes_markdown: "# Slice 2",
+      };
+
+      const captureRequests: Record<string, unknown>[] = [];
+      mockFetch((url, init) => {
+        if (url === "/api/hub/rooms" && (!init?.method || init.method === "GET")) {
+          return jsonResponse({ rooms: [makeSummary(ROOM_ID)] });
+        }
+        if (
+          url === `/api/hub/rooms/${ROOM_ID}?limit=200` &&
+          (!init?.method || init.method === "GET")
+        ) {
+          return jsonResponse(before);
+        }
+        if (url === `/api/hub/rooms/${ROOM_ID}/capture-notes` && init?.method === "POST") {
+          captureRequests.push(body(init));
+          return jsonResponse(after);
+        }
+        if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+        if (url === "/api/hub/rooms/candidates") return jsonResponse({ candidates: CANDIDATES });
+        return jsonResponse({ error: "not found" }, 404);
+      });
+      const openPanel = vi.spyOn(router, "openPanel").mockResolvedValue(true);
+      render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+
+      const captureBtn = await screen.findByRole("button", { name: "Capture notes" });
+      expect(captureBtn).toBeEnabled();
+
+      // An active room starts collapsed; the card and its file link are present.
+      const toggle = screen.getByRole("button", { name: "Meeting minutes" });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await waitFor(() => expect(screen.getByText("Slice 1")).toBeVisible());
+
+      // The divider's inline Open notes button opens that slice in the file panel.
+      const openNotesBefore = screen.getAllByRole("button", { name: "Open notes" });
+      expect(openNotesBefore).toHaveLength(1);
+      await user.click(openNotesBefore[0] as HTMLElement);
+      expect(openPanel).toHaveBeenCalledWith({
+        kind: "file",
+        path: "minutes/2026-11-14-architecture-sync.md",
+        agent: null,
+      });
+
+      // Capture notes: one POST with mode "new"; the room adopts the answer.
+      await user.click(captureBtn);
+      await waitFor(() => {
+        expect(captureRequests).toEqual([{ mode: "new" }]);
+        expect(screen.getByRole("button", { name: "Capture notes" })).toBeDisabled();
+      });
+      expect(roomsStore.currentRoom?.meetings).toEqual([meeting1, meeting2]);
+      expect(roomsStore.messages.map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(screen.getByRole("button", { name: "Archive room" })).toBeEnabled();
+      await waitFor(() => expect(screen.getByText("Slice 2")).toBeVisible());
+
+      // Both dividers now carry Open notes, and the earlier slice is listed.
+      expect(screen.getAllByRole("button", { name: "Open notes" })).toHaveLength(2);
+      const earlierList = screen.getByRole("list", { name: "Earlier captured notes" });
+      expect(earlierList).toHaveTextContent("2026-11-14-architecture-sync.md");
+      expect(earlierList).not.toHaveTextContent("architecture-sync-2.md");
+      await user.click(screen.getByRole("button", { name: "2026-11-14-architecture-sync.md" }));
+      expect(openPanel).toHaveBeenLastCalledWith({
+        kind: "file",
+        path: "minutes/2026-11-14-architecture-sync.md",
+        agent: null,
+      });
+
+      // The latest slice opens through Open minutes file.
+      await user.click(screen.getByRole("button", { name: "Open minutes file" }));
+      expect(openPanel).toHaveBeenLastCalledWith({
+        kind: "file",
+        path: "minutes/2026-11-14-architecture-sync-2.md",
+        agent: null,
+      });
+    });
+
+    it("expands the minutes card on an archived room, keeps it collapsed on an active one, and shows no card without minutes", async () => {
+      const user = userEvent.setup();
+      const archived = makeDetail(ROOM_ID, {
+        status: "archived",
+        archived_at: "2026-11-14T10:30:00Z",
+        last_captured_seq: 2,
+        minutes: {
+          shared_path: "team/minutes/2026-11-14-architecture-sync.md",
+          archived_at_seq: 2,
+          inbox_ref: null,
+          updated_at: "2026-11-14T10:30:00Z",
+        },
+      });
+      let showMinutes = true;
+      mockFetch((url, init) => {
+        if (url === "/api/hub/rooms" && (!init?.method || init.method === "GET")) {
+          return jsonResponse({
+            rooms: [makeSummary(ROOM_ID, showMinutes ? { status: "archived" } : {})],
+          });
+        }
+        if (
+          url === `/api/hub/rooms/${ROOM_ID}?limit=200` &&
+          (!init?.method || init.method === "GET")
+        ) {
+          const room = showMinutes
+            ? archived
+            : makeDetail(ROOM_ID, {
+                last_seq: 3,
+                last_read_seq: 3,
+                meetings: [meeting1],
+                last_captured_seq: 3,
+                minutes: {
+                  shared_path: meeting1.shared_path,
+                  archived_at_seq: 3,
+                  inbox_ref: meeting1.inbox_ref,
+                  updated_at: meeting1.updated_at,
+                },
+              });
+          const messages = showMinutes
+            ? [makeMessage(1), makeMessage(2)]
+            : [makeMessage(1), makeMessage(2), divider(3, meeting1.shared_path)];
+          return jsonResponse({
+            ...detailResponse(room, messages),
+            minutes_markdown: "# Architecture Sync\n\nSummary body.",
+          });
+        }
+        if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+        return jsonResponse({ error: "not found" }, 404);
+      });
+      const openPanel = vi.spyOn(router, "openPanel").mockResolvedValue(true);
+      const { unmount } = render(RoomsPlace, { room: ROOM_ID, tab: "archived" });
+
+      // Archived: expanded by default, no Capture notes button.
+      const toggle = await screen.findByRole("button", { name: "Meeting minutes" });
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(screen.queryByRole("button", { name: "Capture notes" })).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Open minutes file" }));
+      expect(openPanel).toHaveBeenCalledWith({
+        kind: "file",
+        path: "minutes/2026-11-14-architecture-sync.md",
+        agent: null,
+      });
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      unmount();
+      resetRoomsStore();
+
+      // Active with one earlier capture: collapsed until clicked; Capture notes disabled (caught up).
+      showMinutes = false;
+      render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+      const activeToggle = await screen.findByRole("button", { name: "Meeting minutes" });
+      expect(activeToggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getByRole("button", { name: "Capture notes" })).toBeDisabled();
+      expect(screen.queryByRole("list", { name: "Earlier captured notes" })).toBeNull();
+    });
+
+    it("surfaces a failed capture as a dismissible banner and re-enables the button", async () => {
+      const user = userEvent.setup();
+      mockFetch((url, init) => {
+        if (url === "/api/hub/rooms" && (!init?.method || init.method === "GET")) {
+          return jsonResponse({ rooms: [makeSummary(ROOM_ID)] });
+        }
+        if (
+          url === `/api/hub/rooms/${ROOM_ID}?limit=200` &&
+          (!init?.method || init.method === "GET")
+        ) {
+          return jsonResponse(detailResponse(makeDetail(ROOM_ID), [makeMessage(1)]));
+        }
+        if (url === `/api/hub/rooms/${ROOM_ID}/capture-notes` && init?.method === "POST") {
+          return jsonResponse(
+            { error: "no new messages to capture since last meeting notes" },
+            409,
+          );
+        }
+        if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+        return jsonResponse({ error: "not found" }, 404);
+      });
+      render(RoomsPlace, { room: ROOM_ID, tab: "active" });
+
+      const captureBtn = await screen.findByRole("button", { name: "Capture notes" });
+      await user.click(captureBtn);
+      await waitFor(() => {
+        expect(screen.getAllByRole("alert").length).toBeGreaterThan(0);
+      });
+      expect(screen.getAllByRole("alert").at(-1)).toHaveTextContent(
+        /no new messages to capture since last meeting notes/i,
+      );
+      expect(screen.getByRole("button", { name: "Capture notes" })).toBeEnabled();
+
+      await user.click(screen.getByRole("button", { name: "Dismiss" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("alert")).toBeNull();
+      });
+      expect(roomsStore.error).toBeNull();
+
+      // No minutes were written, so there is still no card.
+      expect(screen.queryByRole("button", { name: "Meeting minutes" })).toBeNull();
+    });
+
+    it("omits the collapsible toggle when minutes_markdown is null but a minutes file path exists", async () => {
+      const archivedWithMissingCache = makeDetail(ROOM_ID, {
+        status: "archived",
+        archived_at: "2026-11-14T10:15:00Z",
+        last_seq: 2,
+        last_read_seq: 2,
+        last_captured_seq: 2,
+        meetings: [meeting1],
+        minutes: {
+          shared_path: meeting1.shared_path,
+          archived_at_seq: 2,
+          inbox_ref: meeting1.inbox_ref,
+          updated_at: meeting1.updated_at,
+        },
+      });
+      mockFetch((url, init) => {
+        if (url === "/api/hub/rooms" && (!init?.method || init.method === "GET")) {
+          return jsonResponse({ rooms: [makeSummary(ROOM_ID, { status: "archived" })] });
+        }
+        if (
+          url === `/api/hub/rooms/${ROOM_ID}?limit=200` &&
+          (!init?.method || init.method === "GET")
+        ) {
+          return jsonResponse(
+            detailResponse(archivedWithMissingCache, [makeMessage(1), makeMessage(2)]),
+          );
+        }
+        if (url === `/api/hub/rooms/${ROOM_ID}/read`) return new Response(null, { status: 204 });
+        return jsonResponse({ error: "not found" }, 404);
+      });
+      render(RoomsPlace, { room: ROOM_ID, tab: "archived" });
+
+      expect(await screen.findByRole("button", { name: "Open minutes file" })).toBeInTheDocument();
+      // No body is rendered when minutes_markdown is null, so there must be no dangling aria-controls toggle.
+      expect(screen.queryByRole("button", { name: "Meeting minutes" })).toBeNull();
+      expect(screen.getByText("Meeting minutes")).toBeInTheDocument();
     });
   });
 });

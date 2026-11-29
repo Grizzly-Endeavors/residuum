@@ -109,6 +109,9 @@ fn format_room_list(rooms: &[RoomSummary]) -> String {
         if let Some(topic) = room.topic.as_deref().filter(|t| !t.trim().is_empty()) {
             _ = write!(out, ", topic: {topic}");
         }
+        if let Some(minutes) = room.minutes_shared_path.as_deref() {
+            _ = write!(out, ", minutes: {minutes}");
+        }
         out.push(')');
     }
     out
@@ -125,6 +128,9 @@ fn format_room_detail(result: &RoomReadResult) -> String {
         .filter(|t| !t.trim().is_empty())
     {
         _ = writeln!(out, "Topic: {topic}");
+    }
+    if let Some(minutes) = result.room.minutes_shared_path.as_deref() {
+        _ = writeln!(out, "Minutes path: {minutes}");
     }
     let roster_text = if result.roster.is_empty() {
         "(empty)".to_owned()
@@ -151,9 +157,15 @@ fn format_room_detail(result: &RoomReadResult) -> String {
     );
     if result.messages.is_empty() {
         out.push_str("(no messages yet)");
-        return out;
+    } else {
+        write_transcript(&mut out, result);
     }
+    write_minutes(&mut out, result);
+    out
+}
 
+/// The transcript section: every message the read returned, oldest first.
+fn write_transcript(out: &mut String, result: &RoomReadResult) {
     for (idx, msg) in result.messages.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -178,7 +190,35 @@ fn format_room_detail(result: &RoomReadResult) -> String {
             _ = write!(out, "\n  Attachments: {names}");
         }
     }
-    out
+}
+
+/// The minutes sections: each captured slice with its time, seq range and
+/// file, then the latest minutes in full. Both are left out for a room that
+/// never captured notes.
+fn write_minutes(out: &mut String, result: &RoomReadResult) {
+    if result.meetings.is_empty() {
+        return;
+    }
+    _ = writeln!(out, "\n## Captured Meetings ({})", result.meetings.len());
+    for meeting in &result.meetings {
+        let captured = meeting
+            .created_at
+            .to_rfc3339_opts(SecondsFormat::Secs, true);
+        _ = writeln!(
+            out,
+            "- {captured} (seq {}–{}): {}",
+            meeting.start_seq, meeting.end_seq, meeting.shared_path
+        );
+    }
+    if let Some(markdown) = result
+        .minutes_markdown
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+    {
+        _ = writeln!(out, "\n## Minutes");
+        out.push_str(markdown.trim_end());
+        out.push('\n');
+    }
 }
 
 #[async_trait]
@@ -191,9 +231,11 @@ impl Tool for RoomReadTool {
         ToolDefinition {
             name: self.name().to_string(),
             description: "List meeting rooms you participate in (active or archived), or read a \
-                          specific room's metadata, roster, and recent transcript messages. Omit \
-                          room_id to list your accessible rooms; pass room_id to read that room's \
-                          details and newest messages (up to limit, default 50, max 200)."
+                          specific room's metadata, roster, recent transcript messages, and captured \
+                          meeting minutes. Omit room_id to list your accessible rooms (a room that \
+                          has notes names its minutes file); pass room_id to read that room's \
+                          details and newest messages (up to limit, default 50, max 200), its \
+                          captured meetings, and the latest minutes."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -250,6 +292,7 @@ mod tests {
         NewRoomMessage, PatchRoomRequest, RoomAttachment, RoomEvent, RoomMessageKind,
         RoomParticipantBridge, RoomService, RoomStore, RoomTurnOutput,
     };
+    use residuum_workspace::testing::{StaticMailboxDirectory, TeamHub};
     use tokio::sync::broadcast;
 
     use super::*;
@@ -310,6 +353,12 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
+
+        /// The seat's model writes real-looking minutes, so the fixture's
+        /// rooms carry minutes rather than the fallback template.
+        async fn generate_minutes(&self, _prompt: String) -> Result<String, String> {
+            Ok(format!("# Meeting Minutes\n\n- {} took notes.", self.name))
+        }
     }
 
     /// Block until `room_id` has at least `expected_min_seq` messages and no
@@ -338,16 +387,39 @@ mod tests {
         .await;
     }
 
+    /// Every hub directory a test's services write minutes into.
+    static HUBS: Mutex<Vec<TeamHub>> = Mutex::new(Vec::new());
+
     /// Open a service over `root` and register each `(name, display, role,
     /// replies)` as a local seat whose turns pop `replies` in order.
     async fn open_service(
         root: std::path::PathBuf,
         agents: &[ScriptedAgent<'_>],
     ) -> Arc<RoomService> {
-        let store = RoomStore::open(root).await.unwrap();
-        let service = RoomService::new(store, SystemOneService::new(None))
-            .await
-            .unwrap();
+        open_service_on(RoomStore::open(root).await.unwrap(), agents).await
+    }
+
+    /// Build a [`RoomService`] on `store` whose minutes go to a team directory
+    /// and whose inbox items go to one mailbox per seat, both under a
+    /// temporary hub directory, and register each `(name, display, role,
+    /// replies)` as a local seat whose turns pop `replies` in order.
+    async fn open_service_on(store: RoomStore, agents: &[ScriptedAgent<'_>]) -> Arc<RoomService> {
+        let hub = TeamHub::new();
+        let mailboxes = Arc::new(StaticMailboxDirectory::for_team_hub(
+            &hub,
+            &agents
+                .iter()
+                .map(|(name, _, _, _)| *name)
+                .collect::<Vec<_>>(),
+        ));
+        let service = RoomService::new(
+            store,
+            SystemOneService::new(None),
+            hub.coordinator.clone(),
+            mailboxes,
+        )
+        .await
+        .unwrap();
         for (name, display, role, replies) in agents {
             service.register_local_agent(LocalRoomAgentInfo {
                 name: (*name).to_owned(),
@@ -356,6 +428,11 @@ mod tests {
                 participant: MockParticipant::new(name, replies.clone()),
             });
         }
+        // The service holds only paths into the hub directory, so the
+        // directory has to outlive it: these live until the test process ends.
+        HUBS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(hub);
         service
     }
 
@@ -471,15 +548,33 @@ mod tests {
             "output should include last_seq message count: {}",
             res.output
         );
+        let alpha_minutes = service
+            .get_room(&alpha_id, 1, None)
+            .await
+            .unwrap()
+            .room
+            .minutes
+            .shared_path
+            .expect("the archived room has minutes");
         assert!(
-            !res.output.contains("minutes"),
-            "PR 1 has no minutes; output must not mention them: {}",
+            res.output.contains(&format!(", minutes: {alpha_minutes})")),
+            "a room with minutes names its file: {}",
             res.output
         );
         assert!(
             !res.output.contains(&beta_id) && !res.output.contains("Room Beta"),
             "scout must NOT see Room B: {}",
             res.output
+        );
+
+        let list_beta = RoomReadTool::new(service.agent_view("other"))
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            !list_beta.output.contains(", minutes:"),
+            "a room that never captured notes names no file: {}",
+            list_beta.output
         );
 
         // Empty or null room_id also invokes list mode.
@@ -508,6 +603,14 @@ mod tests {
     async fn read_mode_returns_metadata_roster_and_newest_limited_messages() {
         let (_dir, service, alpha_id, _beta_id) = setup_rooms_fixture().await;
         let tool = RoomReadTool::new(service.agent_view("scout"));
+        let alpha_minutes = service
+            .get_room(&alpha_id, 1, None)
+            .await
+            .unwrap()
+            .room
+            .minutes
+            .shared_path
+            .expect("the archived room has minutes");
 
         let res = tool
             .execute(serde_json::json!({"room_id": alpha_id, "limit": 2}))
@@ -541,9 +644,29 @@ mod tests {
             res.output
         );
         assert!(
-            !res.output.contains("Minutes") && !res.output.contains("Captured Meetings"),
-            "PR 1 output must not carry minutes sections: {}",
             res.output
+                .contains(&format!("Minutes path: {alpha_minutes}")),
+            "a room read names its minutes file: {}",
+            res.output
+        );
+        assert!(
+            res.output.contains("## Captured Meetings (1)"),
+            "a room read lists every captured slice: {}",
+            res.output
+        );
+        assert!(
+            res.output.contains(&format!("(seq 1–3): {alpha_minutes}")),
+            "each slice gives its seq range and file: {}",
+            res.output
+        );
+        let minutes_body = res
+            .output
+            .split("## Minutes\n")
+            .nth(1)
+            .expect("the latest minutes follow the transcript");
+        assert!(
+            minutes_body.contains("- scout took notes."),
+            "the latest minutes are included in full: {minutes_body}"
         );
         // Should contain newest 2 messages ([2] and [3]), NOT message [1].
         assert!(
@@ -821,24 +944,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn definition_describes_pr1_scope_without_minutes() {
+    #[tokio::test]
+    async fn definition_promises_minutes_and_matches_tools_md() {
         let dir = tempfile::tempdir().unwrap();
         let store = RoomStore::open_empty_sync(dir.path().join("rooms")).unwrap();
-        let service = RoomService::new_empty_sync(store, SystemOneService::new(None));
+        let service = open_service_on(store, &[]).await;
         let tool = RoomReadTool::new(service.agent_view("scout"));
 
         let def = tool.definition();
         assert_eq!(def.name, "room_read");
         assert!(
-            !def.description.to_lowercase().contains("minutes"),
-            "PR 1 description must not promise minutes: {}",
+            def.description.to_lowercase().contains("minutes"),
+            "the description promises minutes: {}",
             def.description
         );
         assert!(
             def.description.contains("roster") && def.description.contains("transcript"),
-            "description names what PR 1 returns: {}",
+            "description names what a room read returns: {}",
             def.description
+        );
+        let tools_md = include_str!("TOOLS.md").replace("\r\n", "\n");
+        let quoted = def
+            .description
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            tools_md.contains(&quoted),
+            "TOOLS.md must quote room_read's description verbatim"
         );
     }
 }

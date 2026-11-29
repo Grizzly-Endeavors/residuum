@@ -13,6 +13,12 @@ pub(super) struct FakeRoomParticipant {
     pub(super) reply: Result<String, String>,
     pub(super) hold_gate: Option<Arc<Gate>>,
     pub(super) cancelled: Arc<AtomicBool>,
+    /// What a minutes completion on this seat's model answers.
+    pub(super) minutes: Result<String, String>,
+    /// Every wrap-up flush this seat was asked for, in order.
+    pub(super) flushes: std::sync::Mutex<Vec<LocalRoomFlushRequest>>,
+    /// Every user inbox item this seat announced.
+    pub(super) announced: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -49,30 +55,66 @@ impl RoomParticipantBridge for FakeRoomParticipant {
 
     async fn flush_and_close_local_session(
         &self,
-        _req: LocalRoomFlushRequest,
+        req: LocalRoomFlushRequest,
     ) -> Result<(), String> {
+        self.flushes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(req);
         Ok(())
+    }
+
+    async fn generate_minutes(&self, _prompt: String) -> Result<String, String> {
+        self.minutes.clone()
+    }
+
+    async fn announce_user_inbox(&self, item_id: &str) {
+        self.announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(item_id.to_owned());
     }
 }
 
+/// Register Scout, whose seat answers `reply` and whose model writes
+/// `MINUTES_FAKE` when asked for minutes. Returns the flag its cancellation
+/// sets.
 pub(super) fn scout_with(
     h: &Harness,
     reply: Result<String, String>,
     hold_gate: Option<Arc<Gate>>,
 ) -> Arc<AtomicBool> {
+    scout_with_minutes(h, reply, hold_gate, Ok(MINUTES_FAKE.to_owned())).0
+}
+
+/// Register Scout with control over its minutes completion too: its
+/// cancellation flag, and its participant for a test to inspect.
+pub(super) fn scout_with_minutes(
+    h: &Harness,
+    reply: Result<String, String>,
+    hold_gate: Option<Arc<Gate>>,
+    minutes: Result<String, String>,
+) -> (Arc<AtomicBool>, Arc<FakeRoomParticipant>) {
     let cancelled = Arc::new(AtomicBool::new(false));
+    let participant = Arc::new(FakeRoomParticipant {
+        reply,
+        hold_gate,
+        cancelled: Arc::clone(&cancelled),
+        minutes,
+        flushes: std::sync::Mutex::new(Vec::new()),
+        announced: std::sync::Mutex::new(Vec::new()),
+    });
     h.rooms.register_local_agent(LocalRoomAgentInfo {
         name: "scout".to_owned(),
         display_name: "Scout".to_owned(),
         role: Some("Research".to_owned()),
-        participant: Arc::new(FakeRoomParticipant {
-            reply,
-            hold_gate,
-            cancelled: Arc::clone(&cancelled),
-        }),
+        participant: Arc::clone(&participant) as Arc<dyn RoomParticipantBridge>,
     });
-    cancelled
+    (cancelled, participant)
 }
+
+/// What the fake Scout's model writes for minutes.
+const MINUTES_FAKE: &str = "# Meeting Minutes: Status\n- All clear on my end.";
 
 async fn next_room_frame(socket: &mut ClientSocket, expected_type: &str) -> Value {
     wait::guarded(format!("hub ws frame {expected_type}"), async {
@@ -241,9 +283,10 @@ async fn rooms_start_empty_and_validate_the_create_request() {
         list["rooms"][0].get("pinned").is_none(),
         "PR 1 has no pinned field: {list}"
     );
-    assert!(
-        list["rooms"][0].get("minutes_shared_path").is_none(),
-        "PR 1 has no minutes: {list}"
+    assert_eq!(
+        list["rooms"][0]["minutes_shared_path"],
+        Value::Null,
+        "a room with no captured notes names no minutes file: {list}"
     );
     h.get_expect("/api/hub/rooms/not-an-id", StatusCode::BAD_REQUEST)
         .await;
@@ -857,16 +900,370 @@ async fn a_socket_that_falls_behind_room_events_is_told_to_resync_and_keeps_rece
     );
 }
 
+/// Post one `@Scout` message and wait until its reply has landed and the
+/// room's turn loop has gone idle again.
+async fn post_and_settle(h: &Harness, socket: &mut ClientSocket, room_id: &str, content: &str) {
+    post_message(
+        h,
+        room_id,
+        json!({ "content": content }),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    next_room_frame(socket, "room_message").await;
+    next_room_frame(socket, "room_message").await;
+    wait_for_room_idle(socket, room_id).await;
+}
+
+/// POST to `uri` with no body at all, and return the status, headers and
+/// raw body.
+async fn post_bodyless(h: &Harness, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    h.send(
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// The minutes path of the room's only captured meeting so far.
+fn only_meeting_path(captured: &Value) -> &str {
+    let meetings = captured["room"]["meetings"].as_array().expect("meetings");
+    assert_eq!(meetings.len(), 1, "one captured slice: {captured}");
+    meetings[0]["shared_path"]
+        .as_str()
+        .expect("a shared minutes path")
+}
+
+/// The user and agent inbox items of `agent`, sorted by filename.
+fn inbox_items(dir: &std::path::Path) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .map(|entry| entry.expect("inbox entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("inbox item readable");
+            serde_json::from_str(&text).expect("inbox item is JSON")
+        })
+        .collect()
+}
+
+/// The wrap-up flushes Scout's seat was asked for.
+fn scout_flushes(scout: &FakeRoomParticipant) -> Vec<LocalRoomFlushRequest> {
+    scout
+        .flushes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Check the first capture's response and everything it left on disk.
+fn assert_first_capture(h: &Harness, scout: &FakeRoomParticipant, room_id: &str, captured: &Value) {
+    assert_eq!(
+        captured["room"]["status"], "active",
+        "capture keeps the room open"
+    );
+    assert_eq!(
+        captured["room"]["meetings"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(captured["room"]["last_captured_seq"], 3, "{captured}");
+    assert_eq!(
+        captured["room"]["unread_count"], 0,
+        "the capture divider is a system notice, never unread"
+    );
+    let minutes = captured["minutes_markdown"]
+        .as_str()
+        .expect("minutes markdown");
+    assert!(
+        minutes.contains("All clear"),
+        "minutes come from the seat's model: {minutes}"
+    );
+    assert_eq!(
+        captured["messages"].as_array().map(Vec::len),
+        Some(3),
+        "a divider was appended"
+    );
+    let shared_path = only_meeting_path(captured);
+    assert!(
+        shared_path.starts_with("team/minutes/")
+            && std::path::Path::new(shared_path)
+                .extension()
+                .is_some_and(|ext| ext == "md"),
+        "the path is workspace-relative, so the file panel can open it: {shared_path}"
+    );
+    let shared_file = h.root.path().join(shared_path);
+    let shared_text = std::fs::read_to_string(&shared_file)
+        .unwrap_or_else(|e| panic!("{} on disk: {e}", shared_file.display()));
+    assert!(shared_text.contains("All clear"));
+    let room_dir = h.root.path().join("hub").join("rooms").join(room_id);
+    assert!(
+        std::fs::read_to_string(room_dir.join("minutes.md")).is_ok_and(|t| t.contains("All clear")),
+        "the latest minutes are cached in the room"
+    );
+    let meeting_id = captured["room"]["meetings"][0]["id"].as_str().unwrap();
+    let meeting_file = room_dir.join("meetings").join(format!("{meeting_id}.md"));
+    assert!(meeting_file.is_file(), "{}", meeting_file.display());
+    assert_eq!(captured["room"]["minutes"]["shared_path"], shared_path);
+    assert_first_capture_inboxes(h, scout, room_id, captured, shared_path);
+}
+
+/// The first capture's inbox items and its wrap-up of Scout's session.
+fn assert_first_capture_inboxes(
+    h: &Harness,
+    scout: &FakeRoomParticipant,
+    room_id: &str,
+    captured: &Value,
+    shared_path: &str,
+) {
+    // One user inbox item (announced) and one item in Scout's agent inbox.
+    let inbox_ref = captured["room"]["meetings"][0]["inbox_ref"]
+        .as_str()
+        .expect("a user inbox item");
+    assert!(inbox_ref.starts_with("scout/user/"), "{inbox_ref}");
+    let item_id = inbox_ref.rsplit('/').next().unwrap();
+    assert_eq!(
+        scout
+            .announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_slice(),
+        [item_id],
+        "the user inbox item is announced"
+    );
+    let user_items = inbox_items(&h.root.path().join("scout").join("inbox").join("user"));
+    let user_item = user_items
+        .first()
+        .expect("the owner's inbox item is on disk");
+    assert_eq!(user_item["title"], "Meeting minutes: Ops Sync");
+    assert_eq!(user_item["source"], format!("room:{room_id}"));
+    let agent_items = inbox_items(&h.root.path().join("scout").join("inbox").join("agent"));
+    let agent_item = agent_items.first().expect("Scout's inbox item is on disk");
+    assert_eq!(agent_item["title"], "Meeting minutes: Ops Sync");
+    assert_eq!(
+        (user_items.len(), agent_items.len()),
+        (1, 1),
+        "one slice, one item per inbox"
+    );
+    // Scout saw everything, so its session is wrapped up naming the minutes.
+    let flushes = scout_flushes(scout);
+    assert_eq!(flushes.len(), 1, "the seat's session is wrapped up");
+    assert_eq!(flushes[0].shared_minutes_path.as_deref(), Some(shared_path));
+}
+
 #[tokio::test]
-async fn pr1_has_no_capture_notes_route() {
+async fn capture_notes_endpoint_accepts_empty_and_explicit_mode_rejects_bad_and_caught_up() {
     let h = Harness::new();
-    scout_with(&h, Ok("Here.".to_owned()), None);
-    let room_id = create_test_room(&h, "Scope", None).await;
+    let scout = scout_with_minutes(
+        &h,
+        Ok("All clear on my end.".to_owned()),
+        None,
+        Ok(MINUTES_FAKE.to_owned()),
+    )
+    .1;
+    let room_id = create_test_room(&h, "Ops Sync", Some("Status")).await;
+    let capture_uri = format!("/api/hub/rooms/{room_id}/capture-notes");
+
+    // Nothing said yet: a capture is caught up, not an error to retry.
+    let caught_up = h
+        .expect(
+            Method::POST,
+            &capture_uri,
+            Some(json!({})),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert!(
+        caught_up["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no new messages")),
+        "{caught_up}"
+    );
+
+    let addr = h.serve().await;
+    let mut socket = connect_hub(addr).await;
+    assert_eq!(next_frame(&mut socket).await["type"], "agents_snapshot");
+    post_and_settle(&h, &mut socket, &room_id, "@Scout status?").await;
+    // The owner has the room open and has read through the reply.
+    h.expect(
+        Method::POST,
+        &format!("/api/hub/rooms/{room_id}/read"),
+        Some(json!({ "seq": 2 })),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(room_detail(&h, &room_id).await["room"]["unread_count"], 0);
+
+    // An empty body is `{ "mode": "new" }`.
+    let (status, headers, body) = post_bodyless(&h, &capture_uri).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        headers["content-type"].to_str().unwrap(),
+        "application/json"
+    );
+    let captured: Value = serde_json::from_slice(&body).unwrap();
+    assert_first_capture(&h, &scout, &room_id, &captured);
+    let shared_path = only_meeting_path(&captured).to_owned();
+    assert_refused_captures(&h, &capture_uri, &room_id).await;
+
+    // A second round captures a second, distinct slice.
+    post_and_settle(&h, &mut socket, &room_id, "@Scout anything else?").await;
+    let again = h
+        .expect(
+            Method::POST,
+            &capture_uri,
+            Some(json!({ "mode": "new" })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        again["room"]["meetings"].as_array().map(Vec::len),
+        Some(2),
+        "{again}"
+    );
+    let second_path = again["room"]["meetings"][1]["shared_path"]
+        .as_str()
+        .unwrap();
+    assert_ne!(second_path, shared_path, "each slice gets its own file");
+    assert!(h.root.path().join(second_path).is_file());
+    assert_eq!(
+        inbox_items(&h.root.path().join("scout").join("inbox").join("agent")).len(),
+        2,
+        "each slice reaches the seat's inbox once"
+    );
+    let later_flushes = scout_flushes(&scout);
+    assert_eq!(
+        later_flushes.len(),
+        2,
+        "the seat's session is wrapped up once per slice"
+    );
+    assert_eq!(
+        later_flushes[1].shared_minutes_path.as_deref(),
+        Some(second_path)
+    );
+}
+
+/// Caught up again, whichever way the request names the mode; a bad mode or
+/// a body that isn't JSON is `400`; none of them appends anything.
+async fn assert_refused_captures(h: &Harness, capture_uri: &str, room_id: &str) {
+    h.expect(
+        Method::POST,
+        capture_uri,
+        Some(json!({ "mode": "new" })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    h.expect(
+        Method::POST,
+        capture_uri,
+        Some(json!({ "mode": "bogus" })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let (bad_status, _, bad_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(capture_uri)
+                .header("content-type", "application/json")
+                .body(Body::from("{not json"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        bad_status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&bad_body)
+    );
+    let detail = room_detail(h, room_id).await;
+    assert_eq!(detail["room"]["meetings"].as_array().map(Vec::len), Some(1));
+    assert!(
+        detail["messages"].as_array().is_some_and(|m| m
+            .iter()
+            .all(|msg| msg["kind"] != "system" || msg["seq"] == 3)),
+        "a refused capture appends nothing: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn archive_endpoint_returns_minutes_markdown_and_artifacts_origin_still_blocked() {
+    let h = Harness::new();
+    // A seat whose model is down: archive still succeeds, on the template.
+    scout_with_minutes(
+        &h,
+        Ok("Seen it.".to_owned()),
+        None,
+        Err("provider down".to_owned()),
+    );
+    let room_id = create_test_room(&h, "Wrap", None).await;
+    let addr = h.serve().await;
+    let mut socket = connect_hub(addr).await;
+    assert_eq!(next_frame(&mut socket).await["type"], "agents_snapshot");
+    post_and_settle(&h, &mut socket, &room_id, "@Scout take a look").await;
+
+    let artifacts_app = h.app.clone().layer(axum::middleware::from_fn(
+        |mut req: Request<Body>, next: axum::middleware::Next| async move {
+            req.extensions_mut()
+                .insert(residuum_net::workbench::ArtifactsOrigin);
+            next.run(req).await
+        },
+    ));
+    let refused = artifacts_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/hub/rooms/{room_id}/capture-notes"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "an artifacts-origin page cannot capture notes"
+    );
+
+    let archived = h
+        .post_expect(&format!("/api/hub/rooms/{room_id}/archive"), StatusCode::OK)
+        .await;
+    assert_eq!(archived["room"]["status"], "archived");
+    let minutes = archived["minutes_markdown"]
+        .as_str()
+        .expect("minutes on archive");
+    assert!(
+        minutes.contains("Meeting Minutes: Wrap") && minutes.contains("messages 1–2"),
+        "the deterministic template still names the meeting and its range: {minutes}"
+    );
+    let shared_path = archived["room"]["minutes"]["shared_path"]
+        .as_str()
+        .expect("the archive names its minutes file");
+    assert!(h.root.path().join(shared_path).is_file());
+    assert_eq!(
+        archived["room"]["meetings"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(archived["room"]["meetings"][0]["shared_path"], shared_path);
+
+    // Archiving again writes no second slice.
+    let again = h
+        .post_expect(&format!("/api/hub/rooms/{room_id}/archive"), StatusCode::OK)
+        .await;
+    assert_eq!(again["room"]["meetings"].as_array().map(Vec::len), Some(1));
     h.expect(
         Method::POST,
         &format!("/api/hub/rooms/{room_id}/capture-notes"),
-        Some(json!({})),
-        StatusCode::NOT_FOUND,
+        Some(json!({ "mode": "new" })),
+        StatusCode::CONFLICT,
     )
     .await;
 }
