@@ -5706,6 +5706,7 @@ dependencies = [
  "residuum-config",
  "residuum-core",
  "residuum-inference",
+ "residuum-workspace",
  "serde",
  "serde_json",
  "tempfile",

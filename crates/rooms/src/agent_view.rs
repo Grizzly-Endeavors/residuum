@@ -7,7 +7,7 @@ use std::sync::Arc;
 use residuum_agent::RoomRoster;
 
 use crate::service::{RoomService, RoomServiceError};
-use crate::types::{RoomMessage, RoomRecord, RoomSeat, RoomStatus, RoomSummary};
+use crate::types::{RoomMeetingRecord, RoomMessage, RoomRecord, RoomSeat, RoomStatus, RoomSummary};
 
 /// Most rooms the `<ROOMS>` block lists before it summarizes the rest.
 pub(crate) const MAX_PROMPT_ROOMS: usize = 20;
@@ -21,6 +21,10 @@ pub struct RoomReadResult {
     pub roster: Vec<RoomSeat>,
     /// Recent transcript messages, oldest-to-newest.
     pub messages: Vec<RoomMessage>,
+    /// Latest meeting notes for the room, when it has any.
+    pub minutes_markdown: Option<String>,
+    /// Every captured notes slice, oldest first.
+    pub meetings: Vec<RoomMeetingRecord>,
 }
 
 /// Agent-scoped handle over [`RoomService`].
@@ -75,15 +79,15 @@ impl RoomAgentView {
             )));
         }
         let clamped = limit.clamp(1, 200);
-        let messages = self
-            .service
-            .store()
-            .read_messages(room_id, clamped, None)
-            .await?;
+        let store = self.service.store();
+        let messages = store.read_messages(room_id, clamped, None).await?;
+        let minutes_markdown = store.read_minutes(room_id).await?;
         Ok(RoomReadResult {
             room: RoomSummary::from_record(&record),
             roster: record.roster,
             messages,
+            minutes_markdown,
+            meetings: record.meetings,
         })
     }
 }
@@ -159,7 +163,12 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
-    use crate::types::{RoomId, RoomRoutingMode, RoomSeatKind, RoomWindowState};
+    use crate::service::RoomService;
+    use crate::types::{
+        RoomId, RoomMeetingRecord, RoomMinutesMeta, RoomRoutingMode, RoomSeatKind, RoomStatus,
+        RoomWindowState,
+    };
+    use residuum_workspace::testing::{StaticMailboxDirectory, TeamHub};
 
     fn record(
         name: &str,
@@ -192,6 +201,9 @@ mod tests {
             unread_count: 4,
             last_seen_seq: BTreeMap::new(),
             window: RoomWindowState::fresh(seats, 2),
+            minutes: RoomMinutesMeta::default(),
+            meetings: Vec::new(),
+            last_captured_seq: 0,
         }
     }
 
@@ -248,5 +260,128 @@ mod tests {
         );
         assert!(block.contains("\"Room 00\"") && block.contains("\"Room 19\""));
         assert!(!block.contains("\"Room 20\""));
+    }
+
+    /// Unwrap a `Result` in a test without `unwrap`/`expect`.
+    fn must<T, E: std::fmt::Debug>(outcome: Result<T, E>) -> T {
+        match outcome {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_for_agent_returns_minutes_and_meetings_but_prompt_block_stays_static() {
+        use crate::store::RoomStore;
+        use crate::types::RoomMessageKind;
+        use residuum_inference::system_one::SystemOneService;
+
+        let temp = must(tempfile::tempdir());
+        let hub = TeamHub::new();
+        let mailboxes = Arc::new(StaticMailboxDirectory::for_team_hub(&hub, &["s0"]));
+        let store = must(RoomStore::open_empty_sync(temp.path().join("rooms")));
+        let room_id = seed_room(&store).await;
+        let service = RoomService::new_empty_sync(
+            store,
+            SystemOneService::new(None),
+            hub.coordinator,
+            mailboxes,
+        );
+        assert!(
+            !room_id.is_empty() && room_id.starts_with("room_"),
+            "a room was created"
+        );
+        assert!(
+            !room_id.is_empty() && room_id.starts_with("room_"),
+            "a room was created"
+        );
+        must(
+            service
+                .store()
+                .append_message(
+                    &room_id,
+                    crate::store::NewRoomMessage {
+                        kind: RoomMessageKind::Owner,
+                        seat_id: None,
+                        author_name: "Owner".to_owned(),
+                        seat_kind: None,
+                        content: "hello".to_owned(),
+                        attachments: Vec::new(),
+                        timestamp: None,
+                    },
+                )
+                .await,
+        );
+        must(
+            service
+                .store()
+                .write_minutes(&room_id, "# Meeting Minutes: Kitchen Table")
+                .await,
+        );
+
+        let meeting = RoomMeetingRecord {
+            id: "rmtg_00000000000001".to_owned(),
+            start_seq: 1,
+            end_seq: 1,
+            divider_seq: None,
+            shared_path: "team/minutes/2026-11-28-kitchen-table.md".to_owned(),
+            inbox_ref: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        // Route through the service once so its snapshot holds the room.
+        must(service.mark_read(&room_id, 0).await);
+        let before = service.agent_view("s0").prompt_block();
+        let (_, ()) = must(
+            service
+                .store()
+                .update_record(&room_id, |rec| {
+                    rec.meetings.push(meeting.clone());
+                    rec.minutes.shared_path = Some(meeting.shared_path.clone());
+                })
+                .await,
+        );
+        let view = service.agent_view("s0");
+        let read = must(view.read_for_agent(&room_id, 50).await);
+        assert_eq!(
+            read.minutes_markdown.as_deref(),
+            Some("# Meeting Minutes: Kitchen Table")
+        );
+        assert_eq!(read.meetings, vec![meeting.clone()]);
+        assert_eq!(
+            read.room.minutes_shared_path.as_deref(),
+            Some(meeting.shared_path.as_str())
+        );
+        assert_eq!(read.messages.len(), 1);
+
+        must(service.mark_read(&room_id, 0).await);
+        let after = view.prompt_block();
+        assert_eq!(
+            before.as_deref(),
+            after.as_deref(),
+            "<ROOMS> must not change when minutes appear: {before:?} -> {after:?}"
+        );
+        let block = after.unwrap_or_else(|| panic!("<ROOMS> block missing"));
+        assert!(
+            !block.contains("minutes") && !block.contains(meeting.shared_path.as_str()),
+            "no minutes paths in <ROOMS>: {block}"
+        );
+    }
+
+    /// Create one room holding `agent:s0` straight in `store`.
+    async fn seed_room(store: &crate::store::RoomStore) -> String {
+        use crate::types::generate_room_id;
+        let created = must(
+            store
+                .create_room(record(
+                    "Kitchen Table",
+                    generate_room_id().as_ref(),
+                    RoomStatus::Active,
+                    1,
+                    0,
+                ))
+                .await,
+        );
+        created.id.to_string()
     }
 }
