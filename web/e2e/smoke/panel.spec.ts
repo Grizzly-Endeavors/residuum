@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectFileRendered } from "../support/lazy";
 
@@ -35,11 +34,6 @@ function address(page: Page): string {
   return decodeURIComponent(`${url.pathname}${url.search}`);
 }
 
-async function scanPanel(page: Page, isMobile: boolean): Promise<void> {
-  if (isMobile) await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-  else await expectNoAxeViolations(page);
-}
-
 test("a run opens in the panel from Activity, and closing it goes back", async ({
   page,
   isMobile,
@@ -54,7 +48,6 @@ test("a run opens in the panel from Activity, and closing it goes back", async (
   const panel = contextPanel(page, isMobile, RUN);
   await expect(panel).toBeVisible();
   await expect(panel.getByRole("heading", { name: RUN })).toBeVisible();
-  await scanPanel(page, isMobile);
 
   await closeButton(panel).click();
   await expect(panel).toBeHidden();
@@ -94,7 +87,6 @@ test("a linked file opens in the panel, and Esc closes it by replacing the URL",
   await expect(panel).toBeVisible();
   await expect(panel.getByText("team/wiki/index.md").first()).toBeVisible();
   await expectFileRendered(page, "Wiki Index");
-  await scanPanel(page, isMobile);
 
   await page.keyboard.press("Escape");
   await expect(panel).toBeHidden();
@@ -149,7 +141,6 @@ test.describe("at wide width", () => {
     const panel = contextPanel(page, false, "Conversation size");
     const grip = panel.getByRole("separator", { name: "Resize panel" });
     await expect(grip).toHaveAttribute("aria-valuenow", "440");
-    await expectNoAxeViolations(page);
 
     const before = await settledBox(panel);
     const y = before.y + before.height / 2;
@@ -207,7 +198,6 @@ test.describe("at medium width", () => {
     expect(await settledBox(panel)).toMatchObject({ x: 560, width: 440 });
     const main = await page.getByRole("main").boundingBox();
     expect(main === null ? null : main.x + main.width).toBe(1000);
-    await expectNoAxeViolations(page);
 
     await panel.getByRole("button", { name: "Close panel" }).focus();
     await page.keyboard.press("Escape");
@@ -228,7 +218,6 @@ test.describe("on a phone", () => {
     expect(
       await page.locator(".shell").evaluate((shell) => shell.closest("[inert]") !== null),
     ).toBe(true);
-    await scanPanel(page, true);
 
     await page.goBack();
     await expect(sheet).toBeHidden();
@@ -243,7 +232,6 @@ test("on the Workbench, a run on any agent shows in the panel", async ({ page, i
   const panel = contextPanel(page, isMobile, RUN);
   await expect(panel.getByText("On scout", { exact: true })).toBeVisible();
   await expect(panel.getByText("Starting with what's already in the wiki.")).toBeVisible();
-  await scanPanel(page, isMobile);
 });
 
 test("a run opened from the Activity panel goes Back to the Activity panel", async ({
@@ -258,7 +246,6 @@ test("a run opened from the Activity panel goes Back to the Activity panel", asy
   await expect.poll(() => address(page)).toBe("/agent/atlas?panel=session:atlas:run-live-research");
   const session = contextPanel(page, isMobile, RUN);
   await expect(session).toBeVisible();
-  await scanPanel(page, isMobile);
 
   await session.getByRole("button", { name: "Back to previous panel" }).click();
   await expect.poll(() => address(page)).toBe("/agent/atlas?panel=activity:atlas");

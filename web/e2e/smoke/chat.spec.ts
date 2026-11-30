@@ -1,7 +1,7 @@
 import { sendFromComposer } from "../support/composer";
 import { expect, test } from "../support/fixtures";
 
-test("atlas answers a message sent from its chat", async ({ page }) => {
+test("atlas answers a message sent from its chat", { tag: "@critical" }, async ({ page }) => {
   await page.goto("/agent/atlas");
 
   await expect(

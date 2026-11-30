@@ -1,10 +1,8 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectSettingsOpen } from "../support/lazy";
 
 const HUB_CONFIG = "/api/hub/config/raw";
-const OVERLAY = "[data-overlay-host]";
 
 const saveBar = (page: Page): Locator => page.getByRole("region", { name: "Unsaved changes" });
 const save = (page: Page): Promise<void> =>
@@ -44,14 +42,12 @@ test.describe("General", () => {
   }) => {
     await openSection(page, "general");
     await expect(page.getByLabel("Timezone")).toHaveValue("America/New_York");
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByLabel("Timezone").selectOption("Europe/Berlin");
     await page.getByRole("button", { name: "More options" }).click();
     await expect(page.getByLabel("Bind address")).toBeVisible();
     await page.getByLabel("Port", { exact: true }).fill("7711");
     await expect(saveBar(page)).toContainText("You have unsaved changes.");
-    await expectNoAxeViolations(page, { within: OVERLAY });
     expect(await hubConfig(page)).toContain('timezone = "America/New_York"');
 
     await save(page);
@@ -87,7 +83,6 @@ test.describe("Residuum Cloud", () => {
     await openSection(page, "cloud");
     await expect(page.getByText("Not connected")).toBeVisible();
     await expect(page.getByText(/Opens agent-residuum.com in a new tab/)).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
     const opened = await recordOpenedTabs(page);
 
     await page.getByRole("button", { name: "Connect to Residuum Cloud" }).click();
@@ -109,7 +104,6 @@ test.describe("Residuum Cloud", () => {
     await mock.post("/api/mock/cloud-callback");
     await expect(page.getByText("Connected", { exact: true })).toBeVisible();
     await expect(page.getByText("mock-user")).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
   });
 
   test("a pasted token connects, Disconnect and Reconnect act at once with nothing staged, and Remove account is staged", async ({
@@ -125,7 +119,6 @@ test.describe("Residuum Cloud", () => {
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect(page.getByText("Disconnected", { exact: true })).toBeVisible();
     await expect(saveBar(page)).toBeHidden();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByRole("button", { name: "Reconnect" }).click();
     await expect(page.getByText("Connected", { exact: true })).toBeVisible();
@@ -145,7 +138,6 @@ test.describe("Residuum Cloud", () => {
     await mock.post("/api/mock/cloud", { data: { tunnel: "connecting" } });
     await openSection(page, "cloud");
     await expect(page.getByText("Connecting…")).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByRole("button", { name: "Cancel" }).click();
     await expect(page.getByText("Disconnected", { exact: true })).toBeVisible();
@@ -167,7 +159,6 @@ test.describe("Residuum Cloud", () => {
 
     await mock.post("/api/mock/cloud", { data: { tunnel: null } });
     await expect(page.getByText("Connected", { exact: true })).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
   });
 
   test("a hand-back without a token lands in Settings with what to do next", async ({
@@ -182,7 +173,6 @@ test.describe("Residuum Cloud", () => {
     await expect(problem).toContainText("sent you back without signing this install in");
     await expect(problem).toContainText("Try connecting again.");
     await expect(page.getByText("Not connected")).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
     const opened = await recordOpenedTabs(page);
 
     await problem.getByRole("button", { name: "Try connecting again" }).click();
@@ -212,7 +202,6 @@ test.describe("Residuum Cloud", () => {
 
     await expect(page.getByText("Sign-in not accepted")).toBeVisible();
     await expect(page.getByRole("button", { name: "Sign in again" })).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
   });
 
   test("seen through Residuum Cloud there is no Disconnect, and the page says why", async ({
@@ -226,7 +215,6 @@ test.describe("Residuum Cloud", () => {
     await expect(page.getByText("Connected", { exact: true })).toBeVisible();
     await expect(page.getByText(/can't be disconnected from here/)).toBeVisible();
     await expect(page.getByRole("button", { name: "Disconnect" })).toBeHidden();
-    await expectNoAxeViolations(page, { within: OVERLAY });
   });
 });
 
@@ -236,14 +224,12 @@ test.describe("Updates", () => {
   }) => {
     await openSection(page, "updates");
     await expect(page.getByText("Not checked yet")).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByRole("button", { name: "Check for updates" }).click();
 
     await expect(page.getByText("Up to date")).toBeVisible();
     await expect(page.getByText("Checked", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Update and restart" })).toBeHidden();
-    await expectNoAxeViolations(page, { within: OVERLAY });
   });
 });
 
@@ -257,7 +243,6 @@ test.describe("Session limits and Diagnostics", () => {
     ).toBeChecked();
     const report = page.getByRole("switch", { name: "Report errors automatically" });
     await expect(report).not.toBeChecked();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await report.click();
     await page.getByLabel("Log detail").selectOption("trace");
@@ -278,7 +263,6 @@ test.describe("Session limits and Diagnostics", () => {
   }) => {
     await openSection(page, "limits");
     await expect(page.getByLabel("Turns at once")).toHaveAttribute("placeholder", "3");
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByLabel("Turns at once").fill("0");
     await expect(page.getByText(/can never run a turn/)).toBeVisible();

@@ -1,9 +1,13 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectPaletteOpen } from "../support/lazy";
 
-const OVERLAYS = "[data-overlay-host]";
+/**
+ * The action registry's surfaces: the command palette (⌘K or Ctrl+K, the
+ * rail's search row, the phone's Search tab), the composer's `/` menu, the
+ * help actions and their dialogs, and the drawer getting out of the way of
+ * whatever an action opens.
+ */
 
 function address(page: Page): string {
   const url = new URL(page.url());
@@ -14,6 +18,7 @@ function palette(page: Page): Locator {
   return page.getByRole("dialog", { name: "Search and commands" });
 }
 
+/** Open the palette the way this size offers it: the keyboard on a desktop, the Search tab on a phone. */
 async function openPalette(page: Page, isMobile: boolean): Promise<Locator> {
   if (isMobile) {
     await page
@@ -41,7 +46,6 @@ test("the palette goes to another agent's place, found by typing", async ({ page
   await page.goto("/home");
   await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
   const dialog = await openPalette(page, isMobile);
-  await expectNoAxeViolations(page, { within: OVERLAYS });
 
   await page.keyboard.type("scout files");
   await expect(dialog.getByRole("option")).toHaveCount(1);
@@ -81,6 +85,7 @@ test("the palette runs Summarize older messages now", async ({ page, isMobile })
   ).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Enter");
   await expect(dialog).toBeHidden();
+  // That it started, then the agent's own word that it's done.
   await expect(page.getByText("atlas is summarizing older messages…")).toBeVisible();
   await expect(page.getByText("Command 'observe' executed. (mock)")).toBeVisible();
 });
@@ -97,7 +102,6 @@ test("Show connection status opens a dialog with the agent and its model", async
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText("atlas", { exact: true })).toBeVisible();
   await expect(dialog.getByText("claude-sonnet-4-6")).toBeVisible();
-  await expectNoAxeViolations(page, { within: OVERLAYS });
 });
 
 test("Show conversation size opens the agent's chat with the size in the panel", async ({
@@ -121,7 +125,6 @@ test("an action that needs a running agent says why it can't run", async ({ page
   await expect(option).toContainText("Start drifter first");
   await page.keyboard.press("Enter");
   await expect(dialog).toBeVisible();
-  await expectNoAxeViolations(page, { within: OVERLAYS });
 });
 
 test("an agent's own palette lists its places and sessions, and opens a session in the panel", async ({
@@ -202,7 +205,6 @@ test("the shortcuts dialog lists Esc for stopping a reply and what / does", asyn
     dialog.getByText("Press twice to stop the reply while the agent is replying"),
   ).toBeVisible();
   await expect(dialog.getByText(/As the first character, list the chat actions/)).toBeVisible();
-  await expectNoAxeViolations(page, { within: OVERLAYS });
 });
 
 test("feedback keeps its draft, sends, and shows the reference", async ({ page, isMobile }) => {
@@ -217,7 +219,6 @@ test("feedback keeps its draft, sends, and shows the reference", async ({ page, 
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Send report" })).toBeDisabled();
   await dialog.getByRole("textbox", { name: "What happened?" }).fill("The palette froze");
-  await expectNoAxeViolations(page, { within: OVERLAYS });
 
   await dialog.getByRole("radio", { name: "Send feedback" }).click();
   dialog = page.getByRole("dialog", { name: "Send feedback" });

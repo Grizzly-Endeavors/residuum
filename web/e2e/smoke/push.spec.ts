@@ -1,6 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
 import type { PushDevice } from "../../src/lib/generated/PushDevice";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { deliverPush, fakePushService, shownNotifications } from "../support/push";
 
@@ -22,8 +21,6 @@ test.use({
   channel: "chromium",
   launchOptions: { args: ["--disable-features=NativeNotifications,SystemNotifications"] },
 });
-
-const OVERLAY = "[data-overlay-host]";
 
 function thisDevice(page: Page): Locator {
   return page.getByRole("region", { name: "This device" });
@@ -65,13 +62,11 @@ test.describe("notifications on this device", { tag: "@preview" }, () => {
   }) => {
     await page.goto("/home?settings=_all/notifications");
     await expect(thisDevice(page).getByText("Off", { exact: true })).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await turnOn(page);
     const told = page.getByRole("region", { name: "What to notify about" });
     await expect(told.getByRole("switch", { name: "New inbox items" })).toBeChecked();
     await expect(told.getByRole("switch", { name: "Replies while you're away" })).not.toBeChecked();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await told.getByRole("switch", { name: "Replies while you're away" }).click();
     await told.getByRole("switch", { name: "New inbox items" }).click();

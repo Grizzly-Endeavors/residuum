@@ -1,9 +1,14 @@
 import type { Locator, Page } from "@playwright/test";
 import { parse as parseToml } from "smol-toml";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 
-const overlay = { within: "[data-overlay-host]" } as const;
+/**
+ * The agent's Model section: Fix settings for brittle's model that its
+ * provider doesn't offer, through Save and a restart from its state card;
+ * adding and removing a provider; a job's own model; and thinking for every
+ * model. Each is read back from the file on disk.
+ */
+
 const saveBar = (page: Page): Locator => page.getByRole("region", { name: "Unsaved changes" });
 const mainModel = (page: Page): Locator => page.getByRole("region", { name: "Main model" });
 const jobsToggle = (page: Page): Locator =>
@@ -34,7 +39,6 @@ test("Fix settings flags brittle's model, and after Save a restart from its card
     mainModel(page).getByText("model 'gpt-9' is not offered by provider 'openai'"),
   ).toBeVisible();
   await expect(model).toHaveValue("gpt-9");
-  await expectNoAxeViolations(page, overlay);
 
   await model.selectOption("gpt-4o");
   await saveChanges(page, "providers.toml");
@@ -55,7 +59,6 @@ test("a provider is added with its key stored, then removed", async ({ page }) =
   await form.getByLabel("Name").fill("work");
   await form.getByLabel("Type").selectOption("openai");
   await form.getByLabel("API key", { exact: true }).fill("sk-test");
-  await expectNoAxeViolations(page, overlay);
   await form.getByRole("button", { name: "Add provider" }).click();
 
   const providers = page.getByRole("list", { name: "Providers" });
@@ -98,7 +101,6 @@ test("a job's own model is saved with its thinking, and reads back from disk", a
   await expect(model.locator("option", { hasText: "o3" })).toHaveCount(1);
   await model.selectOption("o3");
   await summarizing.getByRole("radio", { name: "Low" }).click();
-  await expectNoAxeViolations(page, overlay);
   await saveChanges(page, "providers.toml");
 
   expect(parseToml(await fileText(page, "atlas", "providers"))).toMatchObject({

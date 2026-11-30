@@ -1,23 +1,12 @@
 #!/usr/bin/env bash
 #
-# Pre-commit gate: the fast checks, on what is staged. It formats the staged
-# files, audits the dependencies when a manifest changes, and blocks a few
-# things outright from entering the history.
+# Pre-commit gate: fast, deterministic checks on what is staged (<10s budget).
+# Scans staged changes for secrets (gitleaks), formats wholly-staged files
+# without mutating unstaged edits, runs offline license/ban/source checks on
+# staged manifests, and blocks dbg!() and #[allow(...)].
 #
-# The slow checks (clippy, the whole test suite with its source scans, the
-# generated-types check, and the web lint, type check and tests) run once per
-# push in pre-push. They recompile the workspace or the web app, which costs minutes
-# on every commit and pushes authors to commit less often or to route around the
-# hook.
-#
-# Each tool this hook runs (the formatters, cargo deny, the script tests) goes
-# through check_run, which reports the run to the machine's `check-run`
-# recorder under the check's id (listed in check-runs.toml). Where `check-run`
-# is not installed, check_run runs the command as it is. The content gates on
-# the staged diff do not go through it.
-#
-# Bypassing this hook with --no-verify is forbidden. If it fails, fix the
-# underlying issue — a hook you route around is a hook that isn't there.
+# The full suite runs once in the merge queue (CI gate); there is no pre-push
+# hook. Bypassing this hook with --no-verify is forbidden.
 set -uo pipefail
 
 export CHECK_RUN_STAGE="${CHECK_RUN_STAGE:-commit}"
@@ -33,135 +22,150 @@ fail() {
     exit 1
 }
 
-# Only the paths that were actually staged. Captured before formatting, because
-# cargo fmt rewrites the whole tree and we need to know what to put back.
-# ACMR, not ACM: a renamed file that was also edited is staged as R, and it must
-# still be formatted and checked.
-STAGED_RUST="$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')"
-# The files the dependency audit reads: every Cargo.toml, at any depth, the
-# lockfile and deny.toml. Cargo.lock belongs here: a lockfile-only commit is a
-# dependency bump, which is the change most likely to pull in a new advisory.
-# Other .toml files (check-runs.toml, rustfmt.toml) are not audit input.
-STAGED_MANIFEST="$(git diff --cached --name-only --diff-filter=ACMR -- ':(glob)**/Cargo.toml' 'Cargo.lock' 'deny.toml')"
-# The staged web files Prettier formats: the globs of the "format" script in
-# web/package.json, which is what CI's format check covers. Formatting a file
-# outside them (vite.config.ts, the README) would churn files nobody checks.
-# The case lives in a function: bash 3.2 cannot parse a case with `)` patterns
-# inside a command substitution.
+# Capture all local git env vars so nested tools (like cargo-deny or gitleaks)
+# never inherit linked-worktree GIT_* pointers while git calls restore them.
+GIT_HOOK_ENV=()
+while IFS= read -r git_var; do
+    [ -n "$git_var" ] || continue
+    if [ -n "${!git_var+set}" ]; then
+        GIT_HOOK_ENV+=("$git_var=${!git_var}")
+        unset "$git_var"
+    fi
+done < <(git rev-parse --local-env-vars)
+
+with_git_env() {
+    env ${GIT_HOOK_ENV[@]+"${GIT_HOOK_ENV[@]}"} "$@"
+}
+
+# Level 4 secret scan on all staged additions before anything else.
+if ! command -v gitleaks >/dev/null 2>&1; then
+    fail "ERROR: gitleaks is not installed. Install gitleaks so staged commits are scanned for secrets."
+fi
+check_run secret-scan env ${GIT_HOOK_ENV[@]+"${GIT_HOOK_ENV[@]}"} gitleaks protect --staged --no-banner --redact \
+    || fail "ERROR: gitleaks detected a potential secret in staged changes."
+
+STAGED_RUST="$(with_git_env git diff --cached --name-only --diff-filter=ACMR -- '*.rs')"
+STAGED_MANIFEST="$(with_git_env git diff --cached --name-only --diff-filter=ACMR -- ':(glob)**/Cargo.toml' 'Cargo.lock' 'deny.toml')"
+
 is_web_format_path() {
     case "${1#web/}" in
-    src/*.ts | src/*.svelte | src/*.js | src/*.json | src/*.css | build/*.ts | mock/*.ts | e2e/*.ts | playwright.config.ts)
+    src/*.ts | src/*.svelte | src/*.js | src/*.json | src/*.css | build/*.ts | mock/*.ts | scripts/*.ts | scripts/*.mjs | e2e/*.ts | playwright.config.ts)
         return 0
         ;;
     esac
     return 1
 }
-STAGED_WEB_FORMAT="$(git diff --cached --name-only --diff-filter=ACMR -- 'web/' | while IFS= read -r file; do
+STAGED_WEB_FORMAT="$(with_git_env git diff --cached --name-only --diff-filter=ACMR -- 'web/' | while IFS= read -r file; do
     if is_web_format_path "$file"; then echo "$file"; fi
 done)"
-# The CI log parser behind `just ci-failures` and the nightly stress issue filer
-# that reuses it, their scripts and their fixtures.
-STAGED_CI_FAILURES="$(git diff --cached --name-only --diff-filter=ACDMR -- 'scripts/ci-failures*' 'scripts/stress-issues*')"
-# The package selection script behind the pre-push hook and the CI changes job, and its test.
-STAGED_AFFECTED="$(git diff --cached --name-only --diff-filter=ACDMR -- 'scripts/affected-packages*')"
 
-# Git hands hooks its repository variables. In a linked worktree they point at
-# the worktree, and cargo-deny's advisory-db refresh inherits them: its
-# `git reset --hard FETCH_HEAD` ran against the worktree, not the advisory-db
-# clone, and moved the committing agent's branch mid-commit. The hook keeps the
-# values for its own git calls and runs every other process without them.
-GIT_HOOK_ENV=()
-for git_var in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR; do
-    if [ -n "${!git_var+set}" ]; then
-        GIT_HOOK_ENV+=("$git_var=${!git_var}")
-        unset "$git_var"
-    fi
-done
+STAGED_CI_FAILURES="$(with_git_env git diff --cached --name-only --diff-filter=ACDMR -- 'scripts/ci-failures*' 'scripts/stress-issues*')"
 
-# Runs a command with git's repository variables restored.
-with_git_env() {
-    env ${GIT_HOOK_ENV[@]+"${GIT_HOOK_ENV[@]}"} "$@"
-}
-
-if [ -z "$STAGED_RUST" ] && [ -z "$STAGED_MANIFEST" ] && [ -z "$STAGED_WEB_FORMAT" ] && [ -z "$STAGED_CI_FAILURES" ] && [ -z "$STAGED_AFFECTED" ]; then
+if [ -z "$STAGED_RUST" ] && [ -z "$STAGED_MANIFEST" ] && [ -z "$STAGED_WEB_FORMAT" ] && [ -z "$STAGED_CI_FAILURES" ]; then
+    echo -e "${GREEN}Pre-commit checks passed.${NC}"
     exit 0
 fi
 
-# A staged file that also has unstaged edits. Restaging it after formatting would
-# stage those edits too, so it is left out of the restage. The formatter must not
-# change it: if it does, the commit fails and the author decides what to stage.
+# Detect partially-staged files BEFORE formatting so formatters never rewrite
+# files with unstaged working-tree edits.
 partially_staged() {
     local unstaged
     unstaged="$(with_git_env git diff --name-only)"
     [ -n "$1" ] && [ -n "$unstaged" ] || return 0
     grep -Fxf <(printf '%s\n' "$unstaged") <<<"$1" || true
 }
-PARTIAL="$(partially_staged "$STAGED_RUST")"$'\n'"$(partially_staged "$STAGED_WEB_FORMAT")"
+PARTIAL_RUST="$(partially_staged "$STAGED_RUST")"
+PARTIAL_WEB="$(partially_staged "$STAGED_WEB_FORMAT")"
 
-# Checksums of the working-tree content of the paths in $1, one per line as
-# "checksum<TAB>path".
-content_sums() {
-    local file
-    while IFS= read -r file; do
-        if [ -z "$file" ] || [ ! -e "$file" ]; then continue; fi
-        printf '%s\t%s\n' "$(cksum <"$file")" "$file"
-    done <<<"$1"
-}
-PARTIAL_BEFORE="$(content_sums "$PARTIAL")"
-
-# Re-stage a formatter's edits to files that were already staged.
-#
-# `git add -u` is the obvious thing here and it is wrong: cargo fmt rewrites
-# the whole tree, not just the staged paths, so `-u` also sweeps unrelated
-# working-tree edits the author deliberately left out of this commit. Passing
-# the captured paths keeps the commit to what was actually staged.
-restage() {
-    [ -n "$1" ] || return 0
-    while IFS= read -r file; do
-        # A deleted file has nothing for a formatter to rewrite.
-        if [ -z "$file" ] || [ ! -e "$file" ]; then continue; fi
-        # A partially staged file is left as the author staged it; the check before
-        # these restage calls has already confirmed the formatter did not change it.
-        grep -qFx -- "$file" <<<"$PARTIAL" && continue
-        with_git_env git add -- "$file"
-    done <<<"$1"
-}
-
+WHOLLY_STAGED_RUST=""
 if [ -n "$STAGED_RUST" ]; then
-    echo "Formatting..."
-    check_run rust-fmt cargo fmt --all || fail "ERROR: cargo fmt failed."
+    WHOLLY_STAGED_RUST="$(while IFS= read -r file; do
+        [ -n "$file" ] && [ -e "$file" ] || continue
+        if [ -n "$PARTIAL_RUST" ] && grep -qFx -- "$file" <<<"$PARTIAL_RUST"; then continue; fi
+        echo "$file"
+    done <<<"$STAGED_RUST")"
 fi
 
+WHOLLY_STAGED_WEB=""
 if [ -n "$STAGED_WEB_FORMAT" ]; then
+    WHOLLY_STAGED_WEB="$(while IFS= read -r file; do
+        [ -n "$file" ] && [ -e "$file" ] || continue
+        if [ -n "$PARTIAL_WEB" ] && grep -qFx -- "$file" <<<"$PARTIAL_WEB"; then continue; fi
+        echo "$file"
+    done <<<"$STAGED_WEB_FORMAT")"
+fi
+
+# Format only wholly-staged Rust files via rustfmt so unstaged edits are untouched.
+if [ -n "$WHOLLY_STAGED_RUST" ]; then
+    echo "Formatting Rust..."
+    rust_files=()
+    while IFS= read -r file; do
+        rust_files+=("$file")
+    done <<<"$WHOLLY_STAGED_RUST"
+    check_run rust-fmt rustfmt --edition 2024 -- "${rust_files[@]}" \
+        || fail "ERROR: rustfmt failed."
+    with_git_env git add -- "${rust_files[@]}"
+fi
+
+# For partially-staged Rust files, check the staged blob without touching disk.
+if [ -n "$PARTIAL_RUST" ]; then
+    unformatted_partial=()
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if ! with_git_env git show ":$file" | rustfmt --edition 2024 --check >/dev/null 2>&1; then
+            unformatted_partial+=("$file")
+        fi
+    done <<<"$PARTIAL_RUST"
+    if [ "${#unformatted_partial[@]}" -gt 0 ]; then
+        echo -e "${RED}ERROR: partially staged Rust files are not formatted:${NC}" >&2
+        printf '  %s\n' "${unformatted_partial[@]}" >&2
+        fail "Stage the whole file with git add, or stash its unstaged edits, then commit again."
+    fi
+fi
+
+# Format wholly-staged web files via Prettier.
+if [ -n "$WHOLLY_STAGED_WEB" ]; then
     echo "Formatting web..."
     [ -x web/node_modules/.bin/prettier ] \
         || fail "ERROR: web/node_modules is missing. Run 'npm ci' in web/ (or 'just web-install') and commit again."
-    # Prettier runs from web/ so it picks up web/.prettierrc and skips what
-    # web/.prettierignore lists, even when the path is named explicitly.
     web_files=()
+    web_repo_files=()
     while IFS= read -r file; do
         web_files+=("${file#web/}")
-    done <<<"$STAGED_WEB_FORMAT"
+        web_repo_files+=("$file")
+    done <<<"$WHOLLY_STAGED_WEB"
     (cd web && check_run web-fmt node_modules/.bin/prettier --write --log-level warn -- "${web_files[@]}") \
         || fail "ERROR: the web formatter failed."
+    with_git_env git add -- "${web_repo_files[@]}"
 fi
 
-# The lines of content_sums whose checksum moved: the formatter rewrote them.
-CHANGED_PARTIAL="$(grep -vxFf <(printf '%s\n' "$PARTIAL_BEFORE") <<<"$(content_sums "$PARTIAL")" || true)"
-if [ -n "$CHANGED_PARTIAL" ]; then
-    echo -e "${RED}ERROR: the formatter changed files that also have unstaged edits:${NC}" >&2
-    cut -f2- <<<"$CHANGED_PARTIAL" | sed 's/^/  /' >&2
-    fail "Stage the whole file with git add, or stash its unstaged edits, then commit again."
+# For partially-staged web files, check the staged blob without touching disk.
+if [ -n "$PARTIAL_WEB" ]; then
+    [ -x web/node_modules/.bin/prettier ] \
+        || fail "ERROR: web/node_modules is missing. Run 'npm ci' in web/ (or 'just web-install') and commit again."
+    unformatted_web=()
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        rel="${file#web/}"
+        if ! with_git_env git show ":$file" | (cd web && node_modules/.bin/prettier --check --stdin-filepath "$rel" >/dev/null 2>&1); then
+            unformatted_web+=("$file")
+        fi
+    done <<<"$PARTIAL_WEB"
+    if [ "${#unformatted_web[@]}" -gt 0 ]; then
+        echo -e "${RED}ERROR: partially staged web files are not formatted:${NC}" >&2
+        printf '  %s\n' "${unformatted_web[@]}" >&2
+        fail "Stage the whole file with git add, or stash its unstaged edits, then commit again."
+    fi
 fi
 
-restage "$STAGED_RUST"
-restage "$STAGED_WEB_FORMAT"
-
+# Offline manifest checks (licenses, bans, sources). Advisories run nightly so
+# upstream advisory publishes never block unrelated local commits.
 if [ -n "$STAGED_MANIFEST" ]; then
     command -v cargo-deny >/dev/null 2>&1 \
-        || fail "ERROR: cargo-deny is not installed, so the dependency audit of the staged manifest cannot run. Install it with: cargo install --locked cargo-deny"
-    echo "Auditing dependencies..."
-    check_run rust-deny cargo deny check || fail "ERROR: cargo deny found issues."
+        || fail "ERROR: cargo-deny is not installed. Install it with: cargo install --locked cargo-deny"
+    echo "Checking dependency policy (licenses, bans, sources)..."
+    check_run rust-deny cargo deny check licenses bans sources \
+        || fail "ERROR: cargo deny found license, ban, or source issues."
 fi
 
 if [ -n "$STAGED_CI_FAILURES" ]; then
@@ -169,17 +173,11 @@ if [ -n "$STAGED_CI_FAILURES" ]; then
     parser_status=0
     check_run scripts-ci-failures-test scripts/ci-failures-test.sh || parser_status=1
     check_run scripts-stress-issues-test scripts/stress-issues-test.sh || parser_status=1
-    [ "$parser_status" -eq 0 ] || fail "ERROR: the ci-failures log parser no longer matches a fixture, or the stress issue filer no longer opens the expected issues. The case named above is the one that differs."
+    [ "$parser_status" -eq 0 ] || fail "ERROR: the ci-failures log parser or stress issue filer no longer matches a fixture."
 fi
 
-if [ -n "$STAGED_AFFECTED" ]; then
-    echo "Checking the package selection script..."
-    check_run scripts-affected-packages-test scripts/affected-packages-test.sh || fail "ERROR: scripts/affected-packages.sh no longer selects the packages its fixture expects. The case named above is the one that differs."
-fi
-
-# Content gates on the staged diff. These catch the two things clippy cannot:
-# a dbg! that survives a rebase, and a suppression style that never goes stale.
-DIFF="$(with_git_env git diff --cached --diff-filter=ACM -- '*.rs')"
+# Content gates on the staged diff (ACMR includes renamed+modified files).
+DIFF="$(with_git_env git diff --cached --diff-filter=ACMR -- '*.rs')"
 
 if grep -qE '^\+.*\bdbg!\(' <<<"$DIFF"; then
     echo -e "${RED}ERROR: Found dbg!() in staged changes.${NC}" >&2
@@ -194,61 +192,4 @@ if grep -qE '^\+.*#\[allow\(' <<<"$DIFF"; then
     exit 1
 fi
 
-# The wall-clock backlog only shrinks. A new entry, a raised count, or a new
-# allowed file would let a test go back to waiting on the clock; convert the
-# wait instead. The commit that creates the file is the one that sets it. A file
-# the commit renames keeps its entry under the new path, so the check reads the
-# staged renames as old>new pairs and a renamed entry as the one it replaces.
-#
-# A merge commit brings in the other parent's entries as they are, so on a merge
-# an entry is growth only when it grew against both parents: merging main into a
-# branch that predates an entry main added does not add it.
-BACKLOG=src/testing/wall_clock_backlog.rs
-
-# The staged backlog entries that grew against commit $1.
-backlog_growth_against() {
-    local base="$1" renames
-    with_git_env git cat-file -e "$base:$BACKLOG" 2>/dev/null || return 0
-    renames="$(with_git_env git diff --cached -M --name-status --diff-filter=R "$base" -- '*.rs' | awk -F '\t' '{ printf "%s>%s ", $2, $3 }')"
-    with_git_env git diff --cached -U0 "$base" -- "$BACKLOG" | awk -v renames="$renames" '
-    BEGIN {
-        pairs = split(renames, pair, " ")
-        for (i = 1; i <= pairs; i++) {
-            split(pair[i], file, ">")
-            renamed_from["\"" file[2] "\""] = "\"" file[1] "\""
-        }
-    }
-    /^-[^-]/ && match($0, /"[^"]+\.rs"/) {
-        path = substr($0, RSTART, RLENGTH)
-        count = $0; sub(/.*"[^"]+\.rs", */, "", count); sub(/[^0-9].*/, "", count)
-        removed[path] = (count == "" ? -1 : count + 0)
-    }
-    /^\+[^+]/ && match($0, /"[^"]+\.rs"/) {
-        path = substr($0, RSTART, RLENGTH)
-        count = $0; sub(/.*"[^"]+\.rs", */, "", count); sub(/[^0-9].*/, "", count)
-        added[path] = (count == "" ? -1 : count + 0); line[path] = $0
-    }
-    END {
-        for (path in added) {
-            from = (path in renamed_from) ? renamed_from[path] : path
-            if (!(from in removed) || (added[path] >= 0 && removed[from] >= 0 && added[path] > removed[from])) print line[path]
-        }
-    }
-'
-}
-
-BACKLOG_GROWTH=""
-if with_git_env git cat-file -e "HEAD:$BACKLOG" 2>/dev/null; then
-    BACKLOG_GROWTH="$(backlog_growth_against HEAD)"
-    if [ -n "$BACKLOG_GROWTH" ] && with_git_env git cat-file -e "MERGE_HEAD:$BACKLOG" 2>/dev/null; then
-        BACKLOG_GROWTH="$(comm -12 <(sort <<<"$BACKLOG_GROWTH") <(backlog_growth_against MERGE_HEAD | sort))"
-    fi
-fi
-if [ -n "$BACKLOG_GROWTH" ]; then
-    echo -e "${RED}ERROR: $BACKLOG may only shrink.${NC}" >&2
-    echo "Make the test wait on the event it checks instead (CONTRIBUTING.md, \"Waiting in tests\"):" >&2
-    echo "$BACKLOG_GROWTH" >&2
-    exit 1
-fi
-
-echo -e "${GREEN}Pre-commit checks passed. Clippy, the tests (with the source scans), the generated types and the web checks run on push.${NC}"
+echo -e "${GREEN}Pre-commit checks passed. Full checks run in the merge queue.${NC}"

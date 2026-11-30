@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { sendFromComposer } from "../support/composer";
 import { IMAGE_SHOWCASE_REMOTE_HOST } from "../../mock/data/chat";
 import { expect, test } from "../support/fixtures";
@@ -155,10 +154,4 @@ test("a reply's headings sit below the page's", async ({ page }) => {
     "H5",
   );
   await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
-});
-
-test("a reply with a table, tasks and code has no accessibility violations", async ({ page }) => {
-  const feed = await showcase(page);
-  await feed.getByRole("group", { name: "Table" }).scrollIntoViewIfNeeded();
-  await expectNoAxeViolations(page);
 });

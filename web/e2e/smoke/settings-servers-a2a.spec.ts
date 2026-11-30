@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 
 const saveBar = (page: Page): Locator => page.getByRole("region", { name: "Unsaved changes" });
@@ -33,7 +32,6 @@ test("a catalog server is added with its key and saved, and removing it waits fo
   await servers(page).getByRole("button", { name: "Remove github" }).click();
   await expect(servers(page).getByText("github", { exact: true })).toBeHidden();
   await expect(saveBar(page)).toContainText("You have unsaved changes.");
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 
   await saveBar(page).getByRole("button", { name: "Discard" }).click();
   await expect(servers(page).getByText("github", { exact: true })).toBeVisible();
@@ -79,7 +77,6 @@ test("a catalog that can't be read says so, and Try again reads it", async ({ pa
     .filter({ hasText: "Couldn't read the tool server catalog." });
   await expect(problem).toBeVisible();
   await expect(page.getByText("The catalog has no servers in it.")).toBeHidden();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 
   unavailable = false;
   await problem.getByRole("button", { name: "Try again" }).click();
@@ -94,7 +91,6 @@ test("visibility applies at once, with no Save, and only the hub writes it", asy
     "aria-checked",
     "true",
   );
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 
   await choices.getByRole("radio", { name: "Public" }).click();
   await expect(page.getByRole("status").filter({ hasText: "atlas is public" })).toBeVisible();
@@ -119,7 +115,6 @@ test("a stopped agent asks to start for its status, card and reachability, and i
     await expect(page.getByText(`Start drifter to see ${subject}.`, { exact: true })).toBeVisible();
   }
   await expect(page.getByText("No remote agents yet. List one in a2a.json.")).toBeVisible();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 
   await page.getByRole("button", { name: "Edit a2a.json" }).click();
   const listed = { agents: { laptop: { url: "https://laptop.example/a2a" } } };
@@ -132,7 +127,6 @@ test("a stopped agent asks to start for its status, card and reachability, and i
   expect(await (await page.request.get("/api/agents/drifter/a2a/agents/raw")).text()).toContain(
     "laptop.example",
   );
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 });
 
 test("a running agent shows its address, its remote agents' reachability and its card", async ({
@@ -147,7 +141,6 @@ test("a running agent shows its address, its remote agents' reachability and its
   await expect(
     page.getByText("A personal AI agent, reachable over the Agent2Agent (A2A) protocol."),
   ).toBeVisible();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 
   await page.getByRole("button", { name: "Change for all agents" }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get("settings")).toBe("_all/listener");

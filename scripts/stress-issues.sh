@@ -6,8 +6,8 @@
 # is "Nightly stress: <test>", and it is matched exactly.
 #
 # Usage: scripts/stress-issues.sh <suite> <job-result> [log...]
-#   suite       Rust or Web
-#   job-result  the stress job's result: failure files the failing tests, cancelled
+#   suite       Rust, Web, Audit, CrossLinux, or CrossMacOS
+#   job-result  the nightly job's result: failure files the failing checks, cancelled
 #               files that the run did not finish (the job's timeout), and success
 #               or skipped files nothing
 #   log         the output of a step that failed. The failures are read from it
@@ -37,20 +37,39 @@ readonly MAX_ISSUES_PER_RUN=10
 # names at most this many tests and says how many it left out.
 readonly LIST_LIMIT=200
 
-usage="usage: scripts/stress-issues.sh <Rust|Web> <job-result> [log...]"
+usage="usage: scripts/stress-issues.sh <Rust|Web|Audit|CrossLinux|CrossMacOS> <job-result> [log...]"
 suite="${1:?$usage}"
 result="${2:?$usage}"
 shift 2
 
 case "$suite" in
 Rust)
+    label="Rust"
     what="the Rust test suite as concurrent copies with every CPU busy (\`scripts/stress-tests.sh\`)"
+    fix="A test that failed under load only waits on elapsed time instead of the event it checks: make it wait on that event (CONTRIBUTING.md, \"Waiting in tests\"), never widen a timeout, add a sleep or rerun past it. One that also failed in the unloaded Tests step is an ordinary failure."
     ;;
 Web)
-    what="every end-to-end test repeatedly with the browser's CPU throttled (\`scripts/web-stress.sh\`)"
+    label="Web"
+    what="the full Playwright regression suite (\`e2e:fast\`) and standalone accessibility sweep (\`e2e:a11y\`)"
+    fix="Inspect the failing spec and Playwright trace artifact from the run. If the failure is timing-sensitive, make the spec wait on the event it checks rather than elapsed time (web/CONTRIBUTING.md, \"Writing a spec\"), never widen a timeout, add a sleep or rerun past it."
+    ;;
+Audit)
+    label="Rust audit"
+    what="the nightly Rust audit (\`cargo deny check advisories\`, \`cargo doc --document-private-items\`, Pebble Docker tests, and \`scripts/check-crate-isolation.sh\`)"
+    fix="Inspect the failing audit check in the run log and fix the advisory, rustdoc warning, Pebble test, or crate isolation error."
+    ;;
+CrossLinux)
+    label="aarch64-linux clippy"
+    what="cross-target clippy for \`aarch64-unknown-linux-gnu\`"
+    fix="Fix the target-specific clippy or compilation error for \`aarch64-unknown-linux-gnu\`."
+    ;;
+CrossMacOS)
+    label="aarch64-macos clippy"
+    what="cross-target clippy for \`aarch64-apple-darwin\`"
+    fix="Fix the target-specific clippy or compilation error for \`aarch64-apple-darwin\`."
     ;;
 *)
-    echo "error: the suite must be Rust or Web, got \"$suite\". $usage" >&2
+    echo "error: the suite must be Rust, Web, Audit, CrossLinux, or CrossMacOS, got \"$suite\". $usage" >&2
     exit 1
     ;;
 esac
@@ -58,7 +77,7 @@ esac
 case "$result" in
 failure | cancelled) ;;
 *)
-    echo "$suite stress: the job's result is $result, so there is nothing to file."
+    echo "$label nightly: the job's result is $result, so there is nothing to file."
     exit 0
     ;;
 esac
@@ -116,24 +135,40 @@ for log in "$@"; do
     done < <(awk -f "$parser" "$log")
 done
 
-if [ "$suite" = Rust ]; then
-    fix="A test that failed under load only waits on elapsed time instead of the event it checks: make it wait on that event (CONTRIBUTING.md, \"Waiting in tests\"), never widen a timeout, add a sleep or rerun past it. One that also failed in the unloaded Tests step is an ordinary failure."
-else
-    fix="A spec that fails only under load waits on elapsed time instead of the event it checks: make it wait on that event (web/CONTRIBUTING.md, \"Writing a spec\"), never widen a timeout, add a sleep or rerun past it."
-fi
-
 repro_for() {
     local title="$1" spec
-    if [ "$suite" = Rust ] && [[ "$title" == *" test binary" ]]; then
-        printf "\`just stress\`, which runs every test binary"
-    elif [ "$suite" = Rust ] && [[ "$title" =~ ^residuum_([a-z0-9_]+)::(.*)$ ]]; then
-        printf "\`just stress -p residuum-%s %s\`" "${BASH_REMATCH[1]//_/-}" "${BASH_REMATCH[2]}"
-    elif [ "$suite" = Rust ]; then
-        printf "\`just stress %s\`" "$title"
-    else
+    case "$suite" in
+    Rust)
+        if [[ "$title" == *" test binary" ]]; then
+            printf "\`just stress\`, which runs every test binary"
+        elif [[ "$title" =~ ^residuum_([a-z0-9_]+)::(.*)$ ]]; then
+            printf "\`just stress -p residuum-%s %s\`" "${BASH_REMATCH[1]//_/-}" "${BASH_REMATCH[2]}"
+        else
+            printf "\`just stress %s\`" "$title"
+        fi
+        ;;
+    Web)
         spec="${title%% › *}"
-        printf "\`WEB_STRESS_ALL=1 just web-stress %s\`, adding \`--grep\` with the test title to narrow it" "$spec"
-    fi
+        if [[ "$spec" == e2e/a11y/* ]]; then
+            printf "\`npm --prefix web run e2e:a11y\`"
+        else
+            printf "\`npm --prefix web run e2e:fast -- %s\`, adding \`--grep\` with the test title to narrow it" "$spec"
+        fi
+        ;;
+    Audit)
+        if [[ "$title" == *": "* ]]; then
+            printf "\`RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --document-private-items\` or \`scripts/check-crate-isolation.sh\`"
+        else
+            printf "\`cargo test --quiet -p residuum-net --lib -- --ignored --test-threads=1 %s\`" "$title"
+        fi
+        ;;
+    CrossLinux)
+        printf "\`cargo clippy --all-targets --all-features --workspace --target aarch64-unknown-linux-gnu -- -D warnings\`"
+        ;;
+    CrossMacOS)
+        printf "\`cargo clippy --all-targets --all-features --workspace --target aarch64-apple-darwin -- -D warnings\`"
+        ;;
+    esac
 }
 
 message_block() {
@@ -193,7 +228,7 @@ file_failure() {
 }
 
 if [ "$result" = cancelled ]; then
-    title="$(truncate_title "Nightly stress: the $suite run did not finish")"
+    title="$(truncate_title "Nightly stress: the $label run did not finish")"
     body="The nightly stress run on \`main\`, which runs $what, was cancelled before it finished. The job's timeout is the usual cause: a test that hangs under load keeps the job running until the timeout cancels it, so the tests after it never run.
 
 - Run: $run_url
@@ -209,7 +244,7 @@ if [ "${#titles[@]}" -eq 0 ]; then
     if [ "$result" = cancelled ]; then
         exit "$status"
     fi
-    title="Nightly stress: the $suite run failed without naming a failing test"
+    title="Nightly stress: the $label run failed without naming a failing test"
     if [ "$logs_read" -eq 0 ]; then
         detail="No step left a log of its failure: the job failed before its tests ran, or the runner went away. The job's own log in the run says which step failed."
     else
@@ -248,7 +283,7 @@ test_list() {
 }
 
 if [ "$new_count" -gt "$MAX_ISSUES_PER_RUN" ]; then
-    title="$(truncate_title "Nightly stress: the $suite run failed more than $MAX_ISSUES_PER_RUN tests")"
+    title="$(truncate_title "Nightly stress: the $label run failed more than $MAX_ISSUES_PER_RUN tests")"
     body="The nightly stress run on \`main\`, which runs $what, failed ${#titles[@]} tests, $new_count of them with no open issue yet. That is more than $MAX_ISSUES_PER_RUN new issues, so the run is filed here as one issue instead of one issue per test. A broken main or runner usually causes this: a full disk, a broken Docker daemon, or a dependency that breaks many tests at once.
 
 - Run: $run_url

@@ -1,3 +1,10 @@
+//! Session registry: the single source of truth for every live agent session.
+//!
+//! Tracks address, run id, category, source label, lifecycle state, spawner,
+//! depth, and purpose for every session that is currently running or idle.
+//! Discovery tools (`list_agents`, `stop_agent`) and the bug-report client
+//! context read this registry rather than any lower-level task map.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,18 +21,38 @@ use residuum_bus::session::{MAIN_ADDRESS, SessionInfo, SessionState, slugify};
 use residuum_bus::{ConversationTarget, EventTrigger, SessionAddress, SkillName};
 use residuum_config::ModelSelector;
 
+/// Capacity of a session's interrupt channel: agent messages delivered to it
+/// (mid-turn, or to wake it while idle). Sized like the main agent's own
+/// interrupt channel — deliveries are infrequent relative to this, so the
+/// buffer exists to smooth bursts, not as a throughput bound.
 pub const INTERRUPT_CHANNEL_CAPACITY: usize = 32;
 
+/// What happened when [`SessionRegistry::deliver`] tried to hand a message
+/// to a session's interrupt channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliverOutcome {
+    /// Handed to the session's live interrupt channel.
     Delivered,
+    /// The session exists but its current run is `completing`: it no longer
+    /// accepts messages. The caller should resume it as a new run once this
+    /// run has left the registry (see [`SessionRegistry::wait_until_clear`]).
     Completing,
+    /// The session is live and accepting messages, but its interrupt
+    /// channel is full. Vanishingly unlikely (32-deep, drained continuously
+    /// by a live run), but distinct from [`Self::NotLive`] on purpose: a
+    /// full channel must never be treated as "no such session" and fall
+    /// through to a resume, which would register a second run at the same
+    /// address.
     Full,
+    /// No live session at this address.
     NotLive,
 }
 
+/// [`SessionRegistry::register`] refused because `address` already names a
+/// live run.
 #[derive(Debug, Clone)]
 pub struct RegisterError {
+    /// The address that was already live.
     pub address: SessionAddress,
 }
 
@@ -41,47 +68,171 @@ impl std::fmt::Display for RegisterError {
 
 impl std::error::Error for RegisterError {}
 
+/// Final transcript messages to append when closing a conversation session
+/// without running another model turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCloseFlush {
+    /// Optional unseen conversation transcript tail to append before closing.
+    pub user_content: Option<String>,
+    /// Synthetic assistant acknowledgment appended after `user_content` so
+    /// episode chunk extraction indexes the tail and the run closes cleanly.
+    pub assistant_note: String,
+}
+
+impl SessionCloseFlush {
+    /// Fold a newer close-flush into an already-pending one so neither unseen
+    /// transcript tail is dropped when two closes arrive on the same run.
+    pub(crate) fn merge(&mut self, newer: Self) {
+        let newer_content = newer.user_content.filter(|s| !s.trim().is_empty());
+        match (&mut self.user_content, newer_content) {
+            (Some(existing), Some(next)) if !existing.trim().is_empty() => {
+                existing.push_str("\n\n");
+                existing.push_str(&next);
+            }
+            (slot, Some(next)) => {
+                *slot = Some(next);
+            }
+            (_, None) => {}
+        }
+        if !newer.assistant_note.trim().is_empty() {
+            self.assistant_note = newer.assistant_note;
+        }
+    }
+}
+
+/// Outcome of [`SessionRegistry::stop_with_flush`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopWithFlushOutcome {
+    /// Attached (or merged) the flush payload on the live conversation session
+    /// and cancelled `stop_token`.
+    StoppedLive,
+    /// The session at `address` is already in `Completing` teardown.
+    Completing,
+    /// No live session is registered at `address`.
+    NotLive,
+    /// A live session exists at `address`, but it is not a conversation
+    /// session (`EventTrigger::Conversation`), so it was left untouched.
+    NotConversation,
+}
+
+/// A registered session's bookkeeping: its metadata, the token that cancels
+/// its in-flight turn or idle wait, and the sender half of its interrupt
+/// channel — how a message addressed to this session actually reaches it
+/// (an interrupt at its next tool-call boundary while running, or the input
+/// for a new turn while idle; see `crate::messaging`).
 struct SessionEntry {
     info: SessionInfo,
     stop_token: CancellationToken,
+    /// Active per-turn child token of `stop_token` while a turn is queued or
+    /// executing, or while a wake message is queued in `interrupt_tx` waiting
+    /// to start the next turn. `None` while genuinely idle or between turns
+    /// with no queued wake, and once the session is stopping/completing.
+    turn_token: Option<CancellationToken>,
     interrupt_tx: mpsc::Sender<Interrupt>,
+    close_flush: Option<SessionCloseFlush>,
 }
 
+impl SessionEntry {
+    /// Whether `interrupt_tx` currently holds at least one unpopped interrupt.
+    fn has_queued_interrupts(&self) -> bool {
+        self.interrupt_tx.capacity() < self.interrupt_tx.max_capacity()
+    }
+}
+
+/// What's needed to resume a completed session as a new run at the same
+/// address: enough of its last run's identity to fork it again, plus the id
+/// of that run, which the resumed run uses to retrieve its transcript.
+///
+/// The run's memory merge may still be in flight when this is recorded, so
+/// it names no episode; the run is retrieved by id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumePoint {
+    /// Run id of the run that completed.
     pub previous_run_id: String,
+    /// What triggered the original run — determines the resumed run's
+    /// category the same way it did the first time.
     pub trigger: EventTrigger,
+    /// Human-readable source label carried over to the resumed run.
     pub source_label: String,
+    /// Skill the original run executed with, if any, carried over so the
+    /// resumed run keeps the same role.
     pub agent_skill: Option<SkillName>,
+    /// The model tier or explicit model the original run executed on,
+    /// carried over so the resumed run doesn't default back to `medium`.
     #[serde(alias = "model_tier")]
     pub model: ModelSelector,
+    /// The agent that spawned the original run, if any, carried over so the
+    /// resumed run keeps the same spawner rather than losing it.
     pub spawner: Option<SessionAddress>,
+    /// Depth from the main agent the original run had, carried over so the
+    /// resumed run doesn't reset to depth 1 and evade the nesting cap.
     pub depth: u32,
+    /// The conversation the original run replied to, carried over so a
+    /// resumed conversation session still knows where to send its output.
     pub conversation_target: Option<ConversationTarget>,
+    /// When this resume point was recorded, set by
+    /// [`SessionRegistry::record_resume_point`] regardless of what a caller
+    /// passes in.
     pub recorded_at: DateTime<Utc>,
 }
 
+/// Registry of every live (running, idle, or completing) session, plus a
+/// standing record of what's needed to resume a completed one.
+///
+/// Live sessions are removed once completed; their resume points are not —
+/// an address must keep working for messaging across idle gaps and after
+/// completion, for as long as the process runs, and — for a registry built
+/// with [`Self::load`] — across a restart too, since resume points are
+/// persisted write-through to disk as they're recorded.
 #[derive(Default)]
 pub struct SessionRegistry {
     sessions: Mutex<HashMap<SessionAddress, SessionEntry>>,
     resume_points: Mutex<HashMap<SessionAddress, ResumePoint>>,
+    /// Where resume points are persisted write-through as they're recorded.
+    /// `None` for a registry built with [`Self::new`] — resume points then
+    /// live only in memory, as every unit test wants.
     persist_path: Option<PathBuf>,
+    /// Held across snapshot-and-write so concurrent recordings reach disk in
+    /// the order they were recorded; without it an older snapshot could land
+    /// after a newer one and drop the newer resume point on restart.
     persist_lock: tokio::sync::Mutex<()>,
+    /// Notified whenever any session is removed, so [`Self::wait_until_clear`]
+    /// and [`Self::wait_until_empty`] can wake without polling. A single registry-wide `Notify` rather than
+    /// one per address: removals are infrequent, and a waiter re-checks its
+    /// own address after waking, so a notification meant for a different
+    /// address just costs a cheap recheck.
     cleared: Notify,
+    /// Stop tokens pulse fires offer the sessions they ask for, before those
+    /// sessions register here.
     fire_stops: crate::fire_stops::FireStops,
 }
 
 impl SessionRegistry {
+    /// The stop tokens pulse fires offer the sessions they ask for.
     #[must_use]
     pub fn fire_stops(&self) -> &crate::fire_stops::FireStops {
         &self.fire_stops
     }
 
+    /// Create an empty registry with no persistence: resume points live only
+    /// in memory and are lost on restart. Used by every unit test, and by
+    /// any caller that doesn't need resume points to survive a process exit.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Create a registry whose resume points are persisted write-through to
+    /// `persist_path`, loading whatever is already there.
+    ///
+    /// A missing file starts with no resume points, the same as
+    /// [`Self::new`]. A file that exists but fails to read or parse is
+    /// logged at `warn` with the path and error and likewise starts empty —
+    /// a corrupt or unreadable resume-points file must never block startup,
+    /// since the worst case is only that in-flight resumes fall back to
+    /// fresh sessions. Entries are kept regardless of age: a resume point is
+    /// small, and an address staying resumable no matter how long it's been
+    /// idle is the point of persisting it at all.
     #[must_use]
     pub async fn load(persist_path: PathBuf) -> Self {
         let resume_points = load_resume_points(&persist_path).await;
@@ -92,6 +243,25 @@ impl SessionRegistry {
         }
     }
 
+    /// Register a new session run, refusing if the address already names a
+    /// live run.
+    ///
+    /// This is a compare-and-swap: the liveness check and the insert happen
+    /// under the same lock, so two concurrent registration attempts for the
+    /// same address can never both succeed and one silently clobber the
+    /// other's live entry (its interrupt channel, its stop token) out from
+    /// under it. A legitimate resume only ever calls this after
+    /// [`Self::wait_until_clear`] confirms the address is empty, so refusal
+    /// here means a second attempt genuinely raced in in the meantime — the
+    /// loser must fall back to delivering its own input into whichever run
+    /// won (see `SessionRuntime::spawn` and the spawn listener's liveness
+    /// guard, both of which do exactly that).
+    ///
+    /// Returns the receiver half of the session's interrupt channel, for the
+    /// runtime to drive the run's turns with.
+    ///
+    /// # Errors
+    /// Returns [`RegisterError`] if the address is already registered.
     pub fn register(
         &self,
         info: SessionInfo,
@@ -103,20 +273,67 @@ impl SessionRegistry {
         if guard.contains_key(&address) {
             return Err(RegisterError { address });
         }
+        let turn_token = (!matches!(
+            info.state,
+            SessionState::Idle | SessionState::Completing | SessionState::Completed
+        ))
+        .then(|| stop_token.child_token());
         guard.insert(
             address,
             SessionEntry {
                 info,
                 stop_token,
+                turn_token,
                 interrupt_tx,
+                close_flush: None,
             },
         );
         Ok(interrupt_rx)
     }
 
+    /// Register a transcript-only completion run directly in [`SessionState::Completing`]
+    /// so concurrent deliveries see `DeliverOutcome::Completing` while its
+    /// completion record is written.
+    ///
+    /// # Errors
+    /// Returns [`RegisterError`] if `info.address` already names a live run.
+    pub(crate) fn register_completing(&self, mut info: SessionInfo) -> Result<(), RegisterError> {
+        let (interrupt_tx, _interrupt_rx) = mpsc::channel(1);
+        let address = info.address.clone();
+        info.state = SessionState::Completing;
+        let mut guard = self.lock();
+        if guard.contains_key(&address) {
+            return Err(RegisterError { address });
+        }
+        let stop_token = CancellationToken::new();
+        stop_token.cancel();
+        guard.insert(
+            address,
+            SessionEntry {
+                info,
+                stop_token,
+                turn_token: None,
+                interrupt_tx,
+                close_flush: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Deliver a message to a live session by address: an interrupt at its
+    /// next tool-call boundary while running, or the input for a new turn
+    /// while idle — the runtime on the other end of the channel decides
+    /// which, depending on whether it currently owns the receiver inside an
+    /// active turn or in its idle wait.
+    ///
+    /// See [`DeliverOutcome`] for what each outcome means to the caller.
+    /// A `completing` run is deliberately never handed a message: its
+    /// channel is about to be drained and dropped by its own teardown (see
+    /// `crate::runtime::finish_run`), so anything accepted here
+    /// after that point could be silently lost.
     pub fn deliver(&self, address: &SessionAddress, message: Interrupt) -> DeliverOutcome {
-        let guard = self.lock();
-        let Some(entry) = guard.get(address) else {
+        let mut guard = self.lock();
+        let Some(entry) = guard.get_mut(address) else {
             return DeliverOutcome::NotLive;
         };
         if matches!(
@@ -125,8 +342,17 @@ impl SessionRegistry {
         ) {
             return DeliverOutcome::Completing;
         }
+        let is_wake = matches!(
+            &message,
+            Interrupt::AgentMessage(_) | Interrupt::UserMessage(_)
+        );
         match entry.interrupt_tx.try_send(message) {
-            Ok(()) => DeliverOutcome::Delivered,
+            Ok(()) => {
+                if is_wake && entry.turn_token.is_none() && !entry.stop_token.is_cancelled() {
+                    entry.turn_token = Some(entry.stop_token.child_token());
+                }
+                DeliverOutcome::Delivered
+            }
             Err(e) => {
                 tracing::warn!(address = %address, error = %e, "session interrupt channel full, refusing to deliver agent message");
                 DeliverOutcome::Full
@@ -134,6 +360,22 @@ impl SessionRegistry {
         }
     }
 
+    /// Wait until `address` is no longer registered, in any state.
+    ///
+    /// Used before starting a new run at an address whose previous run is
+    /// still tearing down (`completing`), so the two can never coexist.
+    /// Unbounded: a `completing` run is always guaranteed to eventually
+    /// leave the registry (`finish_run` and panic recovery both end on
+    /// `remove`), so there is no address this could wait on forever absent a
+    /// bug elsewhere.
+    ///
+    /// Driven by `Self::cleared` rather than polling: the `Notify` future
+    /// is obtained *before* the address is checked, per `tokio::sync::Notify`'s
+    /// documented check-then-wait pattern, so a removal that races between
+    /// the check and the `.await` is never missed. A notification meant for a
+    /// different address just costs a cheap recheck and another wait. Logs
+    /// once if the wait runs unusually long, since that would mean the
+    /// previous run's teardown is stuck.
     pub async fn wait_until_clear(&self, address: &SessionAddress) {
         const WARN_AFTER: Duration = Duration::from_secs(30);
 
@@ -155,6 +397,12 @@ impl SessionRegistry {
         }
     }
 
+    /// Wait until no session is registered at all, in any state.
+    ///
+    /// Unbounded, like [`Self::wait_until_clear`]: the caller bounds it
+    /// (graceful shutdown wraps it in its own deadline). Driven by
+    /// the `cleared` notifier with the same check-then-wait ordering, so the
+    /// removal of the last session wakes it at once.
     pub(crate) async fn wait_until_empty(&self) {
         loop {
             let notified = self.cleared.notified();
@@ -165,6 +413,20 @@ impl SessionRegistry {
         }
     }
 
+    /// Record what's needed to resume a session as a new run once its
+    /// current run completes. Overwrites any previous resume point at the
+    /// same address, since only the most recent run's pointer matters.
+    ///
+    /// Stamps `point.recorded_at` with the current time regardless of what
+    /// the caller passed, since that field exists only to let a later load
+    /// prune stale entries, not to record when the underlying run actually
+    /// completed. When this registry was built with [`Self::load`], the
+    /// updated map is written through to disk before returning — a resume
+    /// point that only exists in memory would be lost on the next restart,
+    /// defeating the point of persisting it at all. A write failure is
+    /// logged at `warn` with the path and error; the in-memory record still
+    /// stands either way, so a message to this address still resumes it for
+    /// as long as this process keeps running.
     pub async fn record_resume_point(&self, address: &SessionAddress, mut point: ResumePoint) {
         point.recorded_at = Utc::now();
         let _persist_guard = self.persist_lock.lock().await;
@@ -184,6 +446,7 @@ impl SessionRegistry {
         }
     }
 
+    /// Look up a completed session's resume point, if it has ever run.
     #[must_use]
     pub fn resume_point(&self, address: &SessionAddress) -> Option<ResumePoint> {
         self.resume_points
@@ -193,13 +456,33 @@ impl SessionRegistry {
             .cloned()
     }
 
+    /// Update a session's lifecycle state. No-op if the address is unknown
+    /// (the session may already have been removed).
     pub fn set_state(&self, address: &SessionAddress, state: SessionState) {
         let mut guard = self.lock();
         if let Some(entry) = guard.get_mut(address) {
             entry.info.state = state;
+            if matches!(state, SessionState::Completing | SessionState::Completed)
+                || (state == SessionState::Idle && !entry.has_queued_interrupts())
+            {
+                entry.turn_token = None;
+            } else if matches!(
+                state,
+                SessionState::Forking | SessionState::Queued | SessionState::Running
+            ) && entry.turn_token.is_none()
+                && !entry.stop_token.is_cancelled()
+            {
+                entry.turn_token = Some(entry.stop_token.child_token());
+            }
         }
     }
 
+    /// Fold one model call's usage into a session's running totals.
+    ///
+    /// Returns the updated totals, or `None` if the address is unknown —
+    /// the session may already have completed and left the registry,
+    /// which the caller (the turn's [`residuum_agent::usage::UsageSink`])
+    /// treats the same as a provider reporting no usage.
     pub fn accumulate_usage(
         &self,
         address: &SessionAddress,
@@ -211,6 +494,12 @@ impl SessionRegistry {
         Some(entry.info.usage)
     }
 
+    /// Fold `n` more executed tool calls into a session's running totals.
+    ///
+    /// Returns the updated totals, or `None` if the address is unknown —
+    /// the session may already have completed and left the registry, which
+    /// the caller (the turn's [`residuum_agent::usage::UsageSink`]) treats the
+    /// same as a turn with no sink to record into.
     pub fn accumulate_tool_calls(
         &self,
         address: &SessionAddress,
@@ -222,9 +511,14 @@ impl SessionRegistry {
         Some(entry.info.usage)
     }
 
+    /// Stop a session: cancels its stop token so an in-flight turn or idle
+    /// wait ends and the session moves to `completing`.
+    ///
+    /// Returns `true` if a live session was found and signalled, `false` if
+    /// the address is unknown or the session is already completing/completed.
     pub fn stop(&self, address: &SessionAddress) -> bool {
-        let guard = self.lock();
-        let Some(entry) = guard.get(address) else {
+        let mut guard = self.lock();
+        let Some(entry) = guard.get_mut(address) else {
             return false;
         };
         if matches!(
@@ -233,10 +527,87 @@ impl SessionRegistry {
         ) {
             return false;
         }
+        entry.turn_token = None;
         entry.stop_token.cancel();
         true
     }
 
+    /// Attach (or merge) a [`SessionCloseFlush`] onto a live conversation
+    /// session and cancel its `stop_token` under the same lock — aborting any
+    /// in-flight or queued turn — so `finish_run` appends the unseen
+    /// transcript tail and completes the run as `Completed` without running
+    /// another model turn.
+    pub(crate) fn stop_with_flush(
+        &self,
+        address: &SessionAddress,
+        flush: SessionCloseFlush,
+    ) -> StopWithFlushOutcome {
+        let mut guard = self.lock();
+        let Some(entry) = guard.get_mut(address) else {
+            return StopWithFlushOutcome::NotLive;
+        };
+        if !matches!(entry.info.trigger, EventTrigger::Conversation) {
+            return StopWithFlushOutcome::NotConversation;
+        }
+        if entry.info.state == SessionState::Completing {
+            return StopWithFlushOutcome::Completing;
+        }
+        if entry.info.state == SessionState::Completed {
+            return StopWithFlushOutcome::NotLive;
+        }
+        match &mut entry.close_flush {
+            Some(existing) => existing.merge(flush),
+            slot @ None => *slot = Some(flush),
+        }
+        entry.turn_token = None;
+        entry.stop_token.cancel();
+        StopWithFlushOutcome::StoppedLive
+    }
+
+    /// Whether `(address, run_id)` currently carries a pending
+    /// [`SessionCloseFlush`].
+    pub(crate) fn has_close_flush(&self, address: &SessionAddress, run_id: &str) -> bool {
+        let guard = self.lock();
+        guard
+            .get(address)
+            .is_some_and(|entry| entry.info.run_id == run_id && entry.close_flush.is_some())
+    }
+
+    /// Atomically transition `(address, run_id)` to [`SessionState::Completing`],
+    /// clear its per-turn token, and take any pending [`SessionCloseFlush`]
+    /// under a single lock acquisition so no [`Self::stop_with_flush`] can
+    /// slip between taking the flush and entering `Completing`.
+    pub(crate) fn begin_completing(
+        &self,
+        address: &SessionAddress,
+        run_id: &str,
+    ) -> Option<SessionCloseFlush> {
+        let mut guard = self.lock();
+        let entry = guard.get_mut(address)?;
+        if entry.info.run_id != run_id {
+            return None;
+        }
+        entry.info.state = SessionState::Completing;
+        entry.turn_token = None;
+        entry.close_flush.take()
+    }
+
+    /// Stop `address`'s turn, but only if one is actually running right now.
+    ///
+    /// Unlike [`Self::stop`] (which also ends an idle or forking session
+    /// outright, moving it straight to `completing`), this leaves an idle
+    /// session alone: it's used where "stop" means "interrupt whatever this
+    /// conversation is doing right now", such as a chat interface's `/stop`
+    /// command, and an idle session isn't doing anything to interrupt. The
+    /// check and the cancel happen under the same lock, so the decision is
+    /// always made against the address's actual state at the instant this is
+    /// called — there is no window where a request can be queued and later
+    /// misapplied to a turn that starts afterward.
+    ///
+    /// Returns `true` if a running turn was found and signalled to stop,
+    /// `false` if the address has no live session or its session isn't
+    /// currently running a turn (idle, forking, completing, or completed) —
+    /// in which case nothing is touched.
     pub fn stop_if_running(&self, address: &SessionAddress) -> bool {
         let guard = self.lock();
         let Some(entry) = guard.get(address) else {
@@ -249,22 +620,113 @@ impl SessionRegistry {
         true
     }
 
-    pub fn stop_all(&self) -> usize {
+    /// Cancel only `address`'s active or queued turn without cancelling the
+    /// session's outer `stop_token`.
+    ///
+    /// Applies whenever a turn is in progress or queued to start (`Forking`,
+    /// `Queued`, actively inside `run_turn` while `Running`, or already woken
+    /// by a delivered message in `interrupt_tx` before `Idle` finishes
+    /// polling). The cancelled turn unwinds immediately — recording its
+    /// kickoff message, publishing any message-read acknowledgement, and
+    /// appending the `[Stopped]` note — and the session transitions to
+    /// [`SessionState::Idle`] (including on the run's first turn) instead of
+    /// tearing down the run.
+    ///
+    /// Returns `true` if a live or queued turn was signalled, `false` if the
+    /// address is unknown, genuinely `Idle` (or in post-turn bookkeeping) with
+    /// no queued wake, already stopping as a whole, or `Completing`/`Completed`.
+    pub fn cancel_current_turn(&self, address: &SessionAddress) -> bool {
         let guard = self.lock();
+        let Some(entry) = guard.get(address) else {
+            return false;
+        };
+        if matches!(
+            entry.info.state,
+            SessionState::Completing | SessionState::Completed
+        ) || entry.stop_token.is_cancelled()
+        {
+            return false;
+        }
+        let Some(turn_token) = &entry.turn_token else {
+            return false;
+        };
+        turn_token.cancel();
+        true
+    }
+
+    /// Return the active per-turn child token for `(address, run_id)`, minting
+    /// a fresh child of `stop_token` if none is currently stored.
+    pub(crate) fn acquire_turn_token(
+        &self,
+        address: &SessionAddress,
+        run_id: &str,
+    ) -> Option<CancellationToken> {
+        let mut guard = self.lock();
+        let entry = guard.get_mut(address)?;
+        if entry.info.run_id != run_id {
+            return None;
+        }
+        if let Some(existing) = &entry.turn_token {
+            return Some(existing.clone());
+        }
+        let next = entry.stop_token.child_token();
+        if !entry.stop_token.is_cancelled() {
+            entry.turn_token = Some(next.clone());
+        }
+        Some(next)
+    }
+
+    /// Clear `(address, run_id)`'s per-turn token as soon as turn execution
+    /// returns so post-turn bookkeeping (`after_turn`) and `Idle` cannot
+    /// report a false-positive [`Self::cancel_current_turn`] — unless another
+    /// wake message is already queued in `interrupt_tx`, in which case a fresh
+    /// child token is minted immediately for that upcoming turn.
+    pub(crate) fn finish_turn_token(&self, address: &SessionAddress, run_id: &str) {
+        let mut guard = self.lock();
+        let Some(entry) = guard.get_mut(address) else {
+            return;
+        };
+        if entry.info.run_id != run_id {
+            return;
+        }
+        if entry.has_queued_interrupts() && !entry.stop_token.is_cancelled() {
+            entry.turn_token = Some(entry.stop_token.child_token());
+        } else {
+            entry.turn_token = None;
+        }
+    }
+
+    /// Stop every live session (running, idle, or forking) — used at gateway
+    /// shutdown so runs complete and are recorded rather than being left for
+    /// startup recovery on the next boot.
+    ///
+    /// Returns the number of sessions signalled. Sessions already
+    /// `completing`/`completed` are left alone, matching [`stop`](Self::stop).
+    pub fn stop_all(&self) -> usize {
+        let mut guard = self.lock();
         let mut signalled = 0;
-        for entry in guard.values() {
+        for entry in guard.values_mut() {
             if matches!(
                 entry.info.state,
                 SessionState::Completing | SessionState::Completed
             ) {
                 continue;
             }
+            entry.turn_token = None;
             entry.stop_token.cancel();
             signalled += 1;
         }
         signalled
     }
 
+    /// Remove a session from the registry once it has fully completed, but
+    /// only if the entry still registered there belongs to `run_id`.
+    ///
+    /// A stale run's teardown (a panic-recovery path, or a run that raced a
+    /// newer one at the same address) must never delete a newer run's live
+    /// entry — checking the run id before removing is what makes that
+    /// impossible. Returns `None` (no-op) if the address is unknown or now
+    /// holds a different run.
     pub fn remove(&self, address: &SessionAddress, run_id: &str) -> Option<SessionInfo> {
         let removed = {
             let mut guard = self.lock();
@@ -273,10 +735,14 @@ impl SessionRegistry {
             }
             guard.remove(address).map(|entry| entry.info)
         };
+        // Notified after the lock is dropped, and unconditionally on every
+        // removal (not just ones a waiter is known to care about) — cheap,
+        // and it keeps this method from needing to track who's waiting.
         self.cleared.notify_waiters();
         removed
     }
 
+    /// Look up a live session's current info by run id rather than address.
     #[must_use]
     pub fn get_by_run_id(&self, run_id: &str) -> Option<SessionInfo> {
         self.lock()
@@ -285,11 +751,13 @@ impl SessionRegistry {
             .map(|entry| entry.info.clone())
     }
 
+    /// Look up a single session's current info.
     #[must_use]
     pub fn get(&self, address: &SessionAddress) -> Option<SessionInfo> {
         self.lock().get(address).map(|entry| entry.info.clone())
     }
 
+    /// Snapshot of every live session, for `list_agents` and the web listing.
     #[must_use]
     pub fn list_live(&self) -> Vec<SessionInfo> {
         let guard = self.lock();
@@ -298,6 +766,7 @@ impl SessionRegistry {
         sessions
     }
 
+    /// Snapshot formatted for the bug-report `active_subagents` field.
     #[must_use]
     pub fn subagent_snapshot(&self) -> Vec<residuum_tracing_service::Subagent> {
         self.list_live()
@@ -316,6 +785,11 @@ impl SessionRegistry {
     }
 }
 
+/// A session's own [`residuum_agent::usage::UsageSink`]: accumulates onto its
+/// registry entry, which mirrors into the run's store record at
+/// completion (see [`crate::store::RunRecord::starting`]) so
+/// a finished run's totals aren't lost, and records each model call in the
+/// agent's workspace under the run's trigger and id.
 pub struct SessionUsageSink<'a> {
     registry: &'a SessionRegistry,
     address: SessionAddress,
@@ -325,6 +799,8 @@ pub struct SessionUsageSink<'a> {
 }
 
 impl<'a> SessionUsageSink<'a> {
+    /// The sink for the run `info` describes, whose entry lives in
+    /// `registry` and whose records go to the workspace at `layout`.
     #[must_use]
     pub fn new(
         registry: &'a SessionRegistry,
@@ -371,6 +847,12 @@ impl residuum_agent::usage::UsageSink for SessionUsageSink<'_> {
     }
 }
 
+/// Load persisted resume points from `path`.
+///
+/// A missing file, or one that fails to read or parse, produces an empty map
+/// rather than an error — see [`SessionRegistry::load`] for why a load
+/// failure here must never block startup. Entries are kept regardless of
+/// age.
 async fn load_resume_points(path: &Path) -> HashMap<SessionAddress, ResumePoint> {
     let contents = match tokio::fs::read_to_string(path).await {
         Ok(contents) => contents,
@@ -400,6 +882,11 @@ async fn load_resume_points(path: &Path) -> HashMap<SessionAddress, ResumePoint>
     }
 }
 
+/// Write `points` to `path` atomically (temp file plus rename), replacing
+/// whatever was there.
+///
+/// # Errors
+/// Returns an error if serialization or the underlying write fails.
 async fn persist_resume_points(
     path: &Path,
     points: &HashMap<SessionAddress, ResumePoint>,
@@ -408,14 +895,30 @@ async fn persist_resume_points(
     residuum_core::util::fs::atomic_write(path, &json).await
 }
 
+/// Why [`stop_named_session`] refused to stop a session. The `Display` text
+/// is the message shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StopSessionError {
+    /// The name was `main`, which is the main agent, not a session.
     #[error("The main agent can't be stopped as a session.")]
     Main,
+    /// No live session at this address can still be stopped (it may already
+    /// be finishing).
     #[error("{address} isn't running, so there's nothing to stop.")]
-    NotLive { address: SessionAddress },
+    NotLive {
+        /// The address that was asked for.
+        address: SessionAddress,
+    },
 }
 
+/// Stop the live session at `address`: the stop that the web UI's Stop
+/// button, its session endpoint and a chat interface's `/stop <name>` share.
+/// A running turn is interrupted and an idle session is ended.
+///
+/// # Errors
+/// Returns [`StopSessionError::Main`] when `address` is `main`, and
+/// [`StopSessionError::NotLive`] when it doesn't name a live session that can
+/// still be stopped.
 pub fn stop_named_session(
     registry: &SessionRegistry,
     address: &str,
@@ -432,6 +935,17 @@ pub fn stop_named_session(
     }
 }
 
+/// Deterministic, URL/filename-safe address for an external conversation
+/// session, derived from its interface endpoint and its stable conversation
+/// id.
+///
+/// Every message in the same conversation resolves to this same address,
+/// whether or not a run is currently live there — and the address is stable
+/// across restarts, since it depends only on its inputs, not on random state
+/// or process-lifetime counters. Conversation ids vary wildly in shape
+/// across interfaces (Teams ids like `19:abc@thread.tacv2` carry characters
+/// that are unsafe in a URL path segment or a filename, especially on
+/// Windows), so the id is hashed rather than embedded directly.
 #[must_use]
 pub fn conversation_session_address(endpoint: &str, conversation_id: &str) -> SessionAddress {
     let mut input = endpoint.as_bytes().to_vec();
@@ -441,6 +955,11 @@ pub fn conversation_session_address(endpoint: &str, conversation_id: &str) -> Se
     SessionAddress::from(format!("external-{}-{hash:016x}", slugify(endpoint)))
 }
 
+/// FNV-1a 64-bit hash. Not cryptographic — just a small, dependency-free,
+/// deterministic hash for turning an arbitrary conversation id into a
+/// fixed-width, filename-safe tag. Deterministic across processes, restarts,
+/// and platforms, unlike `std`'s `DefaultHasher` (whose algorithm and output
+/// are documented as unspecified and may change between Rust releases).
 fn fnv1a64(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -507,6 +1026,9 @@ mod tests {
 
     #[test]
     fn conversation_session_address_is_url_and_filename_safe() {
+        // Teams conversation ids carry characters unsafe in a URL path
+        // segment or a filename (colons, `@`), which is exactly why the id
+        // is hashed rather than embedded.
         let addr = conversation_session_address("teams", "19:abc@thread.tacv2");
         let s = addr.as_ref();
         assert!(
@@ -549,6 +1071,7 @@ mod tests {
             .expect_err("a second registration at a live address must be refused");
         assert_eq!(err.address, info.address);
 
+        // The compare-and-swap must leave the original entry untouched.
         assert_eq!(
             registry.get(&info.address).unwrap().run_id,
             info.run_id,
@@ -869,6 +1392,169 @@ mod tests {
     }
 
     #[test]
+    fn cancel_current_turn_tracks_post_turn_and_post_deliver_windows() {
+        let registry = SessionRegistry::new();
+        let mut info = sample_info("external-conv-test");
+        info.state = SessionState::Running;
+        let stop_token = CancellationToken::new();
+        let mut rx = registry.register(info.clone(), stop_token.clone()).unwrap();
+
+        let turn_1 = registry
+            .acquire_turn_token(&info.address, &info.run_id)
+            .expect("turn token present");
+        assert!(!turn_1.is_cancelled());
+
+        assert!(registry.cancel_current_turn(&info.address));
+        assert!(turn_1.is_cancelled(), "turn token must be cancelled");
+        assert!(
+            !stop_token.is_cancelled(),
+            "outer session stop token must stay uncancelled"
+        );
+
+        // Once `run_turn` finishes (even while state is still `Running` during
+        // `after_turn`), `finish_turn_token` clears the active token so
+        // `cancel_current_turn` does not return a false positive.
+        registry.finish_turn_token(&info.address, &info.run_id);
+        assert!(
+            !registry.cancel_current_turn(&info.address),
+            "post-run_turn window with no queued wake must return false"
+        );
+
+        registry.set_state(&info.address, SessionState::Idle);
+        assert!(
+            !registry.cancel_current_turn(&info.address),
+            "idle session with empty channel has no turn to cancel"
+        );
+
+        // Delivering a wake message while `Idle` immediately mints the next
+        // turn's token so `cancel_current_turn` works before `wait_idle` polls.
+        assert_eq!(
+            registry.deliver(&info.address, sample_agent_message()),
+            DeliverOutcome::Delivered
+        );
+        assert!(
+            registry.cancel_current_turn(&info.address),
+            "post-deliver window while still Idle must cancel the queued wake"
+        );
+        let _popped = rx.try_recv().expect("delivered wake present");
+        let turn_2 = registry
+            .acquire_turn_token(&info.address, &info.run_id)
+            .expect("queued wake token preserved");
+        assert!(
+            turn_2.is_cancelled(),
+            "acquired token must carry the pre-wake cancellation"
+        );
+
+        // Unwinding that cancelled wake clears it; acquiring for a fresh turn
+        // gets an uncancelled child token that cascades on session `stop`.
+        registry.finish_turn_token(&info.address, &info.run_id);
+        let turn_3 = registry
+            .acquire_turn_token(&info.address, &info.run_id)
+            .expect("fresh turn token");
+        assert!(!turn_3.is_cancelled());
+
+        assert!(registry.stop(&info.address));
+        assert!(stop_token.is_cancelled());
+        assert!(
+            turn_3.is_cancelled(),
+            "session stop cascades to child turn token"
+        );
+        assert!(
+            !registry.cancel_current_turn(&info.address),
+            "session already stopping as a whole returns false for per-turn cancel"
+        );
+    }
+
+    #[test]
+    fn stop_with_flush_merges_multiple_flushes_guards_trigger_and_transitions_atomically() {
+        let registry = SessionRegistry::new();
+        let flush_1 = SessionCloseFlush {
+            user_content: Some("first tail".to_string()),
+            assistant_note: "first note".to_string(),
+        };
+        let flush_2 = SessionCloseFlush {
+            user_content: Some("second tail".to_string()),
+            assistant_note: "final note".to_string(),
+        };
+        let addr = SessionAddress::from("external-flush-test");
+        assert_eq!(
+            registry.stop_with_flush(&addr, flush_1.clone()),
+            StopWithFlushOutcome::NotLive
+        );
+
+        // Non-conversation session (`EventTrigger::Agent`) must be refused untouched.
+        let spawned = sample_info("spawned-worker-1");
+        let spawned_token = CancellationToken::new();
+        let _spawned_rx = registry
+            .register(spawned.clone(), spawned_token.clone())
+            .unwrap();
+        assert_eq!(
+            registry.stop_with_flush(&spawned.address, flush_1.clone()),
+            StopWithFlushOutcome::NotConversation
+        );
+        assert!(
+            !spawned_token.is_cancelled(),
+            "non-conversation session must not be stopped by stop_with_flush"
+        );
+
+        let mut info = sample_info("external-flush-test");
+        info.category = SessionCategory::External;
+        info.trigger = EventTrigger::Conversation;
+        info.spawner = None;
+        info.state = SessionState::Idle;
+        let stop_token = CancellationToken::new();
+        let _rx = registry.register(info.clone(), stop_token.clone()).unwrap();
+        assert_eq!(
+            registry.stop_with_flush(&addr, flush_1),
+            StopWithFlushOutcome::StoppedLive
+        );
+        assert_eq!(
+            registry.stop_with_flush(&addr, flush_2.clone()),
+            StopWithFlushOutcome::StoppedLive,
+            "second close on same live run merges rather than dropping"
+        );
+        assert!(
+            stop_token.is_cancelled(),
+            "stop_with_flush cancels stop_token"
+        );
+        assert!(registry.has_close_flush(&addr, &info.run_id));
+
+        let taken = registry
+            .begin_completing(&addr, &info.run_id)
+            .expect("begin_completing atomically returns merged close_flush");
+        assert_eq!(
+            taken.user_content.as_deref(),
+            Some("first tail\n\nsecond tail")
+        );
+        assert_eq!(taken.assistant_note, "final note");
+        assert_eq!(
+            registry.get(&addr).unwrap().state,
+            SessionState::Completing,
+            "begin_completing transitions state under the same lock"
+        );
+        assert_eq!(
+            registry.stop_with_flush(&addr, flush_2),
+            StopWithFlushOutcome::Completing,
+            "subsequent stop_with_flush immediately sees Completing"
+        );
+    }
+
+    #[test]
+    fn register_completing_blocks_concurrent_deliveries_and_duplicate_registration() {
+        let registry = SessionRegistry::new();
+        let info = sample_info("external-transcript-only");
+        registry.register_completing(info.clone()).unwrap();
+        assert_eq!(
+            registry.deliver(&info.address, Interrupt::Stopped),
+            DeliverOutcome::Completing
+        );
+        assert!(
+            registry.register_completing(info).is_err(),
+            "duplicate registration at the same address must be refused"
+        );
+    }
+
+    #[test]
     fn stop_all_cancels_every_live_session_but_skips_completing() {
         let registry = SessionRegistry::new();
         let running = sample_info("spawned-a-0001");
@@ -924,6 +1610,8 @@ mod tests {
 
     #[test]
     fn remove_is_a_noop_for_a_stale_run_id() {
+        // A newer run at the same address must never be deleted by an older
+        // run's teardown racing behind it.
         let registry = SessionRegistry::new();
         let info = sample_info("spawned-researcher-0005b");
         let _rx = registry
@@ -1136,6 +1824,9 @@ mod tests {
             spawner: Some(SessionAddress::from(MAIN_ADDRESS)),
             depth: 1,
             conversation_target: None,
+            // Overwritten by `record_resume_point` on every real path;
+            // tests that write a resume point straight to disk (bypassing
+            // the registry) set this explicitly instead.
             recorded_at: Utc::now(),
         }
     }
@@ -1167,6 +1858,8 @@ mod tests {
 
     #[tokio::test]
     async fn record_resume_point_on_a_registry_built_with_new_never_touches_disk() {
+        // `new()` is what every other test in the codebase uses; it must
+        // stay a pure in-memory registry with no persistence path.
         let registry = SessionRegistry::new();
         let address = SessionAddress::from("spawned-researcher-mem-only");
         registry
@@ -1200,6 +1893,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_point_survives_a_simulated_restart() {
+        // A registry rebuilt from the same persisted file stands in for a
+        // process restart; it must still resolve the address to its previous
+        // run.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resume_points.json");
         let address = SessionAddress::from("external-discord-restart-test");
@@ -1210,6 +1906,8 @@ mod tests {
                 .record_resume_point(&address, sample_resume_point("run-before-restart"))
                 .await;
         }
+        // The first registry (and everything it held in memory) is dropped
+        // here, standing in for the process exiting.
 
         let restarted = SessionRegistry::load(path).await;
         let found = restarted

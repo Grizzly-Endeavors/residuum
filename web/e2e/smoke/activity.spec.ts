@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { sendFromComposer } from "../support/composer";
 import { expect, test } from "../support/fixtures";
 
@@ -20,11 +19,6 @@ function messageBox(panel: Locator): Locator {
   return panel.getByRole("combobox", { name: "Message this session" });
 }
 
-async function scanPanel(page: Page, isMobile: boolean): Promise<void> {
-  if (isMobile) await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-  else await expectNoAxeViolations(page);
-}
-
 test("Activity lists what's running and what finished, and opens a run in the panel", async ({
   page,
   isMobile,
@@ -38,7 +32,6 @@ test("Activity lists what's running and what finished, and opens a run in the pa
   await expect(running.getByText(/^Can't reach laptop for /)).toBeVisible();
   const finished = page.getByRole("region", { name: /^Finished/ });
   await expect(finished.getByRole("heading")).toHaveText("Finished 25+");
-  await expectNoAxeViolations(page);
 
   await running.getByRole("button", { name: new RegExp(`^${RESEARCH}`) }).click();
   await expect
@@ -48,7 +41,6 @@ test("Activity lists what's running and what finished, and opens a run in the pa
   await expect(panel.getByText("Starting with what's already in the wiki.")).toBeVisible();
   await panel.getByRole("button", { name: "Details" }).click();
   await expect(panel.getByText("run-live-research")).toBeVisible();
-  await scanPanel(page, isMobile);
 });
 
 test("the Finished list filters by kind and pages in older runs", async ({ page }) => {
@@ -108,7 +100,6 @@ test("a message sent while the run works waits until the session reads it", asyn
   await expect(waiting.getByText("And the old notes")).toBeVisible();
   await expect(waiting.getByRole("button")).toHaveCount(1);
   await expect(waiting.getByRole("button", { name: "Dismiss" })).toBeVisible();
-  await scanPanel(page, isMobile);
 
   await mock.advance(1_200);
   await expect(waiting).toHaveCount(0);
@@ -169,7 +160,6 @@ test("the message box floats over the transcript, and its / menu stops the run",
   await expect(menu.getByRole("option")).toHaveCount(1);
   await expect(menu.getByRole("option", { name: /Stop this session/ })).toBeVisible();
   await expect(box).toHaveAttribute("aria-expanded", "true");
-  await scanPanel(page, isMobile);
   await page.keyboard.press("Enter");
   await expect(panel.getByText("Session stopped.")).toBeVisible();
   await expect(box).toHaveValue("");

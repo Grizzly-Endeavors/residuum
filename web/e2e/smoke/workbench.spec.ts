@@ -1,6 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
 import { NO_SECURE_ORIGIN_REASON } from "../../src/lib/workbench";
-import { expectNoAxeViolations } from "../support/axe";
 import { artifactsOrigin, expect, test, type MockControls } from "../support/fixtures";
 
 const WIKI_RUN = "Write a wiki page summarizing this week's notes on otters";
@@ -26,27 +25,29 @@ async function addWikiGraph(mock: MockControls): Promise<void> {
   });
 }
 
-test("the list shows each page, and a row selected opens in place until Back", async ({ page }) => {
-  await page.goto("/team/workbench");
-  await expect(page.getByRole("heading", { name: "Workbench", level: 1 })).toBeVisible();
-  const tip = row(page, "Tip Splitter");
-  await expect(tip.getByText("/team/workbench/tip-splitter")).toBeVisible();
-  await expect(tip.getByText(/^edited /)).toBeVisible();
-  await expectNoAxeViolations(page);
+test(
+  "the list shows each page, and a row selected opens in place until Back",
+  { tag: "@critical" },
+  async ({ page }) => {
+    await page.goto("/team/workbench");
+    await expect(page.getByRole("heading", { name: "Workbench", level: 1 })).toBeVisible();
+    const tip = row(page, "Tip Splitter");
+    await expect(tip.getByText("/team/workbench/tip-splitter")).toBeVisible();
+    await expect(tip.getByText(/^edited /)).toBeVisible();
 
-  const head = tip.getByRole("button", { name: /^Tip Splitter/ });
-  await head.click();
-  await expect.poll(() => address(page)).toBe("/team/workbench/tip-splitter");
-  await expect(head).toHaveAttribute("aria-expanded", "true");
-  await expect(tip.getByText(`${artifactsOrigin()}/tip-splitter/`)).toBeVisible();
-  await expect(tip.getByText("Nothing running.", { exact: false })).toBeVisible();
-  await expect(page.locator("iframe")).toHaveCount(0);
-  await expectNoAxeViolations(page);
+    const head = tip.getByRole("button", { name: /^Tip Splitter/ });
+    await head.click();
+    await expect.poll(() => address(page)).toBe("/team/workbench/tip-splitter");
+    await expect(head).toHaveAttribute("aria-expanded", "true");
+    await expect(tip.getByText(`${artifactsOrigin()}/tip-splitter/`)).toBeVisible();
+    await expect(tip.getByText("Nothing running.", { exact: false })).toBeVisible();
+    await expect(page.locator("iframe")).toHaveCount(0);
 
-  await page.goBack();
-  await expect.poll(() => address(page)).toBe("/team/workbench");
-  await expect(head).toHaveAttribute("aria-expanded", "false");
-});
+    await page.goBack();
+    await expect.poll(() => address(page)).toBe("/team/workbench");
+    await expect(head).toHaveAttribute("aria-expanded", "false");
+  },
+);
 
 test("Open opens the page on the artifacts origin in a new tab", async ({ page }) => {
   await page.goto("/team/workbench");
@@ -70,7 +71,6 @@ test("Copy link copies the page's address", async ({ page, browserName }) => {
 
   await page.getByRole("button", { name: "More for Tip Splitter" }).click();
   await expect(page.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
-  await expectNoAxeViolations(page);
 });
 
 test("an agent's edit marks the page as updating now, with no agent running", async ({
@@ -116,8 +116,6 @@ test("a page's running sessions, on any agent, are listed and open in the panel"
     .toBe("/team/workbench/wiki-graph?panel=session:scout:run-live-wiki-graph");
   const panel = page.getByRole(isMobile ? "dialog" : "complementary", { name: WIKI_RUN });
   await expect(panel.getByText("On scout", { exact: true })).toBeVisible();
-  if (isMobile) await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-  else await expectNoAxeViolations(page);
 });
 
 test("Delete removes the page at once, and Undo brings it back", async ({ page }) => {

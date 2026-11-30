@@ -1,7 +1,7 @@
 import { expect, test as base, webkit, type Page, type Response } from "@playwright/test";
 import { FIXED_START_MS, type TimeProgress } from "../../mock/env";
 import { hubReach, pageClock, recordFailedRequests, waitForApp } from "./app";
-import { serversOf, type MockServerKind } from "./servers";
+import { serverOf, type MockServerKind } from "./servers";
 
 export { expect };
 
@@ -150,7 +150,7 @@ export const test = base.extend<E2EFixtures & E2EOptions>({
   mockServer: ["dev", { option: true }],
 
   baseURL: async ({ mockServer }, use, testInfo) => {
-    await use(serversOf(testInfo.parallelIndex)[mockServer].url);
+    await use(serverOf(testInfo.parallelIndex, mockServer).url);
   },
 
   mock: [
@@ -280,5 +280,5 @@ export const test = base.extend<E2EFixtures & E2EOptions>({
 export function artifactsOrigin(): string {
   const info = test.info();
   const kind = (info.project.use as Partial<E2EOptions>).mockServer ?? "dev";
-  return serversOf(info.parallelIndex)[kind].artifactsUrl;
+  return serverOf(info.parallelIndex, kind).artifactsUrl;
 }

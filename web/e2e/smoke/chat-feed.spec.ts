@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { FIRST_RECONNECT_MS, reconnectingLine, sendFromComposer } from "../support/composer";
 import { expectFileRendered } from "../support/lazy";
@@ -52,7 +51,6 @@ test("the conversation reads as replies, bubbles and cards", async ({ page }) =>
   await expect(
     feed.getByRole("article", { name: "Background session: spawned-research-3f9a" }),
   ).toContainText("Found three fallback strategies worth comparing");
-  await expectNoAxeViolations(page);
 });
 
 test("older episodes load as the reader nears the top, and what they read stays put", async ({
@@ -102,14 +100,12 @@ test("Jump to latest sits above the composer, says when a reply landed below, an
   expect(field.y - (pill.y + pill.height)).toBeLessThan(40);
   expect(Math.abs(pill.x + pill.width / 2 - (area.x + area.width / 2))).toBeLessThan(20);
   await expect(jump).not.toHaveAccessibleDescription(/ep-00/);
-  await expectNoAxeViolations(page);
 
   await mock.post("/api/mock/teammate-message?agent=atlas");
   const fresh = page.getByRole("button", { name: "New reply, jump to latest" });
   await expect(fresh).toBeVisible();
   await expect(fresh).toHaveText("New reply");
   await expect(greeting).not.toBeInViewport();
-  await expectNoAxeViolations(page);
 
   await fresh.click();
   await expect(feed.getByText("scout asked me to check the wiki index. On it.")).toBeInViewport();
@@ -391,7 +387,6 @@ test("Open session is offered for a session's message, not a teammate's", async 
   const teammate = feed.getByRole("article", { name: "Teammate: scout" });
   await expect(teammate).toContainText("Can you look over the wiki index");
   await expect(teammate.getByRole("button", { name: "Open session" })).toHaveCount(0);
-  await expectNoAxeViolations(page);
 
   await feed
     .getByRole("article", { name: "Background session: spawned-research-3f9a" })
@@ -475,7 +470,6 @@ test.describe("the header", () => {
     const menu = page.getByRole("menu", { name: "More for atlas" });
     await expect(menu.getByRole("menuitem", { name: /^Restart atlas/ })).toBeVisible();
     await expect(menu.getByRole("menuitem", { name: /^Stop atlas/ })).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await menu.getByRole("menuitem", { name: /^Show conversation size/ }).click();
     await expect(page).toHaveURL(/\/agent\/atlas\?panel=size$/);

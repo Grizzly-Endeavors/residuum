@@ -12,6 +12,8 @@ Rules for coding agents working in this repository. `CLAUDE.md` imports this fil
 - [Workspace layout](./CONTRIBUTING.md#workspace-layout) — the crates, the dependency rules, the root facade and the public API policy
 - [Runbooks](./docs/runbooks/) — maintainer operations: build dirs, the `main` ruleset, CI metrics, the Windows VM
 
+Superseded documents live in [`docs/archive/`](./docs/archive/); they record history and do not describe current behavior.
+
 **Web interface:** the Residuum web UI lives in `web/` (Svelte 5 SPA); see `web/CLAUDE.md`. Do not confuse it with `relay/web/`, the agent-residuum.com site, which lives in a separate repository.
 
 ## Build & Quality Gates
@@ -26,34 +28,39 @@ One Cargo workspace. The root `Cargo.toml` is the workspace manifest and the `re
 
 ### Commands
 
-`just` lists every recipe. The ones you'll use most:
+`just` lists every recipe. While iterating, run only the narrow test for what you changed (`just test-crate <crate> <filter>` for Rust, `cd web && npx vitest run <file>` for web, `just web-e2e-visual` on demand when editing styles); let `pre-commit` and the merge queue run the full gate.
 
 | Command | What it does |
 |---|---|
-| `just check` | Everything CI runs except the web end-to-end suite; lists every failure |
-| `just test <filter>` | Root and workspace tests (`cargo test --quiet --no-fail-fast`) |
-| `just test-crate <crate> <filter>` | One member crate's tests, no web build |
-| `just stress <filter>` | Tests as two concurrent copies under CPU load (`-p residuum-<crate>` for a member) |
+| `just test-crate <crate> <filter>` | One member crate's tests, no web build (`cargo nextest` when installed, else `cargo test --quiet`) |
+| `just test <filter>` | Root and workspace tests (`cargo nextest` when installed, else `cargo test --quiet`) |
+| `just web-test <file>` | Targeted Vitest unit/component tests in `web/` |
+| `just web-e2e-visual` | On-demand Playwright visual comparisons in the container when editing styles |
 | `just ci-failures [pr\|branch]` | Every failure in the latest CI runs, flagged `touched` / `seen elsewhere` |
 | `just types` | Regenerate the web's TypeScript protocol types after changing an exported Rust type |
-| `just cross-clippy` | Clippy for the Windows target from Linux |
+| `just cross-clippy` | Clippy for the Windows target (`x86_64-pc-windows-gnu`) from Linux |
+| `just stress <filter>` | Prove a flaky-test fix under CPU load (on demand only; not required before pushing) |
+| `just check` | Local convenience aggregate (web checks, Rust checks, `actionlint`); not required before pushing |
 
-Builds lease a warm target dir from a shared pool (`docs/runbooks/build-dirs.md`); use `just clean`, not `cargo clean`, in the main checkout.
+Builds lease a warm target dir from a shared pool ([docs/runbooks/build-dirs.md](./docs/runbooks/build-dirs.md)); use `just clean`, not `cargo clean`, in the main checkout.
 
-### Git hooks
+### Git hooks and quality gates
 
-Install with `just hooks`. **Bypassing a hook with `--no-verify` is forbidden**, on `git commit` and `git push`. If a hook fails, fix the cause.
+Install hooks with `just hooks`. **Bypassing a hook with `--no-verify` is forbidden.** If a hook fails, fix the cause.
 
-- **pre-commit** formats what is staged, runs `cargo deny` when a manifest is staged, and blocks `dbg!()`, `#[allow(...)]` and growth of `src/testing/wall_clock_backlog.rs`.
-- **pre-push** runs clippy over the affected packages, the tests of the code you changed, the generated-types check and `cargo shear` when Rust changes, and the web lint, type and related unit tests when `web/` changes. It prints which tests it picked. It does not run the whole suite: when you change code other modules depend on (a shared helper, a trait), run their tests or `cargo test --quiet` before pushing.
-- The full suite runs in the merge queue. `CONTRIBUTING.md`, "Quality Gates", has what runs where.
+- **pre-commit (<10s):** runs `gitleaks` staged secret scan, formats wholly-staged Rust and web files (including `web/scripts/**`) without mutating unstaged edits, runs offline `cargo deny check licenses bans sources` on staged manifests, runs fixture tests for `scripts/ci-failures*` and `scripts/stress-issues*` when staged, and blocks `dbg!()` and `#[allow(...)]` in staged Rust diffs (`ACMR`). `commit-msg` checks subject style (fails only under 10 chars); `post-commit` auto-commits local `specs/` changes if `specs/.git` exists.
+- **No `pre-push` hook:** pushing is instant. The lean merge queue is the single blocking gate — do not run `just stress`, `just web-stress`, `just web-e2e-fast`, `npm run test:coverage`, or full suites before pushing.
+- **Merge queue (`ci.yml` → `CI gate`, ~4–6m):** builds `web/dist` once as an artifact and fans it out to Rust (`fmt --check`, Linux + Windows `clippy`, `cargo shear`, `cargo-nextest`, `ts-rs` generated types) and Web (`format:check`, `lint`, `svelte-check` + SW `tsc`, `vitest`, `@critical` Playwright smoke with zero inline `axe-core`), plus conditional Windows tests (dependency/toolchain/workflow changes), Docker source build (`docker/`), and `actionlint` (`.github/workflows/`).
+- **Release (`release.yml`):** verifies non-`-test` tags are on `origin/main` (already gated), builds `web/dist` once, builds cross-platform binaries and the Docker image, and publishes the GitHub Release only after Docker succeeds.
+- **Nightly (`nightly-stress.yml`):** runs off the critical path and auto-files `investigate` issues — Rust stress (3 rounds under CPU load), `rust-nightly-audit` (`cargo deny check advisories`, `rustdoc -D warnings`, Pebble Docker tests, `scripts/check-crate-isolation.sh` on `lab-runners-fast`), `cross-clippy-linux` + `cross-clippy-macos`, and 1× full Playwright regression + standalone `e2e:a11y` sweep.
+- [CONTRIBUTING.md](./CONTRIBUTING.md#quality-gates) has the full stage breakdown.
 
 ### Cross-platform
 
 Releases target Linux x86_64 and aarch64, macOS aarch64, and Windows x86_64 (`x86_64-pc-windows-gnu`).
 
 - Use `std::ffi::c_char` in FFI signatures, never `i8`/`u8`. Use `std` abstractions for paths, endianness and pointer width.
-- Every Rust PR gets a Windows clippy early warning; fix it before enqueueing.
+- Every Rust merge queue batch gates on Windows clippy (`x86_64-pc-windows-gnu`); run `just cross-clippy` locally when touching platform-specific code.
 - Add the `cross-compile` label to a PR that touches unsafe/FFI, `cfg(target_os)`/`cfg(unix)` branches, paths, process spawning, signals or permissions, and fix what it reports.
 - Real Windows testing: [docs/runbooks/windows-harness.md](./docs/runbooks/windows-harness.md).
 
@@ -61,7 +68,7 @@ Releases target Linux x86_64 and aarch64, macOS aarch64, and Windows x86_64 (`x8
 
 The Rust version is pinned in `rust-toolchain.toml`; bumping it is its own PR, with fixes for new lints.
 
-The lint table is `[workspace.lints]` in the root `Cargo.toml`: clippy pedantic plus a deny list that includes `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `must_use_candidate`, `print_stderr` (residuum is a daemon; diagnostics go through `tracing`) and `allow_attributes`. Every member sets `[lints] workspace = true`.
+The lint table is `[workspace.lints]` in the root `Cargo.toml`: clippy pedantic plus a deny list that includes `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `missing_errors_doc`, `missing_panics_doc`, `must_use_candidate`, `print_stderr` (residuum is a daemon; diagnostics go through `tracing`) and `allow_attributes`. Every member sets `[lints] workspace = true`.
 
 - Suppress with a scoped `#[expect(lint, reason = "...")]`, never `#[allow]`. `unsafe_code` is `deny`, not `forbid`, so a real FFI boundary can carry one.
 - `unwrap`, `expect`, `panic` and `dbg!` are already allowed inside `#[cfg(test)]` and `#[test]` code by `clippy.toml`. Adding an `#[expect]` for them there is an error (the expectation is never fulfilled).
@@ -72,13 +79,21 @@ Changing a lint, a lint level, or a clippy or deny setting needs explicit approv
 
 ### Testing
 
-- Run `cargo test --quiet` (or `just test`) rather than plain `cargo test` to keep output focused on failures and summaries.
-- Unit tests go in `#[cfg(test)] mod tests` at the bottom of the file. Integration tests are modules of the one test binary in `tests/it/`, each with exactly one `//! covers: <package>, …` line naming the packages it tests. They share a process, so a test never changes environment variables, the current directory or the global tracing subscriber.
+- While iterating, run only the narrow test for the code you are changing (`just test-crate <crate> <filter>`, `just test <filter>`, or `cd web && npx vitest run <file>`); `just test` uses `cargo-nextest` when installed and falls back to `cargo test --quiet`.
+- Unit tests go in `#[cfg(test)] mod tests` at the bottom of the file. Integration tests are modules of the one test binary in `tests/it/`. They share a process, so a test never changes environment variables, the current directory or the global tracing subscriber.
 - A filter matches a test's path, and a member crate's paths start below the crate: `residuum-memory`'s search tests are `search::tests::…`. Run them with `just test-crate memory search::`.
 - Shared test helpers live in the lowest crate that can hold them, behind its `test-support` feature, which a package turns on only from `[dev-dependencies]`. Look for `testing` modules under `crates/*/src/` before writing a new helper.
 - **A test waits on the event it checks, never on elapsed time.** Fix a flaky test by making it wait on an event the code exposes (adding the signal when there is none), never by widening a timeout, adding a sleep, or rerunning. `CONTRIBUTING.md`, "Waiting in tests", says which helper fits; a source scan enforces it.
-- Prove flaky-test fixes with `just stress <filter>`; routine stress runs belong in the nightly schedule (which files failures as `Nightly stress: <test>` issues), not on every push.
+- Prove flaky-test fixes with `just stress <filter>` on demand; routine stress runs belong in the nightly schedule (which files failures as `Nightly stress: <test>` issues), not before pushing.
 - After a red CI run, run `just ci-failures` and fix failures your change caused. For failures in untouched code or a `likely flake`, file or add to an `investigate` issue with the output and carry on rather than chasing it in this PR.
+
+#### Test boundaries (keep each test at the lowest layer)
+
+- Logic and state belong in unit tests (Rust `#[cfg(test)]` modules, Vitest in `web/src/**/*.test.ts` and `web/mock/**/*.test.ts`).
+- UI state and interaction belong in Vitest component tests (`web/src/components/**/*.test.ts`, `*.component.test.ts`).
+- Playwright is strictly for `@critical` user journeys (merge queue) and end-to-end flows (nightly) — never put exhaustive state matrices in Playwright specs.
+- Never add inline `expectNoAxeViolations` calls to functional Playwright specs; accessibility scans belong in `web/e2e/a11y/routes.spec.ts`.
+- Visual comparisons (`just web-e2e-visual`) are on-demand local checks when editing styles, not a PR gate.
 
 ## Code Style
 
@@ -92,7 +107,8 @@ Changing a lint, a lint level, or a clippy or deny setting needs explicit approv
 - Lowercase, no trailing period (chains well with `anyhow` context)
 
 ### Comments
-- Follow the strict documentation & comment bar in `~/Projects/AGENTS.md` (outside-system facts and opacity-boundary contracts only; no code narration, bug history, or design rationales).
+- Clear the bar: only document specific facts about external systems not under our control, or interface contracts at public/opacity boundaries not expressed by types; no narrating code, bug history, or design rationales
+- Doc comments: one-line `///` summary for public items; expand only for contracts not expressed by the types (and `# Errors` / `# Panics` where required by lints)
 
 ### Module Organization
 - `mod.rs` holds declarations and re-exports, plus module-level coordination logic when it belongs there
@@ -178,8 +194,8 @@ The failure this section exists to prevent is a guard built around a failure nob
 All work lands on `main`, and only through the merge queue.
 
 1. Branch from `main` with a prefixed name: `feat/`, `fix/`, `refactor/`, `docs/`, `ci/`, `chore/`.
-2. Commit often; the hooks keep each commit and push honest.
-3. Before wrapping up, check for unfinished work, update docs and guides, and write migration guides for breaking changes.
+2. Commit often; `pre-commit` keeps each commit clean, pushing is instant, and the merge queue runs the full gate.
+3. Before wrapping up, check for unfinished work and update docs and guides to describe the current system.
 4. Push and open a PR against `main`, with `closes #N` in the PR **body** for each issue it closes (the queue writes the merge commit, and a keyword in a comment closes nothing).
 5. Enqueue with `gh pr merge <n> --auto`. It returns at once; don't report the work merged until `gh pr view <n> --json state` says `MERGED`.
 6. After it merges, switch to `main`, pull, and delete the local branch.
