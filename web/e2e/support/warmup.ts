@@ -18,7 +18,7 @@
  * built ahead of time. Each worker has its own dev server with its own module
  * cache, so every one of them is warmed, at the same time.
  */
-import { startedWorkerServers } from "./servers";
+import { includesServer, startedServers } from "./servers";
 
 const ENTRY = "/src/main.ts";
 
@@ -73,12 +73,26 @@ async function compileAll(origin: string, paths: readonly string[]): Promise<Com
 }
 
 export default async function warmDevServers(): Promise<void> {
-  const servers = startedWorkerServers();
-  const origins = (kind: "dev" | "preview"): string =>
-    servers.map((worker) => worker[kind].url).join(", ");
-  process.stderr.write(`Mock servers: dev ${origins("dev")}; preview ${origins("preview")}.\n`);
+  const parts: string[] = [];
+  if (includesServer("dev")) {
+    parts.push(
+      `dev ${startedServers("dev")
+        .map((server) => server.url)
+        .join(", ")}`,
+    );
+  }
+  if (includesServer("preview")) {
+    parts.push(
+      `preview ${startedServers("preview")
+        .map((server) => server.url)
+        .join(", ")}`,
+    );
+  }
+  process.stderr.write(`Mock servers: ${parts.join("; ")}.\n`);
+  if (!includesServer("dev")) return;
+  const devServers = startedServers("dev");
   const started = Date.now();
-  const counts = await Promise.all(servers.map(({ dev }) => warmDevServer(dev.url)));
+  const counts = await Promise.all(devServers.map((dev) => warmDevServer(dev.url)));
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   const warmed = counts.length === 1 ? "the dev server's" : `${String(counts.length)} dev servers'`;
   process.stderr.write(`Warmed ${warmed} ${String(counts[0] ?? 0)} modules in ${seconds}s.\n`);
