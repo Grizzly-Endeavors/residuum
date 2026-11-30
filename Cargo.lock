@@ -5120,7 +5120,6 @@ dependencies = [
  "dotenvy",
  "fd-lock",
  "futures-util",
- "globset",
  "iana-time-zone",
  "nix 0.29.0",
  "owo-colors",

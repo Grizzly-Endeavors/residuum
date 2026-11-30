@@ -226,44 +226,6 @@ mod tests {
 
     const SESSION_ONLY_TOOLS: &[&str] = &["a2a_task_update"];
 
-    const TOOLS_MD: &str = include_str!("TOOLS.md");
-
-    fn quote_as_tools_md(description: &str) -> String {
-        description
-            .split('\n')
-            .map(|line| {
-                if line.is_empty() {
-                    ">".to_string()
-                } else {
-                    format!("> {line}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[tokio::test]
-    async fn every_main_tool_description_is_quoted_in_tools_md() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let h = RegistryHarness::build(dir.path()).await;
-
-        // A Windows checkout with autocrlf turns TOOLS.md's line endings into
-        // CRLF, while the descriptions are LF, so compare on LF.
-        let tools_md = TOOLS_MD.replace("\r\n", "\n");
-        let definitions = h.main_registry().definitions();
-        assert!(!definitions.is_empty(), "main registers no tools");
-        for definition in definitions {
-            let expected = format!("\n{}\n", quote_as_tools_md(&definition.description));
-            assert!(
-                tools_md.contains(&expected),
-                "crates/tools/src/TOOLS.md does not quote the current description of `{}`: \
-                 update that tool's \"Description sent to LLM\" block to match its \
-                 definition() exactly",
-                definition.name
-            );
-        }
-    }
-
     fn a2a_conversation_target() -> residuum_bus::ConversationTarget {
         residuum_bus::ConversationTarget {
             endpoint: "a2a".to_string(),

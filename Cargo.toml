@@ -261,7 +261,6 @@ futures-util = { workspace = true }
 tower = { workspace = true }
 toml = { workspace = true }
 regex = { workspace = true }
-globset = { workspace = true }
 a2a = { workspace = true }
 axum = { workspace = true }
 
