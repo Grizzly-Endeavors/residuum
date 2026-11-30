@@ -13,21 +13,12 @@
 //!   line covers the item after it (past any further attributes and comments).
 //!   That item ends at its own line when the line ends in `;`, or at the first
 //!   later line at the item's indentation that closes it (`}`, `)` or `]`).
-//!
-//! The same classification under `#[cfg(test)]` alone gives the code only the
-//! crate's own test build compiles, without the test-support helpers other
-//! crates' tests use. `unused_pub` needs that split: a member crate's `pub`
-//! item that only its own tests use is dead to every other crate.
-
-mod unused_pub;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
-
-use super::wall_clock_backlog::{ALLOWED, BACKLOG};
 
 /// Whether `line` is an attribute that makes the item after it test code: a
 /// `#[cfg(test)]`, or the `test-support` gate, which compiles the same helpers
@@ -39,37 +30,21 @@ fn is_test_gate(line: &str) -> bool {
     )
 }
 
-/// Whether `line` is `#[cfg(test)]`, which compiles the item after it into
-/// its own crate's test build alone.
-fn is_own_test_gate(line: &str) -> bool {
-    line.trim() == "#[cfg(test)]"
-}
-
 /// A source file, its lines, and which of them are test code.
 struct SourceFile {
     /// Relative to the repository root, with `/` separators.
     path: String,
     lines: Vec<String>,
     test: Vec<bool>,
-    /// The lines only the crate's own test build compiles: `test` without the
-    /// test-support code, which other crates' test builds compile too.
-    own_test: Vec<bool>,
 }
 
 impl SourceFile {
-    /// Classifies `lines`. `test_file` and `own_test_file` say whether module
-    /// declarations make the whole file test code: under either gate, and
-    /// under `#[cfg(test)]` alone.
-    fn new(path: String, lines: Vec<String>, test_file: bool, own_test_file: bool) -> Self {
+    /// Classifies `lines`. `test_file` says whether module declarations make
+    /// the whole file test code.
+    fn new(path: String, lines: Vec<String>, test_file: bool) -> Self {
         let in_literal = starts_inside_literal(&lines);
-        let test = gated_lines(&lines, &in_literal, test_file, is_test_gate);
-        let own_test = gated_lines(&lines, &in_literal, own_test_file, is_own_test_gate);
-        Self {
-            path,
-            lines,
-            test,
-            own_test,
-        }
+        let test = gated_lines(&lines, &in_literal, test_file);
+        Self { path, lines, test }
     }
 
     /// The file's lines with their 1-based numbers, test code or not, with
@@ -390,21 +365,16 @@ fn item_end(lines: &[String], in_literal: &[bool], start: usize) -> usize {
     lines.len().saturating_sub(1)
 }
 
-/// For each line, whether `gate` covers it: every line when `whole_file` is
-/// set, else the lines of each item a `gate` line precedes.
-fn gated_lines(
-    lines: &[String],
-    in_literal: &[bool],
-    whole_file: bool,
-    gate: fn(&str) -> bool,
-) -> Vec<bool> {
+/// For each line, whether a test gate covers it: every line when `whole_file`
+/// is set, else the lines of each item a test gate line precedes.
+fn gated_lines(lines: &[String], in_literal: &[bool], whole_file: bool) -> Vec<bool> {
     let mut flags = vec![whole_file; lines.len()];
     if whole_file {
         return flags;
     }
     let mut idx = 0;
     while idx < lines.len() {
-        if lines.get(idx).is_some_and(|line| gate(line)) {
+        if lines.get(idx).is_some_and(|line| is_test_gate(line)) {
             let end = item_end(lines, in_literal, item_start(lines, idx));
             for flag in flags.iter_mut().take(end + 1).skip(idx) {
                 *flag = true;
@@ -417,13 +387,12 @@ fn gated_lines(
     flags
 }
 
-/// The files that are test code throughout under `gate`: each file under one
-/// of `test_dirs`, each file a `mod x;` after a `gate` line declares, and
-/// everything a test file declares, until nothing new turns up.
+/// The files that are test code throughout: each file under one of `test_dirs`,
+/// each file a `mod x;` after a test gate line declares, and everything a test
+/// file declares, until nothing new turns up.
 fn test_files(
     contents: &BTreeMap<PathBuf, Vec<String>>,
     test_dirs: &[PathBuf],
-    gate: fn(&str) -> bool,
 ) -> BTreeSet<PathBuf> {
     let mod_decl = Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;").unwrap();
     let mut found: BTreeSet<PathBuf> = contents
@@ -434,7 +403,7 @@ fn test_files(
     let mut pending: Vec<PathBuf> = Vec::new();
     for (path, lines) in contents {
         for (idx, line) in lines.iter().enumerate() {
-            if !gate(line) {
+            if !is_test_gate(line) {
                 continue;
             }
             let start = item_start(lines, idx);
@@ -483,14 +452,12 @@ fn crate_sources() -> Vec<SourceFile> {
             (path.clone(), text.lines().map(str::to_string).collect())
         })
         .collect();
-    let test_code = test_files(&contents, &test_dirs, is_test_gate);
-    let own_test_code = test_files(&contents, &test_dirs, is_own_test_gate);
+    let test_code = test_files(&contents, &test_dirs);
     contents
         .into_iter()
         .map(|(path, lines)| {
             let test_file = test_code.contains(&path);
-            let own_test_file = own_test_code.contains(&path);
-            SourceFile::new(relative(&root, &path), lines, test_file, own_test_file)
+            SourceFile::new(relative(&root, &path), lines, test_file)
         })
         .collect()
 }
@@ -501,6 +468,17 @@ const WAIT_HELPERS: &[&str] = &[
     "crates/core/src/testing/wait.rs",
     "crates/core/src/testing/clock.rs",
     "src/testing/source_scan.rs",
+];
+
+/// Test code where the clock is the stimulus rather than a guess, as `(file, count)`.
+const WALL_CLOCK_ALLOWED: &[(&str, usize)] = &[
+    // `Drop` removes the workspace while detached session and checkpoint writers may still be
+    // finishing; teardown is synchronous with nothing to await, so removal retries between pauses.
+    ("tests/it/a2a_server.rs", 1),
+    // `Step::Pause` is a scripted network stall used to test stream idle timeouts.
+    ("crates/inference/src/test_support.rs", 1),
+    // Runs the real binary briefly to verify it starts without panicking; no event to await.
+    ("tests/it/smoke.rs", 1),
 ];
 
 /// A wall-clock wait in test code: a sleep, a timeout, an import that brings
@@ -663,268 +641,6 @@ fn unordered_collections_in_request_code(
     found
 }
 
-/// Where the integration tests live: each top-level module of `IT_DIR` (a file,
-/// or a directory with a `mod.rs`) carries one `//! covers:` line naming the
-/// packages it tests, except the `IT_EXEMPT` modules. `IT_CONTAINER` declares them.
-const IT_DIR: &str = "tests/it";
-const IT_CONTAINER: &str = "main.rs";
-const IT_EXEMPT: &[&str] = &["support"];
-
-/// The `name` of each member package under `root`, read from its manifest.
-fn member_packages(root: &Path) -> Result<BTreeSet<String>, String> {
-    let manifest_path = root.join("Cargo.toml");
-    let text = std::fs::read_to_string(&manifest_path)
-        .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
-    let manifest: toml::Table = toml::from_str(&text)
-        .map_err(|err| format!("failed to parse {}: {err}", manifest_path.display()))?;
-    let members = workspace_members(&manifest)?;
-    let mut packages = BTreeSet::new();
-    for dir in member_dirs(root, &members)? {
-        let member_path = root.join(&dir).join("Cargo.toml");
-        let member_text = std::fs::read_to_string(&member_path)
-            .map_err(|err| format!("failed to read {}: {err}", member_path.display()))?;
-        let member: toml::Table = toml::from_str(&member_text)
-            .map_err(|err| format!("failed to parse {}: {err}", member_path.display()))?;
-        let name = member
-            .get("package")
-            .and_then(|package| package.get("name"))
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| format!("{} has no [package] name", member_path.display()))?;
-        packages.insert(name.to_string());
-    }
-    Ok(packages)
-}
-
-/// The leading `//!` doc lines of a file that concern its covers line: the names
-/// of each canonical `//! covers: <package>, …` line, and the text of each doc
-/// line that tries to be one and is not in that form.
-struct CoversScan {
-    lines: Vec<Vec<String>>,
-    malformed: Vec<String>,
-}
-
-/// The names of a covers line's list, when the list is `<package>, <package>, …`
-/// with single spaces and no other separator.
-fn canonical_names(list: &str) -> Option<Vec<String>> {
-    let names: Vec<String> = list.split(", ").map(str::to_string).collect();
-    names
-        .iter()
-        .all(|name| {
-            !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
-        .then_some(names)
-}
-
-/// The covers lines of the leading doc comment of `file`.
-fn covers_lines(file: &Path) -> Result<CoversScan, String> {
-    let text = std::fs::read_to_string(file)
-        .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
-    let mut scan = CoversScan {
-        lines: Vec::new(),
-        malformed: Vec::new(),
-    };
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some(doc) = line.trim_start().strip_prefix("//!") else {
-            break;
-        };
-        if let Some(list) = line.strip_prefix("//! covers: ") {
-            match canonical_names(list) {
-                Some(names) => scan.lines.push(names),
-                None => scan.malformed.push(line.to_string()),
-            }
-        } else if doc
-            .trim()
-            .strip_prefix("covers")
-            .is_some_and(|rest| rest.trim_start().starts_with(':'))
-        {
-            scan.malformed.push(line.to_string());
-        }
-    }
-    Ok(scan)
-}
-
-/// Every `.rs` file under the module directory `dir`, at any depth, sorted.
-fn files_below_module(dir: &Path, problems: &mut Vec<String>) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        let entries = match std::fs::read_dir(&current) {
-            Ok(entries) => entries,
-            Err(err) => {
-                problems.push(format!("failed to list {}: {err}", current.display()));
-                continue;
-            }
-        };
-        for entry in entries {
-            let path = match entry {
-                Ok(entry) => entry.path(),
-                Err(err) => {
-                    problems.push(format!("failed to list {}: {err}", current.display()));
-                    continue;
-                }
-            };
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
-/// Every top-level module of `dir`, as its name and the file that holds it,
-/// sorted by name. The `container` file is not a module.
-fn top_level_modules(
-    dir: &Path,
-    container: &str,
-    problems: &mut Vec<String>,
-) -> Vec<(String, PathBuf)> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            problems.push(format!("failed to list {}: {err}", dir.display()));
-            return Vec::new();
-        }
-    };
-    let mut modules = Vec::new();
-    for entry in entries {
-        let path = match entry {
-            Ok(entry) => entry.path(),
-            Err(err) => {
-                problems.push(format!("failed to list {}: {err}", dir.display()));
-                continue;
-            }
-        };
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if file_name == container {
-            continue;
-        }
-        if path.is_dir() {
-            let module_file = path.join("mod.rs");
-            if module_file.is_file() {
-                modules.push((file_name.to_string(), module_file));
-            } else {
-                problems.push(format!("{} has no mod.rs", path.display()));
-            }
-        } else if let Some(stem) = file_name.strip_suffix(".rs") {
-            modules.push((stem.to_string(), path.clone()));
-        }
-    }
-    modules.sort();
-    modules
-}
-
-/// Problems with the covers lines and the `mod` lines that declare the modules
-/// of `IT_DIR`. An empty result is a pass.
-fn covers_problems(root: &Path) -> Vec<String> {
-    let mut problems = Vec::new();
-    let mut valid_packages = BTreeSet::from(["residuum".to_string()]);
-    match member_packages(root) {
-        Ok(packages) => valid_packages.extend(packages),
-        Err(err) => problems.push(err),
-    }
-    let mod_decl = Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;").unwrap();
-    let dir = root.join(IT_DIR);
-    if !dir.is_dir() {
-        problems.push(format!("{IT_DIR} does not exist"));
-        return problems;
-    }
-    let container_path = dir.join(IT_CONTAINER);
-    let Ok(container_text) = std::fs::read_to_string(&container_path) else {
-        problems.push(format!(
-            "{IT_DIR} has no {IT_CONTAINER}, which declares its modules"
-        ));
-        return problems;
-    };
-    let declared: BTreeSet<String> = container_text
-        .lines()
-        .filter_map(|line| mod_decl.captures(line).map(|caps| caps[1].to_string()))
-        .collect();
-    let modules = top_level_modules(&dir, IT_CONTAINER, &mut problems);
-    let module_names: BTreeSet<String> = modules.iter().map(|(name, _)| name.clone()).collect();
-    for name in &module_names {
-        if !declared.contains(name) {
-            problems.push(format!("{IT_DIR}/{IT_CONTAINER} has no `mod {name};` line"));
-        }
-    }
-    for name in declared.difference(&module_names) {
-        problems.push(format!(
-            "{IT_DIR}/{IT_CONTAINER} declares `mod {name};` with no file"
-        ));
-    }
-    for (name, file) in &modules {
-        let rel = format!("{IT_DIR}/{name}");
-        let module_dir_path = dir.join(name);
-        if module_dir_path.is_dir() {
-            // Only the module's mod.rs carries its covers line; every other
-            // file below the directory belongs to the module.
-            for inner in files_below_module(&module_dir_path, &mut problems) {
-                if inner == *file {
-                    continue;
-                }
-                let inner_rel = inner.strip_prefix(root).unwrap_or(&inner).display();
-                match covers_lines(&inner) {
-                    Ok(scan) if scan.lines.is_empty() && scan.malformed.is_empty() => {}
-                    Ok(_) => problems.push(format!(
-                        "{inner_rel} has a `//! covers:` line; only the mod.rs of its module carries one"
-                    )),
-                    Err(err) => problems.push(err),
-                }
-            }
-        }
-        if IT_EXEMPT.contains(&name.as_str()) {
-            continue;
-        }
-        match covers_lines(file) {
-            Ok(scan) => check_covers_lines(&rel, &scan, &valid_packages, &mut problems),
-            Err(err) => problems.push(err),
-        }
-    }
-    problems
-}
-
-/// One module's covers lines: exactly one, canonical, naming packages that are
-/// valid, with no name repeated.
-fn check_covers_lines(
-    rel: &str,
-    scan: &CoversScan,
-    valid_packages: &BTreeSet<String>,
-    problems: &mut Vec<String>,
-) {
-    for line in &scan.malformed {
-        problems.push(format!(
-            "{rel} has the malformed covers line `{line}`; write it as `//! covers: <package>, …`"
-        ));
-    }
-    let [names] = scan.lines.as_slice() else {
-        problems.push(format!(
-            "{rel} has {} `//! covers:` lines; it needs exactly one",
-            scan.lines.len()
-        ));
-        return;
-    };
-    let mut seen = BTreeSet::new();
-    for name in names {
-        if !valid_packages.contains(name) {
-            problems.push(format!(
-                "{rel} names {name}, which is neither residuum nor a member package"
-            ));
-        } else if !seen.insert(name) {
-            problems.push(format!("{rel} names {name} more than once"));
-        }
-    }
-}
-
 /// A file a crate embeds with `include_str!` or `include_bytes!` from outside
 /// its own directory and outside `assets/`.
 struct ExternalInput {
@@ -1003,8 +719,7 @@ fn external_inputs(sources: &[SourceFile]) -> Vec<ExternalInput> {
 }
 
 /// The `RUST_PATHS_RE` of the `changes` job in `.github/workflows/ci.yml`,
-/// which decides when CI runs the Rust checks and which the pre-push hook
-/// reads.
+/// which decides when CI runs the Rust checks.
 fn ci_rust_paths(root: &Path) -> Regex {
     let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml"))
         .expect("read .github/workflows/ci.yml");
@@ -1127,75 +842,6 @@ mod tests {
         );
     }
 
-    /// Whether the one line of `path` containing `needle` is test code, and
-    /// whether it is code only its own crate's tests compile.
-    fn test_and_own_test(sources: &[SourceFile], path: &str, needle: &str) -> (bool, bool) {
-        let file = source(sources, path);
-        let matches: Vec<(bool, bool)> = file
-            .lines
-            .iter()
-            .zip(file.test.iter().zip(&file.own_test))
-            .filter(|(line, _)| line.contains(needle))
-            .map(|(_, (test, own_test))| (*test, *own_test))
-            .collect();
-        assert_eq!(
-            matches.len(),
-            1,
-            "the anchor {needle:?} must match exactly one line of {path}"
-        );
-        matches.first().copied().unwrap()
-    }
-
-    #[test]
-    fn the_classifier_tells_own_test_code_from_test_support_code() {
-        let sources = crate_sources();
-        let cases = [
-            // A whole file behind the test-support gate.
-            (
-                "crates/core/src/testing/wait.rs",
-                "pub fn drain<R: Recv>(rx: &mut R) -> Vec<R::Item> {",
-                (true, false),
-            ),
-            // Its `#[cfg(test)] mod tests`.
-            (
-                "crates/core/src/testing/wait.rs",
-                "async fn guarded_returns_what_the_future_does() {",
-                (true, true),
-            ),
-            // An item behind the test-support gate in production code.
-            (
-                "crates/config/src/layout.rs",
-                "pub fn with_tempdir_guard(mut self, dir: tempfile::TempDir) -> Self {",
-                (true, false),
-            ),
-            (
-                "crates/config/src/layout.rs",
-                "pub fn new(root: impl Into<PathBuf>) -> Self {",
-                (false, false),
-            ),
-            (
-                "tests/it/smoke.rs",
-                "fn binary_starts_without_panic() {",
-                (true, true),
-            ),
-        ];
-        for (path, needle, expected) in cases {
-            assert_eq!(
-                test_and_own_test(&sources, path, needle),
-                expected,
-                "{path}: {needle:?} is (test code, own-test code)"
-            );
-        }
-        assert!(
-            is_own_test_gate("    #[cfg(test)]"),
-            "#[cfg(test)] marks own-test code"
-        );
-        assert!(
-            !is_own_test_gate(r#"#[cfg(any(test, feature = "test-support"))]"#),
-            "the test-support gate compiles into other crates' tests too"
-        );
-    }
-
     /// An agent's tasks must carry its `agent` log field, and `tokio::spawn`
     /// starts a task with no tracing span. Production code spawns through
     /// `crate::util::spawn_in_span` and its siblings; this fails when a bare
@@ -1225,17 +871,12 @@ mod tests {
         );
     }
 
-    /// Test code waits on the event it checks, through `crate::testing`. The
-    /// waits that predate the rule are counted in `wall_clock_backlog`, and the
-    /// counts may only go down.
+    /// Test code waits on the event it checks, through `crate::testing`,
+    /// except for the explicit stimulus cases listed in `WALL_CLOCK_ALLOWED`.
     #[test]
     fn test_code_waits_on_events_not_elapsed_time() {
         let found = wall_clock_waits(&crate_sources());
-        let listed: BTreeMap<&str, usize> = BACKLOG
-            .iter()
-            .copied()
-            .chain(ALLOWED.iter().map(|(path, count, _)| (*path, *count)))
-            .collect();
+        let listed: BTreeMap<&str, usize> = WALL_CLOCK_ALLOWED.iter().copied().collect();
         let mut problems = String::new();
         for (path, waits) in &found {
             let count = waits.len();
@@ -1258,7 +899,7 @@ mod tests {
                 Some(&allowed) if count < allowed => {
                     writeln!(
                         problems,
-                        "{path} is down to {count} wall-clock waits: lower its entry in src/testing/wall_clock_backlog.rs from {allowed} to {count}"
+                        "{path} is down to {count} wall-clock waits: lower its entry in WALL_CLOCK_ALLOWED in src/testing/source_scan.rs from {allowed} to {count}"
                     )
                     .unwrap();
                 }
@@ -1271,7 +912,7 @@ mod tests {
         {
             writeln!(
                 problems,
-                "{path} has no wall-clock waits left (or is gone): remove its entry from src/testing/wall_clock_backlog.rs"
+                "{path} has no wall-clock waits left (or is gone): remove its entry from WALL_CLOCK_ALLOWED in src/testing/source_scan.rs"
             )
             .unwrap();
         }
@@ -1570,19 +1211,17 @@ mod tests {
     }
 
     /// A hard-coded path names a file that exists, so a rename cannot leave an
-    /// exemption or a backlog entry silently pointing at nothing.
+    /// exemption silently pointing at nothing.
     #[test]
     fn the_hard_coded_paths_name_files_that_exist() {
         let root = crate_root();
         let source = std::fs::read_to_string(root.join("src/testing/source_scan.rs"))
             .expect("read source_scan.rs");
         let path_literal = Regex::new(r#""((?:src|tests|crates)/[^"\s]*\.rs)""#).unwrap();
-        let mut named: Vec<String> = path_literal
+        let named: Vec<String> = path_literal
             .captures_iter(&source)
             .map(|caps| caps[1].to_string())
             .collect();
-        named.extend(BACKLOG.iter().map(|(path, _)| (*path).to_string()));
-        named.extend(ALLOWED.iter().map(|(path, _, _)| (*path).to_string()));
         let missing: Vec<&str> = named
             .iter()
             .map(String::as_str)
@@ -1619,8 +1258,7 @@ mod tests {
         }
     }
 
-    /// CI decides from the changed paths whether to run the Rust checks, and
-    /// the pre-push hook picks tests from the package each path belongs to. A
+    /// CI decides from the changed paths whether to run the Rust checks. A
     /// file a crate embeds from outside its own directory and `assets/` is
     /// neither under `crates/` nor in `assets/`, so it must be listed by hand:
     /// without the `RUST_PATHS_RE` entry, a change to it alone runs no Rust
@@ -1653,70 +1291,6 @@ mod tests {
         assert!(
             problems.is_empty(),
             "a crate embeds a file that does not run the Rust checks when it changes:\n{problems}"
-        );
-    }
-
-    /// The other half: `scripts/affected-packages.sh` classifies each such
-    /// file to the package that embeds it, so the pre-push hook runs that
-    /// package's tests and clippy checks it and its dependents. The script is a
-    /// shell script, so the Windows run skips this.
-    #[cfg(unix)]
-    #[test]
-    fn files_embedded_from_outside_a_crate_select_their_package() {
-        use std::process::Command;
-
-        let root = crate_root();
-        let mut problems = String::new();
-        for input in external_inputs(&crate_sources()) {
-            let mode = if input.package == "residuum" {
-                "--affected"
-            } else {
-                "--touched"
-            };
-            let mut child = Command::new(root.join("scripts/affected-packages.sh"))
-                .arg(mode)
-                .current_dir(&root)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("run scripts/affected-packages.sh");
-            {
-                use std::io::Write as _;
-                let mut stdin = child.stdin.take().unwrap();
-                writeln!(stdin, "{}", input.path).unwrap();
-            }
-            let output = child.wait_with_output().unwrap();
-            let printed = String::from_utf8_lossy(&output.stdout);
-            let picked = printed.split_whitespace().any(|word| word == input.package);
-            if !output.status.success() || !picked {
-                writeln!(
-                    problems,
-                    "{} ({}): classify it to {} in classify_path in scripts/affected-packages.sh (it printed {:?})",
-                    input.path,
-                    input.site,
-                    input.package,
-                    printed.trim()
-                )
-                .unwrap();
-            }
-        }
-        assert!(
-            problems.is_empty(),
-            "scripts/affected-packages.sh does not pick the package that embeds a file:\n{problems}"
-        );
-    }
-
-    /// Each `tests/it` module carries one canonical covers line naming real
-    /// packages, no file inside a module directory carries one, and the `mod`
-    /// lines match the files.
-    #[test]
-    fn it_covers() {
-        let problems = covers_problems(&crate_root());
-        assert!(
-            problems.is_empty(),
-            "covers problems:\n{}",
-            problems.join("\n")
         );
     }
 }

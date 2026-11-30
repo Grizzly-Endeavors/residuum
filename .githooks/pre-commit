@@ -60,9 +60,8 @@ STAGED_WEB_FORMAT="$(with_git_env git diff --cached --name-only --diff-filter=AC
 done)"
 
 STAGED_CI_FAILURES="$(with_git_env git diff --cached --name-only --diff-filter=ACDMR -- 'scripts/ci-failures*' 'scripts/stress-issues*')"
-STAGED_AFFECTED="$(with_git_env git diff --cached --name-only --diff-filter=ACDMR -- 'scripts/affected-packages*')"
 
-if [ -z "$STAGED_RUST" ] && [ -z "$STAGED_MANIFEST" ] && [ -z "$STAGED_WEB_FORMAT" ] && [ -z "$STAGED_CI_FAILURES" ] && [ -z "$STAGED_AFFECTED" ]; then
+if [ -z "$STAGED_RUST" ] && [ -z "$STAGED_MANIFEST" ] && [ -z "$STAGED_WEB_FORMAT" ] && [ -z "$STAGED_CI_FAILURES" ]; then
     echo -e "${GREEN}Pre-commit checks passed.${NC}"
     exit 0
 fi
@@ -177,12 +176,6 @@ if [ -n "$STAGED_CI_FAILURES" ]; then
     [ "$parser_status" -eq 0 ] || fail "ERROR: the ci-failures log parser or stress issue filer no longer matches a fixture."
 fi
 
-if [ -n "$STAGED_AFFECTED" ] && [ -x scripts/affected-packages-test.sh ]; then
-    echo "Checking the package selection script..."
-    check_run scripts-affected-packages-test scripts/affected-packages-test.sh \
-        || fail "ERROR: scripts/affected-packages.sh no longer selects the packages its fixture expects."
-fi
-
 # Content gates on the staged diff (ACMR includes renamed+modified files).
 DIFF="$(with_git_env git diff --cached --diff-filter=ACMR -- '*.rs')"
 
@@ -196,53 +189,6 @@ if grep -qE '^\+.*#\[allow\(' <<<"$DIFF"; then
     echo -e "${RED}ERROR: Found #[allow(...)] in staged changes.${NC}" >&2
     echo "Use #[expect(lint, reason = \"...\")] instead so stale suppressions warn." >&2
     grep -nE '^\+.*#\[allow\(' <<<"$DIFF" >&2
-    exit 1
-fi
-
-# The wall-clock backlog only shrinks (deleted in Wave 1B once inlined in source_scan).
-BACKLOG=src/testing/wall_clock_backlog.rs
-backlog_growth_against() {
-    local base="$1" renames
-    with_git_env git cat-file -e "$base:$BACKLOG" 2>/dev/null || return 0
-    renames="$(with_git_env git diff --cached -M --name-status --diff-filter=R "$base" -- '*.rs' | awk -F '\t' '{ printf "%s>%s ", $2, $3 }')"
-    with_git_env git diff --cached -U0 "$base" -- "$BACKLOG" | awk -v renames="$renames" '
-    BEGIN {
-        pairs = split(renames, pair, " ")
-        for (i = 1; i <= pairs; i++) {
-            split(pair[i], file, ">")
-            renamed_from["\"" file[2] "\""] = "\"" file[1] "\""
-        }
-    }
-    /^-[^-]/ && match($0, /"[^"]+\.rs"/) {
-        path = substr($0, RSTART, RLENGTH)
-        count = $0; sub(/.*"[^"]+\.rs", */, "", count); sub(/[^0-9].*/, "", count)
-        removed[path] = (count == "" ? -1 : count + 0)
-    }
-    /^\+[^+]/ && match($0, /"[^"]+\.rs"/) {
-        path = substr($0, RSTART, RLENGTH)
-        count = $0; sub(/.*"[^"]+\.rs", */, "", count); sub(/[^0-9].*/, "", count)
-        added[path] = (count == "" ? -1 : count + 0); line[path] = $0
-    }
-    END {
-        for (path in added) {
-            from = (path in renamed_from) ? renamed_from[path] : path
-            if (!(from in removed) || (added[path] >= 0 && removed[from] >= 0 && added[path] > removed[from])) print line[path]
-        }
-    }
-'
-}
-
-BACKLOG_GROWTH=""
-if with_git_env git cat-file -e "HEAD:$BACKLOG" 2>/dev/null; then
-    BACKLOG_GROWTH="$(backlog_growth_against HEAD)"
-    if [ -n "$BACKLOG_GROWTH" ] && with_git_env git cat-file -e "MERGE_HEAD:$BACKLOG" 2>/dev/null; then
-        BACKLOG_GROWTH="$(comm -12 <(sort <<<"$BACKLOG_GROWTH") <(backlog_growth_against MERGE_HEAD | sort))"
-    fi
-fi
-if [ -n "$BACKLOG_GROWTH" ]; then
-    echo -e "${RED}ERROR: $BACKLOG may only shrink.${NC}" >&2
-    echo "Make the test wait on the event it checks instead (CONTRIBUTING.md, \"Waiting in tests\"):" >&2
-    echo "$BACKLOG_GROWTH" >&2
     exit 1
 fi
 

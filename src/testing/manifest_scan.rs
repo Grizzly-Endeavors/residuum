@@ -741,49 +741,4 @@ mod tests {
             ],
         );
     }
-
-    /// The graph `scripts/affected-packages.sh --graph` prints for `graph`: one `package: deps` line per package.
-    #[cfg(unix)]
-    fn graph_text(graph: &BTreeMap<String, BTreeSet<String>>) -> String {
-        let mut text = String::new();
-        for (package, deps) in graph {
-            text.push_str(package);
-            text.push(':');
-            for dep in deps {
-                text.push(' ');
-                text.push_str(dep);
-            }
-            text.push('\n');
-        }
-        text
-    }
-
-    /// The script reads the graph with awk; the manifests give it through `toml`. A
-    /// mismatch means the package selection reads an edge the manifests do not have, or
-    /// misses one they do. The script is a POSIX shell script, so the Windows run skips it.
-    #[cfg(unix)]
-    #[test]
-    fn affected_packages_graph_matches_manifests() {
-        use std::process::Command;
-
-        let root_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let output = Command::new(root_dir.join("scripts/affected-packages.sh"))
-            .arg("--graph")
-            .current_dir(&root_dir)
-            .output()
-            .unwrap_or_else(|err| panic!("failed to run scripts/affected-packages.sh: {err}"));
-        assert!(
-            output.status.success(),
-            "scripts/affected-packages.sh --graph failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
-
-        let ws = Workspace::load();
-        let expected = graph_text(&workspace_graph(&ws, &DEPENDENCY_KINDS));
-        assert_eq!(
-            printed, expected,
-            "scripts/affected-packages.sh --graph disagrees with the workspace dependencies in the manifests"
-        );
-    }
 }
