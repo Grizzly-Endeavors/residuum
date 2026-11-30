@@ -323,6 +323,24 @@ impl Agent {
         self.recent_messages.extend(messages);
     }
 
+    /// Replace the images in history with a text note of their type and size,
+    /// once the model has been sent them, so later requests and the saved
+    /// buffer stop carrying the base64. Returns how many were replaced.
+    ///
+    /// Call it after a turn succeeds, never after one that failed: a failed
+    /// turn is run again from its opening message, which must still hold its
+    /// images.
+    pub fn shed_seen_images(&mut self) -> usize {
+        let shed = self.recent_messages.shed_images();
+        if shed > 0 {
+            tracing::debug!(
+                images = shed,
+                "replaced images the model has seen with a text note in history"
+            );
+        }
+        shed
+    }
+
     /// Seed the last user message timestamp from persisted data.
     ///
     /// Called at startup so the first status line after a restart shows the
@@ -597,6 +615,9 @@ impl Agent {
             subconscious,
         )
         .await;
+        if result.is_ok() {
+            self.shed_seen_images();
+        }
         self.save_latest_breakdown(prompt_ctx).await;
         result
     }
@@ -1618,6 +1639,123 @@ mod tests {
         assert!(
             sent.iter().any(|m| m.content.contains("an old question")),
             "a request inside the limit keeps its whole history"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_is_sent_once_then_history_keeps_a_note_of_it() {
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(
+            vec![
+                InferenceResponse::new("a cat".to_string(), vec![]),
+                InferenceResponse::new("ok".to_string(), vec![]),
+            ],
+            interrupt_tx,
+        );
+        let captured = Arc::clone(&provider.captured);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        let picture = residuum_inference::ImageData {
+            media_type: "image/png".to_string(),
+            data: "A".repeat(40_000),
+        };
+        let (publisher, ep) = test_bus();
+
+        for (text, images) in [
+            ("what is this?", std::slice::from_ref(&picture)),
+            ("thanks", &[][..]),
+        ] {
+            agent
+                .process_message(
+                    text,
+                    &publisher,
+                    Some(&ep),
+                    "",
+                    None,
+                    &PromptContext::default(),
+                    &mut interrupt_rx,
+                    images,
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let calls = captured.lock().await;
+        assert_eq!(
+            calls[0].iter().map(|m| m.images.len()).sum::<usize>(),
+            1,
+            "the model is sent the image in the turn that brought it"
+        );
+        assert!(
+            calls[1].iter().all(|m| m.images.is_empty()),
+            "a later turn does not carry the image again"
+        );
+        assert!(
+            calls[1]
+                .iter()
+                .any(|m| m.content.contains("[Image: image/png, 30 KB]")),
+            "a later turn still sees that there was an image"
+        );
+        assert!(
+            agent.messages_since(0).iter().all(|m| m.images.is_empty()),
+            "the history handed on for saving holds no base64"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_keeps_its_images_for_the_rerun() {
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(vec![], interrupt_tx);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        let picture = residuum_inference::ImageData {
+            media_type: "image/png".to_string(),
+            data: "A".repeat(40_000),
+        };
+        let (publisher, ep) = test_bus();
+
+        let result = agent
+            .process_message(
+                "what is this?",
+                &publisher,
+                Some(&ep),
+                "",
+                None,
+                &PromptContext::default(),
+                &mut interrupt_rx,
+                &[picture],
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(result.is_err(), "the provider has no answer to give");
+        assert_eq!(
+            agent.messages_since(0)[0].images.len(),
+            1,
+            "a turn that failed is run again with its image"
         );
     }
 

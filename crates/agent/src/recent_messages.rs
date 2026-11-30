@@ -1,7 +1,7 @@
 //! In-memory recent message history before observation.
 
 use chrono::{DateTime, Utc};
-use residuum_inference::Message;
+use residuum_inference::{ImageData, Message};
 
 use crate::prefix_watch::PrefixWatch;
 use crate::turn::ModelRequest;
@@ -19,6 +19,19 @@ pub struct RecentMessages {
     /// When each entry of `messages` (same index) entered the buffer.
     recorded_at: Vec<DateTime<Utc>>,
     prefix_watch: PrefixWatch,
+}
+
+/// The text that stands in for an image once it has been seen: its media type
+/// and approximate size, as the model and the reader of the history would
+/// otherwise have no trace of it.
+fn image_note(image: &ImageData) -> String {
+    let bytes = image.data.len() / 4 * 3;
+    let size = if bytes >= 1_000_000 {
+        format!("{}.{} MB", bytes / 1_000_000, bytes % 1_000_000 / 100_000)
+    } else {
+        format!("{} KB", bytes.div_ceil(1_000).max(1))
+    };
+    format!("[Image: {}, {size}]", image.request_media_type())
 }
 
 impl Default for RecentMessages {
@@ -73,6 +86,34 @@ impl RecentMessages {
             recorded_at: self.recorded_at.get(start..).unwrap_or_default().to_vec(),
             prefix_watch: PrefixWatch::default(),
         }
+    }
+
+    /// Replace every image in the history with a one-line text note naming
+    /// its type and size, so the base64 is no longer sent with each request or
+    /// kept in the buffer. Returns how many images were replaced.
+    ///
+    /// Only meant for images the model has already been sent. The change
+    /// rewrites history on purpose, so the next request's difference is
+    /// expected rather than logged as a cache break.
+    pub(crate) fn shed_images(&mut self) -> usize {
+        let mut shed = 0;
+        for message in &mut self.messages {
+            if message.images.is_empty() {
+                continue;
+            }
+            let notes: Vec<String> = message.images.drain(..).map(|i| image_note(&i)).collect();
+            shed += notes.len();
+            for note in notes {
+                if !message.content.is_empty() {
+                    message.content.push('\n');
+                }
+                message.content.push_str(&note);
+            }
+        }
+        if shed > 0 {
+            self.prefix_watch.history_rewritten();
+        }
+        shed
     }
 
     /// Get the current message count.
@@ -506,6 +547,56 @@ mod tests {
             watched_causes(&mut recent).is_empty(),
             "appending after the rotation keeps the prefix"
         );
+    }
+
+    fn png(base64_chars: usize) -> ImageData {
+        ImageData {
+            media_type: "image/png".to_string(),
+            data: "A".repeat(base64_chars),
+        }
+    }
+
+    #[test]
+    fn shedding_swaps_each_image_for_a_note_with_its_type_and_size() {
+        let mut recent = RecentMessages::new();
+        recent.push(Message::user_with_images(
+            "look at this",
+            vec![png(400_000), png(4_000_000)],
+        ));
+        recent.push(Message::tool_with_images("read", "call-1", vec![png(8)]));
+        recent.push(Message::user("no picture here"));
+
+        assert_eq!(recent.shed_images(), 3);
+
+        let messages = recent.messages();
+        assert!(messages.iter().all(|m| m.images.is_empty()));
+        assert_eq!(
+            messages[0].content,
+            "look at this\n[Image: image/png, 300 KB]\n[Image: image/png, 3.0 MB]"
+        );
+        assert_eq!(messages[1].content, "read\n[Image: image/png, 1 KB]");
+        assert_eq!(messages[2].content, "no picture here");
+        assert_eq!(recent.shed_images(), 0, "nothing is left to shed");
+    }
+
+    #[test]
+    fn an_image_with_no_caption_becomes_just_the_note() {
+        let mut recent = RecentMessages::new();
+        recent.push(Message::user_with_images("", vec![png(40)]));
+        recent.shed_images();
+        assert_eq!(recent.messages()[0].content, "[Image: image/png, 1 KB]");
+    }
+
+    #[test]
+    fn shedding_images_makes_the_next_request_s_change_expected() {
+        use crate::prefix_watch::Cause;
+
+        let mut recent = RecentMessages::new();
+        recent.push(Message::user_with_images("look", vec![png(40)]));
+        assert!(watched_causes(&mut recent).is_empty(), "the first request");
+
+        recent.shed_images();
+        assert_eq!(watched_causes(&mut recent), vec![Cause::HistoryRewritten]);
     }
 
     #[test]

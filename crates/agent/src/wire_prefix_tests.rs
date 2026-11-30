@@ -156,10 +156,12 @@ fn web_origin() -> MessageOrigin {
     }
 }
 
+const PICTURE_DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
 fn picture() -> ImageData {
     ImageData {
         media_type: "image/png".to_string(),
-        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".to_string(),
+        data: PICTURE_DATA.to_string(),
     }
 }
 
@@ -269,7 +271,13 @@ async fn converse(wire: &Wire) -> Vec<String> {
 /// Assert each body repeats the previous body's top-level fields byte for
 /// byte, apart from `messages`, repeats its messages byte for byte, and
 /// appends at least one message.
+///
+/// The one exception is the picture: the turn after the one that sent it
+/// finds it replaced in history by a note of its type and size, so the
+/// messages from the picture's on may differ once. Exactly one pair of
+/// requests must show that.
 fn assert_each_request_extends_the_last(wire: &Wire, bodies: &[String]) {
+    let mut replaced = 0;
     for (call, pair) in bodies.windows(2).enumerate() {
         let [earlier, later] = pair else {
             unreachable!("windows(2) yields pairs");
@@ -300,7 +308,28 @@ fn assert_each_request_extends_the_last(wire: &Wire, bodies: &[String]) {
             wire.name,
             earlier.messages.len()
         );
-        for (index, (sent, resent)) in earlier.messages.iter().zip(&later.messages).enumerate() {
+        let sent_picture = earlier
+            .messages
+            .iter()
+            .position(|m| m.get().contains(PICTURE_DATA));
+        let resent_picture = later
+            .messages
+            .iter()
+            .any(|m| m.get().contains(PICTURE_DATA));
+        let unchanged = match sent_picture {
+            Some(index) if !resent_picture => {
+                replaced += 1;
+                index
+            }
+            _ => earlier.messages.len(),
+        };
+        for (index, (sent, resent)) in earlier
+            .messages
+            .iter()
+            .zip(&later.messages)
+            .enumerate()
+            .take(unchanged)
+        {
             assert_eq!(
                 sent.get(),
                 resent.get(),
@@ -309,6 +338,11 @@ fn assert_each_request_extends_the_last(wire: &Wire, bodies: &[String]) {
             );
         }
     }
+    assert_eq!(
+        replaced, 1,
+        "{}: the picture is sent in its own turn and replaced by a note once, after it",
+        wire.name
+    );
 }
 
 /// Assert the conversation logged no cache break at `info` or `warn`: it only
@@ -439,11 +473,13 @@ async fn anthropic_requests_extend_each_other_across_turns_and_a_restart() {
     assert_no_cache_break_warnings(&log);
     let after_restart = bodies.last().unwrap();
     for (sent, what) in [
-        ("\"type\":\"image\"", "the picture"),
+        (
+            "[Image: image/png, 1 KB]",
+            "the note standing in for the picture",
+        ),
         ("\"type\":\"tool_result\"", "the tool result"),
         (MID_TURN_TEXT, "the mid-turn message"),
         (BETWEEN_TURNS_TEXT, "the message between turns"),
-        ("\"signature\":\"sig-1\"", "the tool call's reasoning"),
         (
             "\"signature\":\"sig-3\"",
             "the second turn's reasoning, bound before the restart",
@@ -468,7 +504,10 @@ async fn openai_compatible_requests_extend_each_other_across_turns_and_a_restart
     assert_no_cache_break_warnings(&log);
     let after_restart = bodies.last().unwrap();
     for (sent, what) in [
-        ("\"image_url\"", "the picture"),
+        (
+            "[Image: image/png, 1 KB]",
+            "the note standing in for the picture",
+        ),
         ("\"tool_call_id\":\"call_1\"", "the tool result"),
         (MID_TURN_TEXT, "the mid-turn message"),
         (BETWEEN_TURNS_TEXT, "the message between turns"),

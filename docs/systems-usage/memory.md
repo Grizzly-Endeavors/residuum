@@ -147,6 +147,10 @@ The agent's Memory settings in the web UI hold the observer and reflector thresh
 - `memory/recent_messages.json` persists unobserved messages across restarts (no watermark system)
 - Last-run timestamps for the observer are in-memory only; they reset on restart
 
+## Images in the Buffer
+
+An image in a message (an upload, a chat interface's attachment, or a `read_file` result) is sent to the model in the turn that brings it in. When that turn ends without failing, every image in the main conversation's history is replaced, in the message that held it, by a line of text: `[Image: image/png, 245 KB]`, the media type and the approximate size of the file. Later requests carry the line instead of the base64, and `memory/recent_messages.json` is written with the line, so a restart or the web history shows the note, not the picture. A turn that fails keeps its images, so running it again sends them. The line stays in the message for good; switching to a model that takes images does not bring the picture back, and the agent can look at the file again with `read_file` when it is still in the workspace. Replacing the images rewrites a part of the history already sent, so the next request after an image turn misses the provider's prompt cache and leaves out the reasoning written before it for providers that bind reasoning to the messages ahead of it (see [Config](config.md#model-calls-thinking-timeouts-and-streaming)); the prefix watch treats it as an expected rewrite. A `debug` log line counts the images replaced. Messages already in `recent_messages.json` with an image stay as written until the first turn after a restart, which replaces them in memory, and until the observer clears them from the file. Session turns (pulses, scheduled actions, sub-agents) keep their images in their own transcripts.
+
 ## Context Assembly
 
 Knowledge and memory appear in the agent's context, after `team/USER.md`, as:
