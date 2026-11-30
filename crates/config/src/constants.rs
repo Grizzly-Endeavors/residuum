@@ -68,6 +68,10 @@ pub const DEFAULT_OBSERVER_COOLDOWN_SECS: u64 = 120;
 /// Default force-observe token threshold (bypasses cooldown).
 pub const DEFAULT_OBSERVER_FORCE_THRESHOLD: usize = 60_000;
 
+/// Default number of consecutive automatic observer failures that raises a
+/// failure alarm to the owner and the agent.
+pub const DEFAULT_OBSERVER_FAILURE_ALERT_AFTER: u32 = 3;
+
 /// Default subconscious mid-turn evaluation cadence (every N tool iterations).
 pub const DEFAULT_SUBCONSCIOUS_EVERY_N_ITERATIONS: usize = 3;
 

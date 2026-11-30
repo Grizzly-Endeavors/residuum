@@ -872,6 +872,7 @@ async fn reload_memory_thresholds(rt: &mut AgentRuntime, new_cfg: &Config) {
         threshold_tokens: new_cfg.memory.observer_threshold_tokens,
         cooldown_secs: new_cfg.memory.observer_cooldown_secs,
         force_threshold_tokens: new_cfg.memory.observer_force_threshold_tokens,
+        failure_alert_after: new_cfg.memory.observer_failure_alert_after,
         tz: new_cfg.timezone,
         role_overrides: new_cfg.role_overrides.get("observer").cloned(),
     });

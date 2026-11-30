@@ -134,6 +134,7 @@ pub(crate) async fn execute_observation(
     let tracker = mem.observer.automatic_failure_tracker();
     if tracker.gate() == RetryGate::Skip {
         tracing::debug!("observer is backing off after a recent failure, skipping this attempt");
+        raise_failure_alarm_if_due(mem, &recent, None).await;
         return false;
     }
 
@@ -141,6 +142,7 @@ pub(crate) async fn execute_observation(
     for notice in &pass.reflector_notices {
         publish_reflector_notice(&mem.publisher, *notice).await;
     }
+    let unobserved = recent.get(pass.observed..).unwrap_or_default();
     match pass.stopped {
         None => {
             if tracker.record_success() == NoticeAction::Recovered {
@@ -164,6 +166,7 @@ pub(crate) async fn execute_observation(
                 )
                 .await;
             }
+            raise_failure_alarm_if_due(mem, unobserved, Some(format!("{e:#}"))).await;
         }
         Some(StopReason::Merge(e)) => {
             tracing::warn!(error = %e, observed = pass.observed, "failed to merge observation");
@@ -176,9 +179,57 @@ pub(crate) async fn execute_observation(
                 )
                 .await;
             }
+            raise_failure_alarm_if_due(mem, unobserved, Some(format!("{e:#}"))).await;
         }
     }
     pass.observed > 0
+}
+
+/// Alarm the owner and the agent that the observer keeps failing, once per
+/// failure streak, when [`Observer::claim_failure_alarm`] says it is due: the
+/// first failure notice is easy to miss, and a buffer that keeps growing
+/// unobserved eventually outgrows the main model's context window.
+async fn raise_failure_alarm_if_due(
+    mem: &MemorySubsystems,
+    unobserved: &[RecentMessage],
+    cause: Option<String>,
+) {
+    let Some(alarm) = mem.observer.claim_failure_alarm(unobserved) else {
+        return;
+    };
+    tracing::error!(
+        consecutive_failures = alarm.consecutive_failures,
+        buffer_tokens = alarm.buffer_tokens,
+        force_threshold_tokens = alarm.force_threshold_tokens,
+        "observer keeps failing and the conversation is not being summarized"
+    );
+    publish_error(
+        &mem.publisher,
+        format!(
+            "Memory is falling behind: summarizing the conversation has failed {} times in a \
+             row, and about {} tokens of it are still waiting. The conversation keeps growing \
+             until this is fixed, and can eventually stop the agent from answering. Check the \
+             memory model in Settings, or send /observe to try again.",
+            alarm.consecutive_failures, alarm.buffer_tokens
+        ),
+        cause,
+    )
+    .await;
+    let event = residuum_bus::MessageEvent::from_background(format!(
+        "[Memory Alert] The observer, which summarizes older conversation into memory, has \
+         failed {} times in a row. About {} tokens of this conversation are waiting to be \
+         summarized (it is forced at {}). Until it recovers your context keeps growing and can \
+         eventually exceed the model's limit. The owner has been alerted; mention it to them \
+         if they are around.",
+        alarm.consecutive_failures, alarm.buffer_tokens, alarm.force_threshold_tokens
+    ));
+    if let Err(e) = mem
+        .publisher
+        .publish(residuum_bus::topics::UserMessage, event)
+        .await
+    {
+        tracing::warn!(error = %e, "failed to tell main about the observer failure alarm");
+    }
 }
 
 /// Why a chunked pass over the buffer ended before its last chunk.
@@ -620,6 +671,75 @@ mod tests {
         assert!(
             notices.drain().is_empty(),
             "must not renotify while backing off from the same failure streak"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_observer_failures_alarm_the_owner_and_the_agent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        tokio::fs::create_dir_all(layout.memory_dir())
+            .await
+            .unwrap();
+        append_recent_messages(
+            &layout.recent_messages_json(),
+            &[residuum_inference::Message::user("hello")],
+            Visibility::User,
+            TEST_TZ,
+            None,
+        )
+        .await
+        .unwrap();
+        let observer = Observer::new(
+            Box::new(residuum_inference::NullProvider),
+            residuum_memory::observer::ObserverConfig {
+                failure_alert_after: 2,
+                ..residuum_memory::observer::ObserverConfig::default()
+            },
+        );
+        let handle = spawn_broker();
+        let mut errors = subscribe_errors(&handle).await;
+        let mut to_main: residuum_bus::Subscriber<residuum_bus::MessageEvent> =
+            handle.subscribe(topics::UserMessage).await.unwrap();
+        let mem = MemorySubsystems {
+            observer: Arc::new(observer),
+            merge_writer: merge_writer(&layout),
+            layout: layout.clone(),
+            tz: TEST_TZ,
+            publisher: handle.publisher(),
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let tracker = mem.observer.automatic_failure_tracker();
+
+        execute_observation(&mem, &shutdown).await;
+        bus_barrier(&handle).await;
+        assert!(errors.drain().is_empty(), "one failure is not an alarm yet");
+
+        tracker.clear_backoff_wait();
+        execute_observation(&mem, &shutdown).await;
+        let error = next_event("the failure alarm", &mut errors).await;
+        assert!(
+            error.message.contains("2 times in a row"),
+            "got: {}",
+            error.message
+        );
+        assert!(
+            error.details.is_some_and(|d| d.contains("null provider")),
+            "the cause rides in details"
+        );
+        let told = next_event("the message to main", &mut to_main).await;
+        assert!(
+            told.content.contains("[Memory Alert]"),
+            "got: {}",
+            told.content
+        );
+
+        tracker.clear_backoff_wait();
+        execute_observation(&mem, &shutdown).await;
+        bus_barrier(&handle).await;
+        assert!(
+            errors.drain().is_empty(),
+            "the same failure streak must not alarm again"
         );
     }
 

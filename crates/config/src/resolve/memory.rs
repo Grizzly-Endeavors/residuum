@@ -19,6 +19,18 @@ pub(super) fn resolve_memory_config(section: Option<&MemoryConfigFile>) -> Memor
         if let Some(v) = s.observer_force_threshold_tokens {
             mem.observer_force_threshold_tokens = v;
         }
+        if let Some(v) = s.observer_failure_alert_after {
+            if v == 0 {
+                tracing::warn!(
+                    section = "memory",
+                    value = v,
+                    default = mem.observer_failure_alert_after,
+                    "observer_failure_alert_after must be at least 1; using default"
+                );
+            } else {
+                mem.observer_failure_alert_after = v;
+            }
+        }
     }
     mem.search = resolve_search_config(section.and_then(|m| m.search.as_ref()));
     mem

@@ -107,6 +107,7 @@ export interface ConfigFields {
   reflector_threshold_tokens: string;
   observer_cooldown_secs: string;
   observer_force_threshold_tokens: string;
+  observer_failure_alert_after: string;
   // memory search
   search_vector_weight: string;
   search_text_weight: string;
@@ -218,6 +219,7 @@ export function defaultConfigFields(): ConfigFields {
     reflector_threshold_tokens: "",
     observer_cooldown_secs: "",
     observer_force_threshold_tokens: "",
+    observer_failure_alert_after: "",
     search_vector_weight: "",
     search_text_weight: "",
     search_min_score: "",
@@ -414,6 +416,7 @@ export function parseConfigToml(raw: string, hubRaw = ""): ConfigFields {
     fields.reflector_threshold_tokens = str(mem.reflector_threshold_tokens);
     fields.observer_cooldown_secs = str(mem.observer_cooldown_secs);
     fields.observer_force_threshold_tokens = str(mem.observer_force_threshold_tokens);
+    fields.observer_failure_alert_after = str(mem.observer_failure_alert_after);
     const search = mem.search as Record<string, unknown> | undefined;
     if (search) {
       fields.search_vector_weight = str(search.vector_weight);
@@ -946,6 +949,11 @@ export const CONFIG_FIELD_MAP: readonly FieldSpec[] = [
   {
     key: "observer_force_threshold_tokens",
     path: ["memory", "observer_force_threshold_tokens"],
+    kind: "number",
+  },
+  {
+    key: "observer_failure_alert_after",
+    path: ["memory", "observer_failure_alert_after"],
     kind: "number",
   },
   { key: "search_vector_weight", path: ["memory", "search", "vector_weight"], kind: "number" },

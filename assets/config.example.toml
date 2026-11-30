@@ -39,6 +39,7 @@ observer_threshold_tokens = 30000       # soft threshold: starts cooldown timer
 reflector_threshold_tokens = 22000      # measured on the observation log as the main prompt displays it
 observer_cooldown_secs = 120            # seconds to wait after soft threshold before observing
 observer_force_threshold_tokens = 60000 # hard threshold: observe immediately, bypass cooldown
+observer_failure_alert_after = 3        # consecutive observer failures before the owner and the agent are alerted
 
 # Hybrid search tuning (BM25 + vector merge).
 # [memory.search]

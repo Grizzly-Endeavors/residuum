@@ -20,8 +20,8 @@ pub use parse::ObserverTruncated;
 use parse::parse_observer_response;
 use prompt::{EXTRACTION_CONTENT_PROMPT, build_extraction_prompt, observer_response_schema};
 use residuum_config::{
-    DEFAULT_OBSERVER_COOLDOWN_SECS, DEFAULT_OBSERVER_FORCE_THRESHOLD, DEFAULT_OBSERVER_THRESHOLD,
-    WorkspaceLayout,
+    DEFAULT_OBSERVER_COOLDOWN_SECS, DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
+    DEFAULT_OBSERVER_FORCE_THRESHOLD, DEFAULT_OBSERVER_THRESHOLD, WorkspaceLayout,
 };
 use residuum_inference::{
     CompletionOptions, InferenceProvider, ResponseFormat, UsageComponent, UsageRecorder,
@@ -75,6 +75,8 @@ pub struct ObserverConfig {
     pub cooldown_secs: u64,
     /// Token threshold that forces immediate observation (bypasses cooldown).
     pub force_threshold_tokens: usize,
+    /// Consecutive automatic failures after which [`Observer::claim_failure_alarm`] fires.
+    pub failure_alert_after: u32,
     /// Timezone used for timestamps in observations.
     pub tz: Tz,
     /// Per-role overrides for temperature and thinking.
@@ -87,6 +89,7 @@ impl Default for ObserverConfig {
             threshold_tokens: DEFAULT_OBSERVER_THRESHOLD,
             cooldown_secs: DEFAULT_OBSERVER_COOLDOWN_SECS,
             force_threshold_tokens: DEFAULT_OBSERVER_FORCE_THRESHOLD,
+            failure_alert_after: DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
             tz: chrono_tz::UTC,
             role_overrides: None,
         }
@@ -144,6 +147,7 @@ impl Observer {
                     threshold_tokens: usize::MAX,
                     cooldown_secs: u64::MAX,
                     force_threshold_tokens: usize::MAX,
+                    failure_alert_after: DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
                     tz,
                     role_overrides: None,
                 },
@@ -248,6 +252,39 @@ impl Observer {
         } else {
             ObserveAction::None
         }
+    }
+
+    /// Claim the one failure alarm of the current automatic failure streak,
+    /// if one is due: either `failure_alert_after` failures in a row, or
+    /// `recent_messages` past the force threshold while the retry backoff is
+    /// holding observation off (the buffer is outgrowing what the observer is
+    /// willing to process). `None` when nothing is due or the streak already
+    /// alarmed.
+    #[must_use]
+    pub fn claim_failure_alarm(&self, recent_messages: &[RecentMessage]) -> Option<FailureAlarm> {
+        let tracker = &self.automatic_failure;
+        let failures = tracker.consecutive_failures();
+        let (alert_after, force_threshold) = {
+            let inner = self.read_inner();
+            (
+                inner.config.failure_alert_after,
+                inner.config.force_threshold_tokens,
+            )
+        };
+        let buffer_tokens = estimate_recent_tokens(recent_messages);
+        let backing_off = tracker.gate() == residuum_core::util::RetryGate::Skip;
+        let due = failure_alarm_due(
+            failures,
+            alert_after,
+            buffer_tokens,
+            force_threshold,
+            backing_off,
+        );
+        tracker.claim_alarm(due).then_some(FailureAlarm {
+            consecutive_failures: failures,
+            buffer_tokens,
+            force_threshold_tokens: force_threshold,
+        })
     }
 
     /// Extract observations and a narrative from recent messages.
@@ -396,6 +433,32 @@ impl Observer {
             error: None,
         }
     }
+}
+
+/// The state of an observer failure streak when it raised its alarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureAlarm {
+    /// Automatic observer failures in a row.
+    pub consecutive_failures: u32,
+    /// Estimated tokens waiting unobserved in the recent-messages buffer.
+    pub buffer_tokens: usize,
+    /// The force threshold the buffer is measured against.
+    pub force_threshold_tokens: usize,
+}
+
+/// Whether a failing observer has failed enough to raise its alarm:
+/// `failures` has reached `alert_after`, or the unobserved buffer is past the
+/// force threshold while the retry backoff keeps the observer from running.
+/// Never before the first failure.
+#[must_use]
+pub fn failure_alarm_due(
+    failures: u32,
+    alert_after: u32,
+    buffer_tokens: usize,
+    force_threshold: usize,
+    backing_off: bool,
+) -> bool {
+    failures > 0 && (failures >= alert_after || (backing_off && buffer_tokens >= force_threshold))
 }
 
 /// Extraction text below which [`Observer::extract_shrinking`] stops halving:
@@ -866,6 +929,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failure_alarm_is_due_after_n_failures_or_when_the_buffer_outgrows_the_backoff() {
+        // (failures, alert_after, buffer, force, backing_off, due)
+        let cases = [
+            (0, 3, 999, 100, true, false),
+            (1, 3, 50, 100, true, false),
+            (2, 3, 50, 100, true, false),
+            (3, 3, 50, 100, true, true),
+            (7, 3, 50, 100, false, true),
+            (1, 3, 100, 100, true, true),
+            (1, 3, 100, 100, false, false),
+            (1, 1, 0, 100, false, true),
+        ];
+        for (failures, after, buffer, force, backing_off, due) in cases {
+            assert_eq!(
+                failure_alarm_due(failures, after, buffer, force, backing_off),
+                due,
+                "failures={failures} after={after} buffer={buffer} force={force} backing_off={backing_off}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_observer_alarms_once_per_failure_streak() {
+        let observer = Observer::new(
+            Box::new(MockMemoryProvider::new(SAMPLE_RESPONSE)),
+            ObserverConfig {
+                failure_alert_after: 2,
+                ..ObserverConfig::default()
+            },
+        );
+        let tracker = observer.automatic_failure_tracker();
+        let messages = make_recent_messages(1);
+
+        tracker.record_failure();
+        assert_eq!(observer.claim_failure_alarm(&messages), None);
+        tracker.record_failure();
+        let alarm = observer.claim_failure_alarm(&messages).unwrap();
+        assert_eq!(alarm.consecutive_failures, 2);
+        assert_eq!(
+            observer.claim_failure_alarm(&messages),
+            None,
+            "the same streak does not alarm twice"
+        );
+
+        tracker.record_success();
+        tracker.record_failure();
+        tracker.record_failure();
+        assert!(
+            observer.claim_failure_alarm(&messages).is_some(),
+            "a later streak alarms again"
+        );
+    }
+
+    #[test]
+    fn a_buffer_past_the_force_threshold_alarms_on_the_first_failure() {
+        let observer = Observer::new(
+            Box::new(MockMemoryProvider::new(SAMPLE_RESPONSE)),
+            ObserverConfig {
+                force_threshold_tokens: 10,
+                ..ObserverConfig::default()
+            },
+        );
+        observer.automatic_failure_tracker().record_failure();
+
+        let alarm = observer
+            .claim_failure_alarm(&make_recent_messages(5))
+            .unwrap();
+        assert_eq!(alarm.consecutive_failures, 1);
+        assert!(alarm.buffer_tokens >= alarm.force_threshold_tokens);
+    }
+
     #[tokio::test]
     async fn extract_returns_observations_and_messages_without_persisting() {
         let dir = tempfile::tempdir().unwrap();
@@ -1051,6 +1186,7 @@ mod tests {
                 threshold_tokens: 1000,
                 cooldown_secs: 60,
                 force_threshold_tokens: 5000,
+                failure_alert_after: 3,
                 tz: chrono_tz::UTC,
                 role_overrides: None,
             },
@@ -1064,6 +1200,7 @@ mod tests {
             threshold_tokens: 2000,
             cooldown_secs: 120,
             force_threshold_tokens: 10000,
+            failure_alert_after: 3,
             tz: chrono_tz::US::Eastern,
             role_overrides: None,
         });

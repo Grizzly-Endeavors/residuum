@@ -71,9 +71,12 @@ pub(super) fn build_observer(
     Ok(Observer::new(
         observer_provider,
         ObserverConfig {
+            threshold_tokens: cfg.memory.observer_threshold_tokens,
+            cooldown_secs: cfg.memory.observer_cooldown_secs,
+            force_threshold_tokens: cfg.memory.observer_force_threshold_tokens,
+            failure_alert_after: cfg.memory.observer_failure_alert_after,
             tz,
             role_overrides: cfg.role_overrides.get("observer").cloned(),
-            ..ObserverConfig::default()
         },
     ))
 }

@@ -374,6 +374,8 @@ pub(super) struct MemoryConfigFile {
     pub(super) observer_cooldown_secs: Option<u64>,
     /// Token threshold that forces immediate observation (bypasses cooldown).
     pub(super) observer_force_threshold_tokens: Option<usize>,
+    /// Consecutive automatic observer failures after which the owner and the agent are alerted.
+    pub(super) observer_failure_alert_after: Option<u32>,
     /// Hybrid search tuning parameters.
     pub(super) search: Option<SearchConfigFile>,
 }

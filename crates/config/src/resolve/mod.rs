@@ -340,8 +340,9 @@ mod tests {
 
     use super::super::constants::{
         DEFAULT_DISCORD_CONTEXT_MESSAGES, DEFAULT_OBSERVER_COOLDOWN_SECS,
-        DEFAULT_OBSERVER_FORCE_THRESHOLD, DEFAULT_OBSERVER_THRESHOLD, DEFAULT_REFLECTOR_THRESHOLD,
-        DEFAULT_TEAMS_CONTEXT_MESSAGES, DEFAULT_TEAMS_PORT, DEFAULT_TELEGRAM_CONTEXT_MESSAGES,
+        DEFAULT_OBSERVER_FAILURE_ALERT_AFTER, DEFAULT_OBSERVER_FORCE_THRESHOLD,
+        DEFAULT_OBSERVER_THRESHOLD, DEFAULT_REFLECTOR_THRESHOLD, DEFAULT_TEAMS_CONTEXT_MESSAGES,
+        DEFAULT_TEAMS_PORT, DEFAULT_TELEGRAM_CONTEXT_MESSAGES,
     };
     use super::super::deserialize::{SearchConfigFile, ToolsConfigFile};
     use super::super::types::A2aVisibility;
@@ -895,6 +896,23 @@ observer_force_threshold_tokens = 50000
         assert_eq!(
             cfg.memory.observer_force_threshold_tokens, 50000,
             "force threshold should be custom"
+        );
+    }
+
+    #[test]
+    fn observer_failure_alert_defaults_to_three_and_rejects_zero() {
+        let main = "[models]\nmain = \"anthropic/claude-sonnet-4-6\"\n";
+        let default_cfg = resolve_test("", main).unwrap();
+        assert_eq!(default_cfg.memory.observer_failure_alert_after, 3);
+
+        let custom_cfg =
+            resolve_test("[memory]\nobserver_failure_alert_after = 5\n", main).unwrap();
+        assert_eq!(custom_cfg.memory.observer_failure_alert_after, 5);
+
+        let zero_cfg = resolve_test("[memory]\nobserver_failure_alert_after = 0\n", main).unwrap();
+        assert_eq!(
+            zero_cfg.memory.observer_failure_alert_after, DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
+            "zero would alert on no failure at all, so it falls back to the default"
         );
     }
 

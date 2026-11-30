@@ -40,6 +40,8 @@ The main agent's automatic and forced (`/observe`) observations split the unobse
 
 When the observer model's answer comes back empty or cut off in the middle of its JSON (the model ran out of output room), the observer halves that request and retries each half, repeatedly, until the answers parse. Halving stops at a single message or at about 500 estimated tokens of extraction text, and a request still cut off at that size counts as a failure. The halves are saved in order as separate episodes, and a failure partway through keeps the halves already saved. Main-agent observation and session-run staging both do this; other failures are not retried smaller.
 
+The automatic observer backs off after a failure (one minute, doubling up to an hour) and tells the user once when a failure streak starts and once when it clears. After `observer_failure_alert_after` failures in a row (default 3), or as soon as the unobserved buffer is past the force threshold while the observer is backing off, it also raises an alarm to the owner and to the agent, once per streak (see [Notifications](notifications.md#error-and-degradation-notices)).
+
 The thresholds compare an estimate of the unobserved messages' size, at about four characters per token. The estimate counts each message's text as the agent reads it, including its `[From: …]` sender line, its status line (see [Status Lines](#status-lines)), its reasoning text and its tool call metadata, and it counts each image as a fixed 1,600 tokens (stored images don't record their dimensions, so the provider's width-by-height estimate isn't available).
 
 **What it produces per episode (under `memory/episodes/YYYY-MM/DD/`):**

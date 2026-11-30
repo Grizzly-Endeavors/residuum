@@ -90,6 +90,15 @@
     />
     <ConfigNumber
       {scope}
+      field="observer_failure_alert_after"
+      label="Warn after failed summaries"
+      unit="in a row"
+      fallback={3}
+      min={1}
+      hint="After this many failed attempts, you and {agent} are told that summarizing has stopped working."
+    />
+    <ConfigNumber
+      {scope}
       field="reflector_threshold_tokens"
       label="Condense memories at"
       unit="tokens"

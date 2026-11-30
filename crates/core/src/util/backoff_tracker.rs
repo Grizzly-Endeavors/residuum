@@ -40,6 +40,8 @@ pub enum NoticeAction {
 struct State {
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
+    /// Whether this streak has already raised its alarm.
+    alarmed: bool,
 }
 
 /// Thread-safe failure/backoff tracker. Cheap enough to check on every
@@ -61,7 +63,28 @@ impl BackoffTracker {
             state: Mutex::new(State {
                 consecutive_failures: 0,
                 backoff_until: None,
+                alarmed: false,
             }),
+        }
+    }
+
+    /// Failures in a row so far in the current streak; 0 when the last
+    /// attempt succeeded.
+    #[must_use]
+    pub fn consecutive_failures(&self) -> u32 {
+        self.lock().consecutive_failures
+    }
+
+    /// Claim the one alarm a failure streak gets: `true` when `due` and this
+    /// streak has not alarmed yet. A success clears the claim, so the next
+    /// streak can alarm again.
+    pub fn claim_alarm(&self, due: bool) -> bool {
+        let mut state = self.lock();
+        if due && state.consecutive_failures > 0 && !state.alarmed {
+            state.alarmed = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -99,6 +122,7 @@ impl BackoffTracker {
         let was_failing = state.consecutive_failures > 0;
         state.consecutive_failures = 0;
         state.backoff_until = None;
+        state.alarmed = false;
         if was_failing {
             NoticeAction::Recovered
         } else {
@@ -201,6 +225,38 @@ mod tests {
             second_deadline > first_deadline,
             "second consecutive failure should push the deadline further out"
         );
+    }
+
+    #[test]
+    fn counts_consecutive_failures_until_a_success() {
+        let tracker = BackoffTracker::new();
+        assert_eq!(tracker.consecutive_failures(), 0);
+        tracker.record_failure();
+        tracker.record_failure();
+        assert_eq!(tracker.consecutive_failures(), 2);
+        tracker.record_success();
+        assert_eq!(tracker.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn a_streak_gets_one_alarm_and_a_success_rearms_it() {
+        let tracker = BackoffTracker::new();
+        assert!(
+            !tracker.claim_alarm(true),
+            "no failures, so nothing to alarm about"
+        );
+
+        tracker.record_failure();
+        assert!(!tracker.claim_alarm(false), "not due yet");
+        assert!(tracker.claim_alarm(true));
+        assert!(!tracker.claim_alarm(true), "one alarm per streak");
+
+        tracker.record_failure();
+        assert!(!tracker.claim_alarm(true), "still the same streak");
+
+        tracker.record_success();
+        tracker.record_failure();
+        assert!(tracker.claim_alarm(true), "a new streak can alarm again");
     }
 
     #[test]
