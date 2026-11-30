@@ -51,10 +51,6 @@ impl BoundedLog {
         }
     }
 
-    #[expect(
-        clippy::must_use_candidate,
-        reason = "push returns LogLine for convenience but is primarily called for side-effects"
-    )]
     pub fn push(&self, stream: LogStream, text: String) -> LogLine {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let at = chrono::Utc::now().to_rfc3339();

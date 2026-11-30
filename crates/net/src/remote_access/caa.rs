@@ -33,7 +33,12 @@ pub(crate) enum CaaWaitError {
     Lookup(anyhow::Error),
 }
 
-fn build_resolver(settings: &CaaSettings) -> anyhow::Result<TokioResolver> {
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn build_resolver(
+    settings: &CaaSettings,
+    query_timeout: Duration,
+) -> anyhow::Result<TokioResolver> {
     let mut connections = vec![ConnectionConfig::udp(), ConnectionConfig::tcp()];
     for connection in &mut connections {
         connection.port = settings.resolver.port();
@@ -48,7 +53,7 @@ fn build_resolver(settings: &CaaSettings) -> anyhow::Result<TokioResolver> {
     options.cache_size = 0;
     options.ndots = 0;
     options.use_hosts_file = ResolveHosts::Never;
-    options.timeout = Duration::from_secs(4);
+    options.timeout = query_timeout;
     options.attempts = 2;
     options.try_tcp_on_error = true;
     builder.build().context("failed to build the CAA resolver")
@@ -95,7 +100,12 @@ pub(crate) async fn caa_allows_account(
     name: &str,
     account_uri: &str,
 ) -> anyhow::Result<bool> {
-    lookup_allows(&build_resolver(settings)?, name, account_uri).await
+    lookup_allows(
+        &build_resolver(settings, DEFAULT_QUERY_TIMEOUT)?,
+        name,
+        account_uri,
+    )
+    .await
 }
 
 pub(crate) async fn wait_for_caa(
@@ -105,7 +115,8 @@ pub(crate) async fn wait_for_caa(
     timeout: Duration,
     poll: Duration,
 ) -> Result<(), CaaWaitError> {
-    let resolver = build_resolver(settings).map_err(CaaWaitError::Lookup)?;
+    let query_timeout = DEFAULT_QUERY_TIMEOUT.min(timeout.max(Duration::from_millis(1)));
+    let resolver = build_resolver(settings, query_timeout).map_err(CaaWaitError::Lookup)?;
     let deadline = Instant::now() + timeout;
     let mut missing: Vec<String> = names.to_vec();
     let mut warned = false;
@@ -322,8 +333,8 @@ mod tests {
             &settings,
             &["x.lab.test".to_owned()],
             ACCOUNT,
-            Duration::from_millis(300),
-            Duration::from_millis(100),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
         )
         .await
         .unwrap_err();

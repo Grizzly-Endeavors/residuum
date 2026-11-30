@@ -39,14 +39,6 @@ residuum-config = { workspace = true, features = ["test-support"] }
 residuum-bus = { workspace = true, features = ["test-support"] }
 residuum-inference = { workspace = true, features = ["test-support"] }
 base64 = { workspace = true }
-ctor = { workspace = true }
 image = { workspace = true }
-rustls = { workspace = true }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
-
-[package.metadata.cargo-shear]
-# crates/core/src/testing/crypto.rs, which lib.rs includes by #[path], uses ctor and
-# rustls. cargo-shear reads a source file only for the package whose src/ directory
-# holds it, so it never sees the use here.
-ignored = ["ctor", "rustls"]

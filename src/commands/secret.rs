@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use residuum::checkpoints::CheckpointEngine;
-use residuum::util::FatalError;
+use residuum_checkpoints::CheckpointEngine;
+use residuum_core::util::FatalError;
 
 #[derive(clap::Subcommand)]
 pub(super) enum SecretCommand {
@@ -11,14 +11,14 @@ pub(super) enum SecretCommand {
 }
 
 pub(super) async fn run_secret_command(command: &SecretCommand) -> Result<(), FatalError> {
-    run_secret_command_at(residuum::config::default_hub_dir()?, command).await
+    run_secret_command_at(residuum_config::default_hub_dir()?, command).await
 }
 
 async fn run_secret_command_at(
     config_dir: PathBuf,
     command: &SecretCommand,
 ) -> Result<(), FatalError> {
-    use residuum::config::SecretStore;
+    use residuum_config::SecretStore;
 
     let checkpoints = CheckpointEngine::open_for_cli(&config_dir);
 
@@ -105,7 +105,7 @@ mod tests {
 
         let engine = CheckpointEngine::open_for_cli(dir.path()).unwrap();
         let page = engine
-            .list_checkpoints(residuum::checkpoints::RepoKind::Hub, None, None, None, None)
+            .list_checkpoints(residuum_checkpoints::RepoKind::Hub, None, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -117,7 +117,7 @@ mod tests {
         assert!(
             page.items
                 .iter()
-                .all(|c| c.trigger == residuum::checkpoints::CheckpointTrigger::PreConfigWrite)
+                .all(|c| c.trigger == residuum_checkpoints::CheckpointTrigger::PreConfigWrite)
         );
     }
 

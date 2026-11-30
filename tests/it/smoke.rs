@@ -5,11 +5,6 @@
 //!
 //! covers: residuum
 
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::Duration;

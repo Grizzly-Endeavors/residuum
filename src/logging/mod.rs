@@ -2,8 +2,8 @@ pub mod format;
 
 use std::sync::OnceLock;
 
-use crate::config::LogLevel;
-use crate::hub::FilterReload;
+use residuum_config::LogLevel;
+use residuum_hub::FilterReload;
 
 static FILTER_HANDLE: OnceLock<Box<dyn FilterReload>> = OnceLock::new();
 
@@ -60,12 +60,12 @@ pub fn init_daemon_tracing(foreground: bool, log_level: LogLevel) {
         eprintln!("warning: filter reload handle was already initialized");
     }
 
-    let log_dir = crate::config::default_hub_dir().map_or_else(
+    let log_dir = residuum_config::default_hub_dir().map_or_else(
         |_| {
             eprintln!("warning: could not determine log directory; logs will be written to ./logs");
             std::path::PathBuf::from("logs")
         },
-        |dir| crate::config::HubPaths::new(dir).logs_dir(),
+        |dir| residuum_config::HubPaths::new(dir).logs_dir(),
     );
 
     let log_prefix = "serve";
@@ -106,9 +106,10 @@ pub fn init_daemon_tracing(foreground: bool, log_level: LogLevel) {
         .with_target(false)
         .with_writer(std::io::stderr);
 
-    let (span_buffer_layer, span_buffer_handle) = crate::util::telemetry::SpanBufferLayer::new(
-        &crate::util::telemetry::SpanBufferConfig::default(),
-    );
+    let (span_buffer_layer, span_buffer_handle) =
+        residuum_core::util::telemetry::SpanBufferLayer::new(
+            &residuum_core::util::telemetry::SpanBufferConfig::default(),
+        );
 
     tracing_subscriber::registry()
         .with(reload_filter)
@@ -117,7 +118,7 @@ pub fn init_daemon_tracing(foreground: bool, log_level: LogLevel) {
         .with(span_buffer_layer)
         .init();
 
-    if crate::util::telemetry::set_global_span_buffer(span_buffer_handle).is_err() {
+    if residuum_core::util::telemetry::set_global_span_buffer(span_buffer_handle).is_err() {
         tracing::warn!("span buffer handle was already initialized");
     }
 
@@ -154,7 +155,7 @@ mod tests {
     use tracing::Subscriber;
     use tracing_subscriber::layer::SubscriberExt;
 
-    use crate::config::LogLevel;
+    use residuum_config::LogLevel;
 
     static PROBE_META: tracing::Metadata<'static> = tracing::Metadata::new(
         "probe",

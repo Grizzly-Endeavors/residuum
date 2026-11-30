@@ -1,16 +1,16 @@
 use std::path::Path;
 
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 
 pub(super) fn ensure_hub_config_loads_or_has_fallback(
     residuum_root: &Path,
     hub_dir: &Path,
 ) -> Result<(), FatalError> {
-    match residuum::config::HubConfig::load_at_for_start(hub_dir, residuum_root) {
+    match residuum_config::HubConfig::load_at_for_start(hub_dir, residuum_root) {
         Ok(_) => Ok(()),
         Err(err) => {
-            let had_last_known_good = residuum::hub::last_known_good::hub::exists(hub_dir);
-            match residuum::hub::last_known_good::hub::load(hub_dir) {
+            let had_last_known_good = residuum_hub::last_known_good::hub::exists(hub_dir);
+            match residuum_hub::last_known_good::hub::load(hub_dir) {
                 Ok(_) => {
                     tracing::warn!(error = %err, "hub config failed to load; the hub will fall back to its last-known-good copy");
                     Ok(())

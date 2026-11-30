@@ -22,5 +22,4 @@ mod testing;
 pub use launcher::GatewayLauncher;
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();

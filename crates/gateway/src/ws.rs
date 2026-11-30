@@ -190,10 +190,6 @@ struct ConnectionChannels<'a> {
     resync: &'a mpsc::UnboundedSender<()>,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "match arms over many message variants"
-)]
 async fn handle_client_message(
     msg: ClientMessage,
     state: &GatewayState,

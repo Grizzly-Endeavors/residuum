@@ -268,12 +268,7 @@ async fn api_teams_setup_cleanup(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    clippy::too_many_lines,
-    clippy::shadow_unrelated,
-    reason = "test assertions index JSON and test full flow sequentially"
-)]
+#[expect(clippy::indexing_slicing, reason = "test assertions index JSON")]
 mod tests {
     use std::fs;
     use std::path::Path;

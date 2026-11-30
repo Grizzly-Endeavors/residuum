@@ -10,19 +10,15 @@
     clippy::indexing_slicing,
     reason = "test code indexes serde_json::Value by known-present keys"
 )]
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use residuum::config::TracingConfig;
-use residuum::tracing_service::{
+use residuum_config::TracingConfig;
+use residuum_core::util::telemetry::{SpanBufferConfig, SpanBufferLayer};
+use residuum_tracing_service::{
     BugReport, ClientContext, Feedback, FeedbackClient, Severity, Subagent, TracingService,
 };
-use residuum::util::telemetry::{SpanBufferConfig, SpanBufferLayer};
 use serde_json::Value;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};

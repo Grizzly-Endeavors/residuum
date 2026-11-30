@@ -1,7 +1,3 @@
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
 #![expect(clippy::expect_used, reason = "test code uses expect for clarity")]
 #![expect(
@@ -11,9 +7,9 @@
 
 use super::agent_watch::agent_bus;
 use super::*;
-use residuum::bus::origin::MessageOrigin;
-use residuum::bus::{MessageEvent, topics};
-use residuum::inference::MessageSender;
+use residuum_bus::origin::MessageOrigin;
+use residuum_bus::{MessageEvent, topics};
+use residuum_inference::MessageSender;
 
 type AgentSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -110,14 +106,13 @@ async fn deliver(hub: &Fixture, agent: &str, message: MessageEvent) {
 }
 
 async fn message_from_teammate(hub: &Fixture, agent: &str, text: &str) {
-    use residuum::background::team::{TeamLink, parse_team_address};
+    use residuum_background::team::{TeamLink, parse_team_address};
 
     let link = TeamLink::new("guest", Arc::clone(&hub.services.team_router));
     let target = parse_team_address(&format!("agent:{agent}"))
         .unwrap()
         .unwrap();
-    let main =
-        residuum::bus::SessionAddress::from(residuum::bus::session::MAIN_ADDRESS.to_string());
+    let main = residuum_bus::SessionAddress::from(residuum_bus::session::MAIN_ADDRESS.to_string());
     link.send(&main, &target, text.to_string(), 0)
         .await
         .unwrap();
@@ -370,13 +365,13 @@ async fn a_sessions_message_to_main_is_announced_with_its_run_ahead_of_the_turn_
     hub.host.start("scout").await.unwrap();
     let mut ws = connect(&hub, "scout").await;
 
-    let mut message = MessageEvent::from_agent(&residuum::bus::AgentMessageEvent::new(
-        residuum::bus::SessionAddress::from("spawned-research-1a2b"),
+    let mut message = MessageEvent::from_agent(&residuum_bus::AgentMessageEvent::new(
+        residuum_bus::SessionAddress::from("spawned-research-1a2b"),
         "spawned",
         "found the answer",
         0,
     ));
-    message.origin.agent_sender = Some(Box::new(residuum::inference::AgentSender {
+    message.origin.agent_sender = Some(Box::new(residuum_inference::AgentSender {
         address: "spawned-research-1a2b".to_string(),
         category: "spawned".to_string(),
         run_id: Some("run-1".to_string()),

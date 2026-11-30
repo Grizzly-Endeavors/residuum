@@ -12,5 +12,4 @@ pub mod windows;
 pub use channel_builder::build_external_channels;
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();

@@ -2,11 +2,6 @@
 //!
 //! covers: residuum
 
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-
 use tempfile::tempdir;
 
 use residuum::daemon::{

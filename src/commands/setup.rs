@@ -1,6 +1,6 @@
-use residuum::checkpoints::CheckpointEngine;
-use residuum::config::Config;
-use residuum::util::FatalError;
+use residuum_checkpoints::CheckpointEngine;
+use residuum_config::Config;
+use residuum_core::util::FatalError;
 
 #[derive(clap::Args)]
 pub(super) struct SetupArgs {
@@ -25,17 +25,17 @@ pub(super) struct SetupArgs {
 }
 
 pub(super) async fn run_setup_command(args: &SetupArgs) -> Result<(), FatalError> {
-    run_setup_command_at(residuum::config::residuum_root()?, args).await
+    run_setup_command_at(residuum_config::residuum_root()?, args).await
 }
 
 async fn run_setup_command_at(
     residuum_root: std::path::PathBuf,
     args: &SetupArgs,
 ) -> Result<(), FatalError> {
-    use residuum::config::HubConfig;
     use residuum::setup_wizard;
+    use residuum_config::HubConfig;
 
-    let hub_dir = residuum::config::paths::hub_dir(&residuum_root);
+    let hub_dir = residuum_config::paths::hub_dir(&residuum_root);
     let hub_config_path = hub_dir.join("config.toml");
 
     if hub_config_path.exists() {
@@ -143,7 +143,7 @@ mod tests {
         assert!(dir.path().join("scout/config/config.toml").exists());
         assert!(dir.path().join("scout/config/providers.toml").exists());
         let team =
-            residuum::config::paths::TeamPaths::new(residuum::config::paths::team_dir(dir.path()));
+            residuum_config::paths::TeamPaths::new(residuum_config::paths::team_dir(dir.path()));
         let user_md = std::fs::read_to_string(team.user_md()).unwrap();
         assert!(
             user_md.contains("Sam"),
@@ -167,7 +167,7 @@ mod tests {
 
         let engine = CheckpointEngine::open_for_cli(&dir.path().join("hub")).unwrap();
         let page = engine
-            .list_checkpoints(residuum::checkpoints::RepoKind::Hub, None, None, None, None)
+            .list_checkpoints(residuum_checkpoints::RepoKind::Hub, None, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -178,7 +178,7 @@ mod tests {
         );
         assert_eq!(
             page.items.first().unwrap().trigger,
-            residuum::checkpoints::CheckpointTrigger::PreConfigWrite
+            residuum_checkpoints::CheckpointTrigger::PreConfigWrite
         );
     }
 

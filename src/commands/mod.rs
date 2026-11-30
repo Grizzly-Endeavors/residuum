@@ -17,8 +17,8 @@ mod update_watchdog;
 
 use clap::Parser;
 
-use residuum::checkpoints::{CheckpointContext, CheckpointEngine, CheckpointTrigger};
-use residuum::util::FatalError;
+use residuum_checkpoints::{CheckpointContext, CheckpointEngine, CheckpointTrigger};
+use residuum_core::util::FatalError;
 
 async fn checkpoint_config_before_write(checkpoints: Option<&CheckpointEngine>, summary: String) {
     let Some(engine) = checkpoints else { return };
@@ -31,8 +31,8 @@ async fn checkpoint_config_before_write(checkpoints: Option<&CheckpointEngine>, 
 }
 
 fn resolve_gateway_addr(residuum_root: &std::path::Path) -> String {
-    use residuum::config::{GatewayConfig, HubConfig};
-    let hub_dir = residuum::config::paths::hub_dir(residuum_root);
+    use residuum_config::{GatewayConfig, HubConfig};
+    let hub_dir = residuum_config::paths::hub_dir(residuum_root);
     HubConfig::load_at_for_start(&hub_dir, residuum_root).map_or_else(
         |_| GatewayConfig::default().addr(),
         |hub| hub.gateway.addr(),
@@ -113,12 +113,12 @@ pub async fn run() -> Result<(), FatalError> {
         Command::A2a { ref command } => a2a::run_a2a_command(command).await,
         Command::Agent { ref command } => {
             residuum::logging::init_default_tracing();
-            let gateway_addr = resolve_gateway_addr(&residuum::config::residuum_root()?);
+            let gateway_addr = resolve_gateway_addr(&residuum_config::residuum_root()?);
             agent::run_agent_command(command, &gateway_addr).await
         }
         Command::Remote { ref command } => {
             residuum::logging::init_default_tracing();
-            let gateway_addr = resolve_gateway_addr(&residuum::config::residuum_root()?);
+            let gateway_addr = resolve_gateway_addr(&residuum_config::residuum_root()?);
             remote::run_remote_command(command, &gateway_addr).await
         }
         Command::Logs(ref args) => {
@@ -140,25 +140,25 @@ pub async fn run() -> Result<(), FatalError> {
         Command::UpdateWatchdog(ref args) => update_watchdog::run_update_watchdog(args).await,
         Command::Tracing { ref command } => {
             residuum::logging::init_default_tracing();
-            let gateway_addr = resolve_gateway_addr(&residuum::config::residuum_root()?);
+            let gateway_addr = resolve_gateway_addr(&residuum_config::residuum_root()?);
             tracing_cmd::run_tracing_command(command, &gateway_addr).await
         }
         Command::BugReport(ref args) => {
             residuum::logging::init_default_tracing();
-            let gateway_addr = resolve_gateway_addr(&residuum::config::residuum_root()?);
+            let gateway_addr = resolve_gateway_addr(&residuum_config::residuum_root()?);
             bug_report::run_bug_report_command(args, &gateway_addr).await
         }
         Command::Feedback(ref args) => {
             residuum::logging::init_default_tracing();
-            let gateway_addr = resolve_gateway_addr(&residuum::config::residuum_root()?);
+            let gateway_addr = resolve_gateway_addr(&residuum_config::residuum_root()?);
             feedback::run_feedback_command(args, &gateway_addr).await
         }
         Command::Serve(ref args) => {
             if args.foreground {
                 let log_level = {
-                    residuum::config::default_hub_dir()
-                        .and_then(|hub_dir| residuum::config::HubConfig::load_at(&hub_dir))
-                        .map_or(residuum::config::LogLevel::default(), |hub| {
+                    residuum_config::default_hub_dir()
+                        .and_then(|hub_dir| residuum_config::HubConfig::load_at(&hub_dir))
+                        .map_or(residuum_config::LogLevel::default(), |hub| {
                             hub.tracing.log_level
                         })
                 };

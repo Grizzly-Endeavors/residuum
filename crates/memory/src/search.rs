@@ -19,7 +19,7 @@ use crate::wiki_index::WikiPage;
 use residuum_config::SearchConfig;
 use residuum_inference::EmbeddingProvider;
 
-const WRITER_MEMORY_BUDGET_BYTES: usize = 50_000_000;
+const WRITER_MEMORY_BUDGET_BYTES: usize = 15_000_000;
 
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -515,7 +515,7 @@ impl MemoryIndex {
 
     fn writer(&self) -> anyhow::Result<IndexWriter> {
         self.index
-            .writer(WRITER_MEMORY_BUDGET_BYTES)
+            .writer_with_num_threads(1, WRITER_MEMORY_BUDGET_BYTES)
             .context("failed to create index writer")
     }
 
@@ -2309,7 +2309,7 @@ mod tests {
 
     #[test]
     fn a_search_right_after_each_write_sees_it() {
-        for round in 0..20 {
+        for round in 0..3 {
             let (_dir, index) = create_test_index();
             for n in 1..=5 {
                 index

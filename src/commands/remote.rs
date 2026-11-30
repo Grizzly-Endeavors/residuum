@@ -2,12 +2,12 @@ use std::fmt::Write as _;
 
 use reqwest::Method;
 
-use residuum::pairing::qr;
-use residuum::pairing::types::{DeviceListResponse, PairLinkResponse};
-use residuum::remote_access::status::{
+use residuum_core::util::FatalError;
+use residuum_net::pairing::qr;
+use residuum_net::pairing::types::{DeviceListResponse, PairLinkResponse};
+use residuum_net::remote_access::status::{
     JoinState, PendingResetInfo, RemoteAccessState, RemoteAccessStatus,
 };
-use residuum::util::FatalError;
 
 use super::hub_client::HubClient;
 
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn the_status_report_shows_addresses_warnings_and_the_recovery_code() {
-        use residuum::remote_access::status::{PinInfo, RemoteHosts};
+        use residuum_net::remote_access::status::{PinInfo, RemoteHosts};
         let mut status = RemoteAccessStatus::new(RemoteAccessState::Ready);
         status.hosts = Some(RemoteHosts {
             ui: "bear.agent-residuum.com".into(),
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn join_requests_show_codes_hints_and_how_to_decide() {
-        use residuum::remote_access::status::PendingJoinInfo;
+        use residuum_net::remote_access::status::PendingJoinInfo;
         let mut status = RemoteAccessStatus::new(RemoteAccessState::Ready);
         assert!(join_requests(&status).contains("No instance is asking"));
         status.pending_joins = vec![

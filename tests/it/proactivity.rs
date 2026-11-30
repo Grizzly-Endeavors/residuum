@@ -4,17 +4,12 @@
 //!
 //! covers: residuum-proactivity
 
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-
 use tempfile::tempdir;
 
-use residuum::bus::EventTrigger;
-use residuum::pulse::executor::build_pulse_execution;
-use residuum::pulse::scheduler::PulseScheduler;
-use residuum::pulse::types::{PulseDef, PulseTask};
+use residuum_bus::EventTrigger;
+use residuum_proactivity::pulse::executor::build_pulse_execution;
+use residuum_proactivity::pulse::scheduler::PulseScheduler;
+use residuum_proactivity::pulse::types::{PulseDef, PulseTask};
 
 fn sample_pulse() -> PulseDef {
     PulseDef {
@@ -103,7 +98,7 @@ fn build_pulse_execution_agent_name_activates_skill() {
 
 #[test]
 fn pulse_with_agent_main_fails_validation() {
-    use residuum::pulse::types::validate_pulse;
+    use residuum_proactivity::pulse::types::validate_pulse;
 
     let mut pulse = sample_pulse();
     pulse.agent = Some("main".to_string());
@@ -114,7 +109,7 @@ fn pulse_with_agent_main_fails_validation() {
 
 #[test]
 fn pulse_with_include_identity_fails_validation() {
-    use residuum::pulse::types::validate_pulse;
+    use residuum_proactivity::pulse::types::validate_pulse;
 
     let mut pulse = sample_pulse();
     pulse.include_identity = Some(true);
@@ -138,7 +133,7 @@ fn scheduler_defers_first_run_by_one_schedule_duration() {
     let first = scheduler.due_pulses(
         now,
         &heartbeat_path,
-        &residuum::config::ModelCatalog::default(),
+        &residuum_config::ModelCatalog::default(),
     );
     assert!(first.is_empty(), "pulse should not fire on the first tick");
 
@@ -146,7 +141,7 @@ fn scheduler_defers_first_run_by_one_schedule_duration() {
     let due = scheduler.due_pulses(
         later,
         &heartbeat_path,
-        &residuum::config::ModelCatalog::default(),
+        &residuum_config::ModelCatalog::default(),
     );
     assert_eq!(due.len(), 1, "pulse should fire one schedule duration on");
 }
@@ -167,7 +162,7 @@ fn scheduler_does_not_refire_immediately() {
     let first = scheduler.due_pulses(
         now,
         &heartbeat_path,
-        &residuum::config::ModelCatalog::default(),
+        &residuum_config::ModelCatalog::default(),
     );
     assert!(first.is_empty(), "first call only records the pulse");
 
@@ -175,22 +170,22 @@ fn scheduler_does_not_refire_immediately() {
     let fired = scheduler.due_pulses(
         fire_time,
         &heartbeat_path,
-        &residuum::config::ModelCatalog::default(),
+        &residuum_config::ModelCatalog::default(),
     );
     assert_eq!(fired.len(), 1, "should fire after the schedule duration");
 
     let second = scheduler.due_pulses(
         fire_time,
         &heartbeat_path,
-        &residuum::config::ModelCatalog::default(),
+        &residuum_config::ModelCatalog::default(),
     );
     assert!(second.is_empty(), "same-time call should not refire");
 }
 
 #[tokio::test]
 async fn action_store_round_trip() {
-    use residuum::actions::store::ActionStore;
-    use residuum::actions::types::ScheduledAction;
+    use residuum_proactivity::actions::store::ActionStore;
+    use residuum_proactivity::actions::types::ScheduledAction;
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("scheduled_actions.json");
@@ -244,8 +239,8 @@ async fn action_store_round_trip() {
 
 #[tokio::test]
 async fn action_store_take_due() {
-    use residuum::actions::store::ActionStore;
-    use residuum::actions::types::ScheduledAction;
+    use residuum_proactivity::actions::store::ActionStore;
+    use residuum_proactivity::actions::types::ScheduledAction;
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("scheduled_actions.json");
@@ -282,8 +277,8 @@ async fn action_store_take_due() {
 
 #[tokio::test]
 async fn action_store_remove() {
-    use residuum::actions::store::ActionStore;
-    use residuum::actions::types::ScheduledAction;
+    use residuum_proactivity::actions::store::ActionStore;
+    use residuum_proactivity::actions::types::ScheduledAction;
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("scheduled_actions.json");

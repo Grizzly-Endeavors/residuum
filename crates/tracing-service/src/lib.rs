@@ -1,7 +1,6 @@
 pub mod client_context;
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 mod otel;
 mod sanitize;
 mod submit;

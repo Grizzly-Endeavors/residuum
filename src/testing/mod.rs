@@ -17,9 +17,8 @@
 //! `manifest_scan` holds the rules the workspace's `Cargo.toml` files keep.
 //!
 //! A model server and provider that answer through a gate are inference's
-//! `testing::model`, reached as `crate::inference::testing::model`.
+//! `testing::model`, reached as `residuum_inference::testing::model`.
 
-#[path = "../../crates/core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 mod manifest_scan;
 mod source_scan;

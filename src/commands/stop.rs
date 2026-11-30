@@ -1,4 +1,4 @@
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 
 #[derive(clap::Args)]
 pub(super) struct StopArgs;
@@ -25,7 +25,7 @@ pub(super) async fn run_stop_command(_args: &StopArgs) -> Result<(), FatalError>
 
     let pid = read_pid_file(&pid_path)?;
 
-    let gateway_addr = super::resolve_gateway_addr(&residuum::config::residuum_root()?);
+    let gateway_addr = super::resolve_gateway_addr(&residuum_config::residuum_root()?);
 
     let http_ok = try_http_shutdown(&gateway_addr).await;
 

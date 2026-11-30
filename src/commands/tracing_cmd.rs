@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 use serde::Deserialize;
 
 #[derive(clap::Subcommand)]

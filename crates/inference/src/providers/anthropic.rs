@@ -4610,14 +4610,23 @@ mod tests {
     #[tokio::test]
     async fn stream_parses_at_every_chunk_boundary_including_inside_characters() {
         let stream = full_stream();
+        let unpaused_sse = |chunks: &[Vec<u8>]| {
+            let mut script = Vec::with_capacity(chunks.len() + 2);
+            script.push(Step::head(200, "text/event-stream"));
+            for chunk in chunks {
+                script.push(Step::chunk(chunk));
+            }
+            script.push(Step::end());
+            script
+        };
         let whole = {
             let (result, _, _) =
-                stream_from(sse_response(std::slice::from_ref(&stream)), test_client).await;
+                stream_from(unpaused_sse(&[stream.as_bytes().to_vec()]), test_client).await;
             result.unwrap()
         };
         for size in [1, 2, 3, 7, 64] {
             let chunks = split_bytes(&stream, size);
-            let (result, sink, _) = stream_from(sse_response(&chunks), test_client).await;
+            let (result, sink, _) = stream_from(unpaused_sse(&chunks), test_client).await;
             let streamed = result.unwrap();
             assert_same_response(&streamed, &whole);
             assert_eq!(

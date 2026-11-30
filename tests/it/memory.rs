@@ -6,31 +6,26 @@
 //!
 //! covers: residuum-memory
 
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use residuum::config::WorkspaceLayout;
-use residuum::inference::{
+use residuum_config::WorkspaceLayout;
+use residuum_inference::{
     CompletionOptions, InferenceError, InferenceProvider, InferenceResponse, Message,
     ToolDefinition,
 };
-use residuum::memory::episode_store::next_episode_id;
-use residuum::memory::log_store::load_observation_log;
-use residuum::memory::merge_writer::MemoryMergeWriter;
-use residuum::memory::observer::{ObserveAction, Observer, ObserverConfig};
-use residuum::memory::recent_context::{RecentContext, load_recent_context, save_recent_context};
-use residuum::memory::recent_messages::{
+use residuum_memory::episode_store::next_episode_id;
+use residuum_memory::log_store::load_observation_log;
+use residuum_memory::merge_writer::MemoryMergeWriter;
+use residuum_memory::observer::{ObserveAction, Observer, ObserverConfig};
+use residuum_memory::recent_context::{RecentContext, load_recent_context, save_recent_context};
+use residuum_memory::recent_messages::{
     append_recent_messages, load_recent_messages, remove_observed_recent_messages,
 };
-use residuum::memory::reflector::{Reflector, ReflectorConfig};
-use residuum::memory::search::{MemoryIndex, SearchFilters};
-use residuum::memory::types::{DocSource, IndexManifest, SourceTag, Visibility};
+use residuum_memory::reflector::{Reflector, ReflectorConfig};
+use residuum_memory::search::{MemoryIndex, SearchFilters};
+use residuum_memory::types::{DocSource, IndexManifest, SourceTag, Visibility};
 
 fn make_merge_writer(layout: &WorkspaceLayout) -> anyhow::Result<MemoryMergeWriter> {
     let search_index = Arc::new(MemoryIndex::open_or_create(&layout.search_index_dir())?);
@@ -133,10 +128,6 @@ fn no_filters() -> SearchFilters {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "integration test exercises the full multi-phase memory pipeline"
-)]
 async fn full_memory_flow() {
     let dir = tempfile::tempdir().unwrap();
     let layout = WorkspaceLayout::new(dir.path());
@@ -431,7 +422,7 @@ fn search_index_creation_and_observations() {
     let index_dir = dir.path().join(".index");
     let index = MemoryIndex::open_or_create(&index_dir).unwrap();
 
-    let obs = vec![residuum::memory::types::Observation {
+    let obs = vec![residuum_memory::types::Observation {
         timestamp: chrono::Utc::now().naive_utc(),
         source_episodes: Some("ep-001".to_string()),
         visibility: Visibility::User,
@@ -466,7 +457,7 @@ fn observer_does_not_fire_below_threshold() {
         },
     );
 
-    let messages = vec![residuum::memory::recent_messages::RecentMessage {
+    let messages = vec![residuum_memory::recent_messages::RecentMessage {
         message: Message::user("hello"),
         timestamp: chrono::Utc::now().naive_utc(),
         visibility: Visibility::User,
@@ -490,7 +481,7 @@ fn check_thresholds_returns_correct_actions() {
         },
     );
 
-    let few_recent = vec![residuum::memory::recent_messages::RecentMessage {
+    let few_recent = vec![residuum_memory::recent_messages::RecentMessage {
         message: Message::user("hello"),
         timestamp: chrono::Utc::now().naive_utc(),
         visibility: Visibility::User,
@@ -504,9 +495,9 @@ fn check_thresholds_returns_correct_actions() {
     );
 
     let many = make_messages(10);
-    let many_recent: Vec<residuum::memory::recent_messages::RecentMessage> = many
+    let many_recent: Vec<residuum_memory::recent_messages::RecentMessage> = many
         .into_iter()
-        .map(|m| residuum::memory::recent_messages::RecentMessage {
+        .map(|m| residuum_memory::recent_messages::RecentMessage {
             message: m,
             timestamp: chrono::Utc::now().naive_utc(),
             visibility: Visibility::User,
@@ -640,7 +631,7 @@ async fn incremental_sync_simulation() {
     let day_dir = layout.episodes_dir().join("2026-02/19");
     tokio::fs::create_dir_all(&day_dir).await.unwrap();
 
-    let obs1 = vec![residuum::memory::types::Observation {
+    let obs1 = vec![residuum_memory::types::Observation {
         timestamp: chrono::Utc::now().naive_utc(),
         source_episodes: Some("ep-001".to_string()),
         visibility: Visibility::User,
@@ -654,7 +645,7 @@ async fn incremental_sync_simulation() {
     .await
     .unwrap();
 
-    let chunk1 = residuum::memory::types::IndexChunk {
+    let chunk1 = residuum_memory::types::IndexChunk {
         chunk_id: "ep-001-c0".to_string(),
         episode_id: "ep-001".to_string(),
         date: "2026-02-19".to_string(),
@@ -680,7 +671,7 @@ async fn incremental_sync_simulation() {
         manifest.files.insert(path, entry);
     }
 
-    let obs2 = vec![residuum::memory::types::Observation {
+    let obs2 = vec![residuum_memory::types::Observation {
         timestamp: chrono::Utc::now().naive_utc(),
         source_episodes: Some("ep-002".to_string()),
         visibility: Visibility::User,
@@ -720,7 +711,7 @@ fn filter_end_to_end() {
     std::fs::create_dir_all(&day_dir_1).unwrap();
     std::fs::create_dir_all(&day_dir_2).unwrap();
 
-    let obs1 = vec![residuum::memory::types::Observation {
+    let obs1 = vec![residuum_memory::types::Observation {
         timestamp: chrono::Utc::now().naive_utc(),
         source_episodes: Some("ep-001".to_string()),
         visibility: Visibility::User,
@@ -734,7 +725,7 @@ fn filter_end_to_end() {
     .unwrap();
 
     // Later devops observation
-    let obs2 = vec![residuum::memory::types::Observation {
+    let obs2 = vec![residuum_memory::types::Observation {
         timestamp: chrono::Utc::now().naive_utc(),
         source_episodes: Some("ep-002".to_string()),
         visibility: Visibility::User,
@@ -747,7 +738,7 @@ fn filter_end_to_end() {
     )
     .unwrap();
 
-    let chunk = residuum::memory::types::IndexChunk {
+    let chunk = residuum_memory::types::IndexChunk {
         chunk_id: "ep-001-c0".to_string(),
         episode_id: "ep-001".to_string(),
         date: "2026-02-15".to_string(),

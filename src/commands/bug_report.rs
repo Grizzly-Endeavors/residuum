@@ -1,7 +1,7 @@
 use std::io::{IsTerminal, Read, Write};
 
-use residuum::build_info::BuildInfo;
-use residuum::util::FatalError;
+use residuum_core::build_info::BuildInfo;
+use residuum_core::util::FatalError;
 use serde::Deserialize;
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]

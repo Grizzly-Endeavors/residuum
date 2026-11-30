@@ -1,4 +1,4 @@
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 
 use super::ServeArgs;
 
@@ -23,9 +23,9 @@ pub(crate) fn run_serve_command(args: &ServeArgs) -> Result<(), FatalError> {
 
     residuum::logging::init_default_tracing();
 
-    let residuum_root = residuum::config::residuum_root()?;
-    let hub_dir = residuum::config::paths::hub_dir(&residuum_root);
-    let pid_path = residuum::config::HubPaths::new(&hub_dir).pid_file();
+    let residuum_root = residuum_config::residuum_root()?;
+    let hub_dir = residuum_config::paths::hub_dir(&residuum_root);
+    let pid_path = residuum_config::HubPaths::new(&hub_dir).pid_file();
     let label = "gateway";
 
     if residuum::daemon::is_pid_locked(&pid_path)? {
@@ -43,7 +43,7 @@ pub(crate) fn run_serve_command(args: &ServeArgs) -> Result<(), FatalError> {
 
     let gateway_addr = super::super::resolve_gateway_addr(&residuum_root);
 
-    let has_agents = !residuum::config::discover_agents(&residuum_root)?.is_empty();
+    let has_agents = !residuum_config::discover_agents(&residuum_root)?.is_empty();
     let needs_setup = args.setup || !has_agents;
 
     if !args.setup {

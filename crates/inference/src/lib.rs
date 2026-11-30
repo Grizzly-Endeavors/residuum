@@ -1,7 +1,6 @@
 mod attempt;
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 pub(crate) mod embedding;
 mod error;
 pub(crate) mod factory;

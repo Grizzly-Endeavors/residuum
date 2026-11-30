@@ -9,16 +9,18 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-support = ["tokio/test-util", "tokio/net"]
+test-support = ["dep:ctor", "dep:rustls", "tokio/test-util", "tokio/net"]
 
 [dependencies]
 anyhow = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+ctor = { workspace = true, optional = true }
 futures-util = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true }
+rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_yaml_ng = { workspace = true }
 thiserror = { workspace = true }
@@ -31,11 +33,8 @@ tracing-subscriber = { workspace = true }
 nix = { workspace = true }
 
 [dev-dependencies]
+ctor = { workspace = true }
+rustls = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "net"] }
-
-[package.metadata.cargo-shear]
-# src/testing/crypto.rs is not a module of this crate: the crates and test binaries that
-# build an HTTP client include it by #[path].
-ignored-paths = ["src/testing/crypto.rs"]

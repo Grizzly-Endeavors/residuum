@@ -9,17 +9,13 @@
     clippy::indexing_slicing,
     reason = "test code uses indexing for clarity"
 )]
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 
 use std::path::PathBuf;
 
 use chrono::NaiveDate;
 use tempfile::tempdir;
 
-use residuum::inbox::{
+use residuum_workspace::inbox::{
     self, InboxItem, archive_item, generate_filename, list_items, load_item, mark_read, quick_add,
 };
 use residuum_workspace::testing::save_item_for_tests;
