@@ -1,4 +1,4 @@
-# Local dev tasks for Residuum. Run `just` to list them; `just check` runs what CI runs.
+# Local dev tasks for Residuum. Run `just` to list them.
 #
 # Every recipe wraps a command you can run by hand (see CONTRIBUTING.md), so
 # nothing here is required to build or contribute.
@@ -73,19 +73,26 @@ build: _web-dist
 release: web-build
     scripts/target-pool run -- scripts/record-check rust-build -- scripts/build-binary.sh release
 
-# Run tests, quietly, and run every test binary even after one fails, so the run lists every failure; args are cargo's filters, e.g. `just test logging::` or `just test --test it smoke::`. A note on stderr says when a filter names a member crate; a warning says when no test matched
+# Run tests, quietly, and run every test binary even after one fails, so the run lists every failure; prefers cargo-nextest when installed, else cargo test. Args are test filters/flags, e.g. `just test logging::` or `just test --test it smoke::`. Failure output is saved to target/last-test.log. A note on stderr says when a filter names a member crate; a warning says when no test matched
 [group('rust')]
 [positional-arguments]
 test *args: _web-dist
     #!/usr/bin/env bash
+    set -uo pipefail
     scripts/test-filters.sh note test "$@"
     log="$(mktemp)"
     trap 'rm -f "$log"' EXIT
-    # The output goes through tee, so neither cargo nor the test harness sees a terminal. On a terminal, CARGO_TERM_COLOR keeps cargo's own lines coloured and --color=always keeps the harness's (FAILED, test result, panics); a CARGO_TERM_COLOR or a harness --color the caller sets wins. The log check gets the caller's arguments, without the harness flag.
-    cargo_args=("$@")
+    # The output goes through tee, so neither cargo nor the test harness sees a terminal. On a terminal, CARGO_TERM_COLOR keeps cargo/nextest coloured and --color=always keeps libtest's output coloured; a CARGO_TERM_COLOR or harness --color the caller sets wins.
     if [ -t 1 ]; then
         export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
-        if [ "$CARGO_TERM_COLOR" = always ]; then
+    fi
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        export NEXTEST_NO_TESTS="${NEXTEST_NO_TESTS:-warn}"
+        scripts/target-pool run -- scripts/record-check rust-test -- cargo nextest run --no-fail-fast "$@" 2>&1 | tee "$log"
+        status="${PIPESTATUS[0]}"
+    else
+        cargo_args=("$@")
+        if [ -t 1 ] && [ "${CARGO_TERM_COLOR:-}" = always ]; then
             after_dd=no
             harness_colour=no
             for arg in "$@"; do
@@ -100,17 +107,44 @@ test *args: _web-dist
                 cargo_args+=(--color=always)
             fi
         fi
+        scripts/target-pool run -- scripts/record-check rust-test -- cargo test --quiet --no-fail-fast "${cargo_args[@]}" 2>&1 | tee "$log"
+        status="${PIPESTATUS[0]}"
+        if [ "$status" -eq 0 ]; then scripts/test-filters.sh check test "$log" -- "$@"; fi
     fi
-    scripts/target-pool run -- scripts/record-check rust-test -- cargo test --quiet --no-fail-fast "${cargo_args[@]}" 2>&1 | tee "$log"
-    status="${PIPESTATUS[0]}"
-    if [ "$status" -eq 0 ]; then scripts/test-filters.sh check test "$log" -- "$@"; fi
+    if [ "$status" -ne 0 ]; then
+        mkdir -p target
+        mv "$log" target/last-test.log
+        echo "test failed; full output saved to target/last-test.log" >&2
+    fi
     exit "$status"
 
-# Run one member crate's tests, quietly, without the web build: `just test-crate core util::fs` runs residuum-core's tests; args after the crate are cargo's
+# Run one member crate's tests, quietly, without the web build: `just test-crate core util::fs` runs residuum-core's tests; prefers cargo-nextest when installed, else cargo test. Failure output is saved to target/last-test.log
 [group('rust')]
 [positional-arguments]
 test-crate crate *args:
-    scripts/target-pool run -- scripts/record-check rust-test -- cargo test --quiet --no-fail-fast -p "residuum-$1" "${@:2}"
+    #!/usr/bin/env bash
+    set -uo pipefail
+    crate="$1"
+    shift
+    log="$(mktemp)"
+    trap 'rm -f "$log"' EXIT
+    if [ -t 1 ]; then
+        export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
+    fi
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        export NEXTEST_NO_TESTS="${NEXTEST_NO_TESTS:-warn}"
+        scripts/target-pool run -- scripts/record-check rust-test -- cargo nextest run --no-fail-fast -p "residuum-$crate" "$@" 2>&1 | tee "$log"
+        status="${PIPESTATUS[0]}"
+    else
+        scripts/target-pool run -- scripts/record-check rust-test -- cargo test --quiet --no-fail-fast -p "residuum-$crate" "$@" 2>&1 | tee "$log"
+        status="${PIPESTATUS[0]}"
+    fi
+    if [ "$status" -ne 0 ]; then
+        mkdir -p target
+        mv "$log" target/last-test.log
+        echo "test failed; full output saved to target/last-test.log" >&2
+    fi
+    exit "$status"
 
 # Rewrite the golden files of the default agent's system prompt and tool list (crates/tools/golden/) from the current code; review the diff before committing it
 [group('rust')]
@@ -167,15 +201,20 @@ types: _web-dist
 types-check: _web-dist
     scripts/target-pool run -- scripts/record-check rust-types -- scripts/check-generated-types.sh
 
-# Clippy with warnings denied, exactly as the pre-push hook runs it
+# Clippy with warnings denied
 [group('rust')]
 clippy: _web-dist
     scripts/target-pool run -- scripts/record-check rust-clippy -- cargo clippy --all-targets --all-features -- -D warnings
 
-# Build the rustdoc of every package, private items included, with rustdoc warnings denied, so broken intra-doc links fail, exactly as CI runs it
+# Build the rustdoc of every package, private items included, with rustdoc warnings denied, so broken intra-doc links fail (runs nightly in CI)
 [group('rust')]
 doc: _web-dist
     RUSTDOCFLAGS="-D warnings" scripts/target-pool run -- scripts/record-check rust-doc -- cargo doc --workspace --no-deps --all-features --document-private-items
+
+# Check that the root library/binary and each member crate compile in isolation (runs nightly in CI)
+[group('rust')]
+crate-isolation: _web-dist
+    scripts/target-pool run -- scripts/record-check rust-isolation -- scripts/check-crate-isolation.sh
 
 # Format Rust code
 [group('rust')]
@@ -265,7 +304,7 @@ web-fmt-check: _web-deps
 web-lint: _web-deps
     cd web && ../scripts/record-check web-lint -- npm run lint
 
-# ESLint with autofix
+# ESLint and stylelint with autofix
 [group('web')]
 web-lint-fix: _web-deps
     cd web && ../scripts/record-check web-lint -- npm run lint:fix
@@ -287,13 +326,31 @@ web-test *args: _web-deps
 web-coverage *args: _web-deps
     cd web && ../scripts/record-check web-coverage -- npm run test:coverage -- "$@"
 
-# End-to-end and accessibility specs in Chromium, desktop and phone. The visual specs are left out. Runs on this machine's Chromium, installed on first use, in a loopback-only network so host network changes such as Docker containers starting can't abort its page loads (scripts/with-loopback-network.sh); when that install fails or stalls, the run says so and moves to the Playwright container (needs Docker). Args go to playwright, e.g. `just web-e2e-fast e2e/smoke`
+# Curated @critical end-to-end smoke journeys (same set the merge queue runs), in Chromium on desktop and phone; args go to playwright
+[group('web')]
+[positional-arguments]
+web-e2e-critical *args: _web-deps
+    E2E_SERVER_MODE="${E2E_SERVER_MODE:-preview}" scripts/record-check web-e2e-critical -- scripts/with-e2e-browser.sh npm --prefix web run e2e:critical -- "$@"
+
+# Standalone axe-core accessibility sweep across top-level routes and overlays (runs nightly in CI); args go to playwright
+[group('web')]
+[positional-arguments]
+web-e2e-a11y *args: _web-deps
+    E2E_SERVER_MODE="${E2E_SERVER_MODE:-preview}" scripts/record-check web-e2e-a11y -- scripts/with-e2e-browser.sh npm --prefix web run e2e:a11y -- "$@"
+
+# Visual regression screenshot comparisons in the Playwright container (needs Docker, on-demand local check); args go to playwright
+[group('web')]
+[positional-arguments]
+web-e2e-visual *args: _web-deps
+    scripts/record-check web-e2e-visual -- scripts/with-playwright-container.sh npm --prefix web run e2e:visual -- "$@"
+
+# Full non-visual end-to-end specs in Chromium, desktop and phone (runs nightly in CI). Runs on this machine's Chromium, installed on first use, in a loopback-only network so host network changes such as Docker containers starting can't abort its page loads (scripts/with-loopback-network.sh); when that install fails or stalls, the run says so and moves to the Playwright container (needs Docker). Args go to playwright, e.g. `just web-e2e-fast e2e/smoke`
 [group('web')]
 [positional-arguments]
 web-e2e-fast *args: _web-deps
     scripts/record-check web-e2e-fast -- scripts/with-e2e-browser.sh npm --prefix web run e2e:fast -- "$@"
 
-# The whole end-to-end suite: the fast specs on this machine (in a loopback-only network, as web-e2e-fast), the visual comparisons in the Playwright container (needs Docker). When this machine's Chromium can't be installed, the fast specs run in the container too. CI runs the fast specs in its Web End-to-End jobs and the visual comparisons in a job of their own that never fails a pull request
+# The whole end-to-end suite: the fast specs on this machine (in a loopback-only network, as web-e2e-fast), the visual comparisons in the Playwright container (needs Docker). When this machine's Chromium can't be installed, the fast specs run in the container too.
 [group('web')]
 [positional-arguments]
 web-e2e *args: _web-deps
@@ -321,17 +378,17 @@ web-stress *args: _web-deps
 
 web_checks := "web-fmt-check web-lint web-typecheck web-test web-size"
 
-# CI's web job except the end-to-end suite, which has its own recipes (web-e2e-fast, web-e2e); web-size builds, then prints the initial route's size. Runs every check and lists the failures.
+# Local convenience aggregate for web format, lint, typecheck, unit tests, and initial-route size (excludes Playwright E2E). Runs every check and lists the failures.
 [group('check')]
 web-check: _web-deps
     {{ quote(just_executable()) }} _run-parts {{ web_checks }}
 
-# Everything CI's rust job runs. Runs every check and lists the failures.
+# Local convenience aggregate for Rust format, clippy, rustdoc, tests, generated types, cargo-deny, and cargo-shear. Runs every check and lists the failures.
 [group('check')]
 rust-check: _web-dist
     {{ quote(just_executable()) }} _run-parts rust-fmt-check clippy doc test types-check deny shear
 
-# Everything CI runs except the web end-to-end suite (web-e2e-fast, web-e2e); web goes first because the Rust build embeds web/dist, so a broken web build stops rust-check before its checks run. Runs every check and lists the failures.
+# Local convenience aggregate combining web-check, rust-check, and actionlint (not a mirror of CI; excludes Playwright E2E and cross-platform jobs). Web goes first because the Rust build embeds web/dist. Runs every check and lists the failures.
 [group('check')]
 check: _web-deps
     {{ quote(just_executable()) }} _run-parts {{ web_checks }} rust-check actionlint
@@ -356,6 +413,8 @@ actionlint:
     installed="$(actionlint -version | sed -n 1p)"
     [ "$installed" = "$pinned" ] || { echo "actionlint ${installed} is installed; CI pins ${pinned}" >&2; exit 1; }
     command -v shellcheck >/dev/null || { echo "shellcheck is not installed, so actionlint would skip its shell checks: install it (apt install shellcheck, or v${shellcheck_pinned} from https://github.com/koalaman/shellcheck/releases)" >&2; exit 1; }
+    shellcheck_installed="$(shellcheck --version | sed -n 's/^version: //p')"
+    [ "$shellcheck_installed" = "$shellcheck_pinned" ] || { echo "shellcheck ${shellcheck_installed} is installed; CI pins ${shellcheck_pinned} (https://github.com/koalaman/shellcheck/releases)" >&2; exit 1; }
     scripts/record-check actionlint -- actionlint
 
 # Unused dependencies, unused workspace dependencies and unlinked source files, with cargo-shear at the version CI pins in .github/workflows/rust-checks.yml
