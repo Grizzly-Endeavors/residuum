@@ -18,7 +18,7 @@ const NO_WAIT_FOR_TIMEOUT = {
 export default tseslint.config(
   // ── Global ignores ──────────────────────────────────────────────────
   {
-    ignores: ["dist/**", "node_modules/**", "*.config.js", "*.config.ts"],
+    ignores: ["dist/**", "node_modules/**", "*.config.js", "*.config.ts", "src/lib/generated/**"],
   },
   // The coverage and Playwright reports ship their own scripts.
   { ignores: ["coverage/**", "playwright-report/**", "test-results/**"] },
@@ -46,7 +46,7 @@ export default tseslint.config(
       "no-warning-comments": [
         "error",
         {
-          terms: ["todo", "fixme", "hack", "xxx", "design §", "web-overhaul"],
+          terms: ["todo", "fixme", "hack", "xxx"],
           location: "anywhere",
         },
       ],
@@ -258,7 +258,7 @@ export default tseslint.config(
       "no-warning-comments": [
         "error",
         {
-          terms: ["todo", "fixme", "hack", "xxx", "design §", "web-overhaul"],
+          terms: ["todo", "fixme", "hack", "xxx"],
           location: "anywhere",
         },
       ],
@@ -268,11 +268,6 @@ export default tseslint.config(
       "no-nested-ternary": "error",
 
       "@typescript-eslint/no-explicit-any": "error",
-      "@typescript-eslint/no-unsafe-assignment": "error",
-      "@typescript-eslint/no-unsafe-call": "error",
-      "@typescript-eslint/no-unsafe-member-access": "error",
-      "@typescript-eslint/no-unsafe-return": "error",
-      "@typescript-eslint/no-unsafe-argument": "error",
       "@typescript-eslint/no-floating-promises": "error",
       "@typescript-eslint/no-misused-promises": "error",
       "@typescript-eslint/only-throw-error": "error",

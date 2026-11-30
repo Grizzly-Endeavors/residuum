@@ -21,11 +21,19 @@ on:
 jobs:
   web:
     name: Web Checks
-    runs-on: lab-runners-wide
+    runs-on: lab-runners-fast
     timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
+
+      - name: Cache npm downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
 
       - name: Install web dependencies
         id: web_install
@@ -91,15 +99,19 @@ jobs:
     timeout-minutes: 20
 
     env:
-      E2E_ALL_IN_CONTAINER: '1'
       E2E_WORKERS: '4'
       PLAYWRIGHT_IMAGE_REGISTRY: registry.registry.svc.cluster.local:5000/mcr
 
     steps:
       - uses: actions/checkout@v7
 
-      - name: Start the CPU report
-        run: scripts/ci-cpu-report.sh start
+      - name: Cache npm downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
 
       - name: Install web dependencies
         run: cd web && npm ci
@@ -116,16 +128,12 @@ jobs:
         env:
           E2E_SERVER_MODE: preview
           E2E_SKIP_BUILD: ${{ inputs.web_dist_artifact != '' && '1' || '' }}
-        run: scripts/with-playwright-container.sh npm --prefix web run e2e:critical
-
-      - name: CPU report
-        if: always()
         run: |
-          scripts/ci-cpu-report.sh report > "$RUNNER_TEMP/ci-metrics.md"
-          cat "$RUNNER_TEMP/ci-metrics.md" >> "$GITHUB_STEP_SUMMARY"
-          echo '===== BEGIN CI METRICS (Web Critical Smoke) ====='
-          cat "$RUNNER_TEMP/ci-metrics.md"
-          echo '===== END CI METRICS (Web Critical Smoke) ====='
+          if node -e "const fs = require('fs'), { chromium } = require('./web/node_modules/playwright-core'); process.exit(fs.existsSync(chromium.executablePath()) ? 0 : 1)"; then
+            npm --prefix web run e2e:critical
+          else
+            E2E_ALL_IN_CONTAINER=1 scripts/with-playwright-container.sh npm --prefix web run e2e:critical
+          fi
 
       - name: Upload Playwright report and traces
         if: always() && steps.web_e2e.outcome == 'failure'
