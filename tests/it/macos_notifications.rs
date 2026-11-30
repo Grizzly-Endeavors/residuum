@@ -11,15 +11,11 @@
     reason = "test code uses indexing for clarity"
 )]
 #![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-#![expect(
     clippy::wildcard_enum_match_arm,
     reason = "test code uses wildcard for unreachable branches"
 )]
 
-use residuum::config::ExternalChannelKind;
+use residuum_config::ExternalChannelKind;
 
 #[test]
 fn external_channel_kind_macos_variant_exists() {
@@ -58,7 +54,7 @@ web_url = "http://localhost:3000"
     let path = dir.path().join("channels.toml");
     std::fs::write(&path, toml_str).unwrap();
 
-    let configs = residuum::workspace::config::load_channel_configs(&path).unwrap();
+    let configs = residuum_workspace::config::load_channel_configs(&path).unwrap();
 
     assert_eq!(configs.len(), 1, "should parse one channel config");
     let cfg = &configs[0];

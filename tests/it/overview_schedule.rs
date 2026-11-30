@@ -6,10 +6,6 @@
 //! depend on the day it runs.
 //!
 //! covers: residuum-hub, residuum-gateway
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
 #![expect(
     clippy::panic,
@@ -25,13 +21,13 @@ use axum::http::{Request, StatusCode};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use residuum::actions::store::ActionStore;
-use residuum::background::registry::SessionRegistry;
-use residuum::background::store::SessionStore;
-use residuum::config::WorkspaceLayout;
-use residuum::gateway::web::scheduled::{ScheduledApiState, scheduled_api_router};
-use residuum::hub::AgentFiles;
-use residuum::hub::overview::upcoming;
+use residuum_background::registry::SessionRegistry;
+use residuum_background::store::SessionStore;
+use residuum_config::WorkspaceLayout;
+use residuum_gateway::web::scheduled::{ScheduledApiState, scheduled_api_router};
+use residuum_hub::AgentFiles;
+use residuum_hub::overview::upcoming;
+use residuum_proactivity::actions::store::ActionStore;
 
 fn write_pulses(dir: &Path, pulses: &[(&str, &str, Option<&str>)]) {
     let mut yaml = String::from("pulses:\n");

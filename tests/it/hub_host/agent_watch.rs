@@ -1,18 +1,14 @@
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
 #![expect(clippy::expect_used, reason = "test code uses expect for clarity")]
 
 use super::*;
-use residuum::background::team::{TeamLink, parse_team_address};
-use residuum::bus::SessionEventKind;
-use residuum::bus::session::SessionState;
-use residuum::hub::agent_watch::{
+use residuum_background::team::{TeamLink, parse_team_address};
+use residuum_bus::SessionEventKind;
+use residuum_bus::session::SessionState;
+use residuum_hub::agent_watch::{
     AgentChange, AgentChangeKind, AgentChangeReceiver, MainTurnEnded, WatchedPath,
 };
-use residuum::memory::types::Visibility;
+use residuum_memory::types::Visibility;
 
 async fn until(
     what: &str,
@@ -57,7 +53,7 @@ fn agent_dir(hub: &Fixture, name: &str) -> std::path::PathBuf {
     hub.root.path().join(name)
 }
 
-pub(super) fn agent_bus(hub: &Fixture, name: &str) -> residuum::bus::BusHandle {
+pub(super) fn agent_bus(hub: &Fixture, name: &str) -> residuum_bus::BusHandle {
     hub.host
         .slot(name)
         .unwrap()
@@ -88,8 +84,7 @@ async fn a_started_agent_is_resynced_and_each_main_turn_is_reported_once() {
 
     let link = TeamLink::new("guest", Arc::clone(&hub.services.team_router));
     let target = parse_team_address("agent:scout").unwrap().unwrap();
-    let main =
-        residuum::bus::SessionAddress::from(residuum::bus::session::MAIN_ADDRESS.to_string());
+    let main = residuum_bus::SessionAddress::from(residuum_bus::session::MAIN_ADDRESS.to_string());
     link.send(&main, &target, "status check".to_string(), 0)
         .await
         .unwrap();
@@ -212,7 +207,7 @@ async fn outbound_task_changes_on_the_agents_bus_reach_the_feed() {
     hub.host.start("scout").await.unwrap();
 
     let now = chrono::Utc::now();
-    let task = residuum::bus::remote_task::TrackedTask {
+    let task = residuum_bus::remote_task::TrackedTask {
         sender_address: "main".to_string(),
         agent: "laptop".to_string(),
         task_id: "t1".to_string(),
@@ -230,10 +225,10 @@ async fn outbound_task_changes_on_the_agents_bus_reach_the_feed() {
     agent_bus(&hub, "scout")
         .publisher()
         .publish(
-            residuum::bus::topics::Notification(residuum::bus::NotifyName::from(
-                residuum::bus::SYSTEM_CHANNEL,
+            residuum_bus::topics::Notification(residuum_bus::NotifyName::from(
+                residuum_bus::SYSTEM_CHANNEL,
             )),
-            residuum::bus::OutboundA2aTaskEvent { task },
+            residuum_bus::OutboundA2aTaskEvent { task },
         )
         .await
         .unwrap();
@@ -302,8 +297,8 @@ async fn sessions_reach_the_feed_and_the_relay_until_the_agent_stops() {
 
     bus.publisher()
         .publish(
-            residuum::bus::topics::UserInbox,
-            residuum::bus::UserInboxAddedEvent {
+            residuum_bus::topics::UserInbox,
+            residuum_bus::UserInboxAddedEvent {
                 item_id: "after-stop".to_string(),
             },
         )

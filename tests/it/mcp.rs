@@ -12,14 +12,9 @@
 //!
 //! covers: residuum-mcp
 
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-
 use std::collections::BTreeMap;
 
-use residuum::mcp::{McpRegistry, McpServerEntry, McpStatus, McpTransport};
+use residuum_mcp::{McpRegistry, McpServerEntry, McpStatus, McpTransport};
 
 fn echo_server_entry() -> McpServerEntry {
     McpServerEntry {

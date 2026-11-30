@@ -4,8 +4,8 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 
-use residuum::config::canonicalize_display_name;
-use residuum::util::FatalError;
+use residuum_config::canonicalize_display_name;
+use residuum_core::util::FatalError;
 
 use super::hub_client::HubClient;
 

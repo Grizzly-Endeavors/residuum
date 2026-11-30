@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 
-use residuum::interfaces::teams::atk::{
+use residuum_core::util::FatalError;
+use residuum_interfaces::teams::atk::{
     AtkScaffoldOptions, derive_cloud_teams_endpoint, forward_redirect, import_atk_project,
     resolve_atk_paths, scaffold_atk_project,
 };
-use residuum::interfaces::teams::atk_runner::AgentLoginManager;
-use residuum::interfaces::teams::setup_job::get_or_create_manager;
-use residuum::interfaces::teams::setup_types::CleanupRequest;
-use residuum::util::FatalError;
+use residuum_interfaces::teams::atk_runner::AgentLoginManager;
+use residuum_interfaces::teams::setup_job::get_or_create_manager;
+use residuum_interfaces::teams::setup_types::CleanupRequest;
 
 #[derive(Subcommand)]
 pub(super) enum TeamsCommand {
@@ -94,7 +94,7 @@ pub(super) struct AtkScaffoldArgs {
 }
 
 pub(super) async fn run_teams_command(command: &TeamsCommand) -> Result<(), FatalError> {
-    let residuum_root = residuum::config::residuum_root()?;
+    let residuum_root = residuum_config::residuum_root()?;
     run_teams_command_at(&residuum_root, command).await
 }
 
@@ -368,7 +368,7 @@ mod tests {
 
         run_teams_command_at(&residuum_root, &cmd).await.unwrap();
 
-        let store = residuum::config::SecretStore::load(&hub_path).unwrap();
+        let store = residuum_config::SecretStore::load(&hub_path).unwrap();
         assert_eq!(store.get("teams"), Some("plain-text-legacy-pw"));
 
         let patched = tokio::fs::read_to_string(agent_path.join("config.toml"))

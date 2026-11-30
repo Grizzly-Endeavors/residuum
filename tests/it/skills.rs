@@ -6,19 +6,15 @@
 //! covers: residuum-skills, residuum-tools
 
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 
 use std::sync::Arc;
 
-use residuum::agent::Tool;
-use residuum::config::{SkillDir, SkillSource, WorkspaceLayout};
-use residuum::skills::{SkillIndex, SkillState};
-use residuum::tools::skills::{SkillActivateTool, SkillDeactivateTool};
-use residuum::workspace::bootstrap::ensure_workspace;
-use residuum::workspace::team_files::TeamWriteCoordinator;
+use residuum_agent::Tool;
+use residuum_config::{SkillDir, SkillSource, WorkspaceLayout};
+use residuum_skills::{SkillIndex, SkillState};
+use residuum_tools::skills::{SkillActivateTool, SkillDeactivateTool};
+use residuum_workspace::bootstrap::ensure_workspace;
+use residuum_workspace::team_files::TeamWriteCoordinator;
 
 async fn setup_workspace() -> (tempfile::TempDir, WorkspaceLayout) {
     let dir = tempfile::tempdir().unwrap();

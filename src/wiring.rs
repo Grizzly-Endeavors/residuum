@@ -1,17 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::gateway::GatewayLauncher;
-use crate::hub::web::WebAsset;
-use crate::hub::{HubExit, HubInputs};
-use crate::util::FatalError;
+use residuum_core::util::FatalError;
+use residuum_gateway::GatewayLauncher;
+use residuum_hub::web::WebAsset;
+use residuum_hub::{HubExit, HubInputs};
 
 mod embedded {
-    #![expect(
-        clippy::same_name_method,
-        reason = "rust-embed derive generates get/iter methods that shadow trait methods"
-    )]
-
     use rust_embed::Embed;
 
     #[derive(Embed)]
@@ -38,13 +33,13 @@ pub async fn run_hub(root: &Path) -> Result<HubExit, FatalError> {
         on_ready: Box::new(crate::daemon::write_ready_file),
         log_filter: crate::logging::global_filter_handle(),
     };
-    Box::pin(crate::hub::run_hub(inputs)).await
+    Box::pin(residuum_hub::run_hub(inputs)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::{WebAssets, web_asset};
-    use crate::hub::testing::{FIXTURE_HASHED_CSS, FIXTURE_HASHED_JS, FIXTURE_PLAIN_FILES};
+    use residuum_hub::testing::{FIXTURE_HASHED_CSS, FIXTURE_HASHED_JS, FIXTURE_PLAIN_FILES};
 
     #[test]
     fn web_assets_contains_index_html() {

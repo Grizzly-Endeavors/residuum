@@ -1,7 +1,3 @@
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
 #![expect(clippy::expect_used, reason = "test code uses expect for clarity")]
 #![expect(
@@ -13,7 +9,7 @@ use axum::http::HeaderValue;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::*;
-use residuum::hub::agent_watch::{AgentChangeKind, AgentChangeReceiver, MainTurnEnded};
+use residuum_hub::agent_watch::{AgentChangeKind, AgentChangeReceiver, MainTurnEnded};
 use residuum_net::workbench::HubApi;
 
 type PageSocket =
@@ -30,7 +26,7 @@ async fn artifacts_port(hub: &Fixture) -> String {
         &hub.overview,
         reload_tx,
         None,
-        residuum::hub::testing::fixture_assets,
+        residuum_hub::testing::fixture_assets,
     )
     .unwrap();
     let api = HubApi::new();
@@ -47,7 +43,7 @@ async fn artifacts_port(hub: &Fixture) -> String {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    residuum::util::spawn_in_span(async move {
+    residuum_core::util::spawn_in_span(async move {
         axum::serve(listener, router).await.unwrap();
     });
     addr

@@ -3,18 +3,14 @@
 //! session.
 //!
 //! covers: residuum-background, residuum-tools
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 
 use std::sync::Arc;
 
-use residuum::background::testing::{
+use residuum_background::testing::{
     make_sequenced_resources, next_idle, sample_conversation_request, test_runtime_held_idle,
 };
-use residuum::bus::testing::{bus_barrier, next_event};
-use residuum::bus::{SessionAddress, topics};
+use residuum_bus::testing::{bus_barrier, next_event};
+use residuum_bus::{SessionAddress, topics};
 
 #[tokio::test]
 async fn a_conversation_session_s_send_message_to_its_chat_posts() {
@@ -42,18 +38,14 @@ async fn a_conversation_session_s_send_message_to_its_chat_posts() {
     }]);
     let _source = endpoints.conversations().register(
         "discord",
-        Arc::new(residuum::background::testing::BuildsChannel),
+        Arc::new(residuum_background::testing::BuildsChannel),
     );
     let mut resources = make_sequenced_resources(vec!["unused"]);
-    resources.provider = Box::new(residuum::background::testing::SendsToChatProvider {
+    resources.provider = Box::new(residuum_background::testing::SendsToChatProvider {
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
     resources.tools.register(Box::new(
-        residuum::tools::send_message::SendMessageTool::new(
-            endpoints,
-            bus_handle.publisher(),
-            true,
-        ),
+        residuum_tools::send_message::SendMessageTool::new(endpoints, bus_handle.publisher(), true),
     ));
     let address = SessionAddress::from("external-discord-sends");
 

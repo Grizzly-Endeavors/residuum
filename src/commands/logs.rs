@@ -1,7 +1,7 @@
 use residuum::logging::format::{
     LogEntry, LogLevel, format_entry, format_entry_colored, meets_level, module_matches, parse_line,
 };
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 use std::io::Write;
 
 #[derive(clap::Args)]
@@ -149,7 +149,7 @@ fn print_entries(
 #[tracing::instrument(skip_all)]
 pub(super) async fn run_logs_command(args: &LogsArgs) -> Result<(), FatalError> {
     let filter = LogFilter::from_args(args)?;
-    let log_dir = residuum::config::HubPaths::new(residuum::config::default_hub_dir()?).logs_dir();
+    let log_dir = residuum_config::HubPaths::new(residuum_config::default_hub_dir()?).logs_dir();
 
     if !log_dir.exists() {
         println!(

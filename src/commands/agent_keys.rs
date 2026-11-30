@@ -1,9 +1,9 @@
 use std::io::Read as _;
 use std::path::PathBuf;
 
-use residuum::agent_keys::{AgentKeys, KeyCreator};
-use residuum::checkpoints::CheckpointEngine;
-use residuum::util::FatalError;
+use residuum_checkpoints::CheckpointEngine;
+use residuum_config::agent_keys::{AgentKeys, KeyCreator};
+use residuum_core::util::FatalError;
 
 #[derive(clap::Subcommand)]
 pub(super) enum AgentKeysCommand {
@@ -22,7 +22,7 @@ pub(super) enum AgentKeysCommand {
 }
 
 pub(super) async fn run_agent_keys_command(command: &AgentKeysCommand) -> Result<(), FatalError> {
-    run_agent_keys_command_at(residuum::config::default_hub_dir()?, command).await
+    run_agent_keys_command_at(residuum_config::default_hub_dir()?, command).await
 }
 
 async fn run_agent_keys_command_at(
@@ -51,7 +51,7 @@ async fn run_agent_keys_command_at(
                 .map_err(|e| FatalError::Config(format!("couldn't store agent key: {e}")))?;
             println!(
                 "agent key '{name}' saved; commands that name it get ${}",
-                residuum::agent_keys::env_var_for(name)
+                residuum_config::agent_keys::env_var_for(name)
             );
             if let Some(warning) = warning {
                 println!("warning: {warning}");
@@ -154,7 +154,7 @@ mod tests {
 
         let engine = CheckpointEngine::open_for_cli(dir.path()).unwrap();
         let page = engine
-            .list_checkpoints(residuum::checkpoints::RepoKind::Hub, None, None, None, None)
+            .list_checkpoints(residuum_checkpoints::RepoKind::Hub, None, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -166,7 +166,7 @@ mod tests {
         assert!(
             page.items
                 .iter()
-                .all(|c| c.trigger == residuum::checkpoints::CheckpointTrigger::PreConfigWrite)
+                .all(|c| c.trigger == residuum_checkpoints::CheckpointTrigger::PreConfigWrite)
         );
     }
 }

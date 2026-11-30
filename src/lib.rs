@@ -1,29 +1,4 @@
-pub use residuum_a2a as a2a;
-pub use residuum_agent as agent;
-pub use residuum_agent::subconscious;
-pub use residuum_background as background;
-pub use residuum_bus as bus;
-pub use residuum_checkpoints as checkpoints;
-pub use residuum_config as config;
-pub use residuum_config::agent_keys;
-pub use residuum_core::{build_info, util};
-pub use residuum_gateway as gateway;
-pub use residuum_hub as hub;
-pub use residuum_inference as inference;
-pub use residuum_interfaces as interfaces;
-pub use residuum_mcp as mcp;
-pub use residuum_memory as memory;
-pub use residuum_net::{pairing, remote_access};
-pub use residuum_notify as notify;
-pub use residuum_proactivity::{actions, pulse};
-pub use residuum_protocol as protocol;
-pub use residuum_skills as skills;
-pub use residuum_tools as tools;
-pub use residuum_tracing_service as tracing_service;
-pub use residuum_workspace as workspace;
-pub use residuum_workspace::inbox;
-
-pub const BUILD_INFO: build_info::BuildInfo = build_info::BuildInfo {
+pub const BUILD_INFO: residuum_core::build_info::BuildInfo = residuum_core::build_info::BuildInfo {
     version: env!("RESIDUUM_VERSION"),
     commit: option_env!("RESIDUUM_GIT_COMMIT"),
 };

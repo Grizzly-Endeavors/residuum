@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::util::FatalError;
+use residuum_core::util::FatalError;
 
 fn ensure_parent_dir(path: &Path) -> Result<(), FatalError> {
     if let Some(parent) = path.parent() {
@@ -112,9 +112,9 @@ fn is_file_locked(path: &Path) -> Result<bool, FatalError> {
 }
 
 pub fn write_crash_note(msg: &str) {
-    let path = crate::config::default_hub_dir().map_or_else(
+    let path = residuum_config::default_hub_dir().map_or_else(
         |_| std::env::temp_dir().join("residuum-crash.log"),
-        |hub_dir| crate::config::HubPaths::new(hub_dir).crash_log(),
+        |hub_dir| residuum_config::HubPaths::new(hub_dir).crash_log(),
     );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -131,7 +131,8 @@ pub fn write_crash_note(msg: &str) {
 }
 
 pub fn pid_file_path() -> Result<PathBuf, FatalError> {
-    crate::config::default_hub_dir().map(|hub_dir| crate::config::HubPaths::new(hub_dir).pid_file())
+    residuum_config::default_hub_dir()
+        .map(|hub_dir| residuum_config::HubPaths::new(hub_dir).pid_file())
 }
 
 pub fn read_pid_file(path: &Path) -> Result<u32, FatalError> {
@@ -262,7 +263,7 @@ pub const READINESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[must_use]
 pub fn ready_file_path(hub_dir: &Path) -> PathBuf {
-    crate::config::HubPaths::new(hub_dir).ready_file()
+    residuum_config::HubPaths::new(hub_dir).ready_file()
 }
 
 pub fn write_ready_file(hub_dir: &Path) {
@@ -283,7 +284,7 @@ pub fn remove_ready_file(hub_dir: &Path) {
 
 #[must_use]
 pub fn startup_error_path(hub_dir: &Path) -> PathBuf {
-    crate::config::HubPaths::new(hub_dir).startup_error_file()
+    residuum_config::HubPaths::new(hub_dir).startup_error_file()
 }
 
 pub fn write_startup_error(hub_dir: &Path, message: &str) {
@@ -337,7 +338,7 @@ pub fn wait_for_ready(
 
 #[must_use]
 pub fn stderr_log_path(hub_dir: &Path) -> PathBuf {
-    crate::config::HubPaths::new(hub_dir)
+    residuum_config::HubPaths::new(hub_dir)
         .logs_dir()
         .join("serve.stderr.log")
 }
@@ -347,7 +348,7 @@ pub fn spawn_gateway_process(
     args: &[String],
     hub_dir: &Path,
 ) -> std::io::Result<std::process::Child> {
-    let log_dir = crate::config::HubPaths::new(hub_dir).logs_dir();
+    let log_dir = residuum_config::HubPaths::new(hub_dir).logs_dir();
     std::fs::create_dir_all(&log_dir)?;
     let stderr_file = std::fs::OpenOptions::new()
         .create(true)
@@ -376,7 +377,7 @@ pub fn spawn_gateway_process(
 pub fn exec_gateway_process(exe: &Path, args: &[String], hub_dir: &Path) -> std::io::Error {
     use std::os::unix::process::CommandExt;
 
-    let log_dir = crate::config::HubPaths::new(hub_dir).logs_dir();
+    let log_dir = residuum_config::HubPaths::new(hub_dir).logs_dir();
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         return e;
     }

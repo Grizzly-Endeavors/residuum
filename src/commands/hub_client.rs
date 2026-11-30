@@ -1,7 +1,7 @@
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 
 const NOT_RUNNING_MESSAGE: &str = "Residuum isn't running. Start it with `residuum serve`.";
 

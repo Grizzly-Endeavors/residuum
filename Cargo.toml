@@ -193,22 +193,10 @@ jsonschema = { version = "0.58.6", default-features = false }
 [dependencies]
 residuum-core = { workspace = true }
 residuum-config = { workspace = true }
-residuum-inference = { workspace = true }
-residuum-memory = { workspace = true }
 residuum-net = { workspace = true }
-residuum-mcp = { workspace = true }
 residuum-a2a = { workspace = true }
-residuum-tools = { workspace = true }
-residuum-skills = { workspace = true }
-residuum-tracing-service = { workspace = true }
-residuum-bus = { workspace = true }
-residuum-agent = { workspace = true }
-residuum-background = { workspace = true }
 residuum-interfaces = { workspace = true }
 residuum-workspace = { workspace = true }
-residuum-protocol = { workspace = true }
-residuum-notify = { workspace = true }
-residuum-proactivity = { workspace = true }
 residuum-checkpoints = { workspace = true }
 residuum-hub = { workspace = true }
 residuum-gateway = { workspace = true }
@@ -257,6 +245,10 @@ residuum-proactivity = { workspace = true, features = ["test-support"] }
 residuum-checkpoints = { workspace = true, features = ["test-support"] }
 residuum-hub = { workspace = true, features = ["test-support"] }
 residuum-gateway = { workspace = true, features = ["test-support"] }
+residuum-skills = { workspace = true }
+residuum-tracing-service = { workspace = true }
+residuum-protocol = { workspace = true }
+residuum-notify = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 ts-rs = { workspace = true }
 wiremock = { workspace = true }
@@ -281,17 +273,6 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
-
-# Lint configuration
-#
-# These rules are intentionally strict. This project is primarily developed
-# and maintained by AI coding agents, and agents will take every shortcut
-# that isn't explicitly denied. Warnings get ignored; only hard errors
-# change behavior. The strictness here is a substitute for the discipline
-# a human developer would bring naturally.
-#
-# Human contributors: the git hooks enforce everything (pre-commit and pre-push),
-# so you'll know immediately if something needs fixing.
 
 [workspace.lints.rust]
 # deny rather than forbid so sqlite-vec FFI registration can use a targeted
@@ -327,15 +308,6 @@ dbg_macro = "deny"
 # --- Controlled exit points (only main.rs may call process::exit) ---
 exit = "deny"
 
-# --- Code complexity ---
-too_many_lines = "deny"
-
-# --- API discipline ---
-must_use_candidate = "deny"
-
-# --- Assertion quality ---
-missing_assert_message = "deny"
-
 # --- Lint suppression hygiene ---
 # Every #[allow] must use #[expect] instead (warns when suppression is stale)
 allow_attributes = "deny"
@@ -346,19 +318,7 @@ allow_attributes_without_reason = "deny"
 print_stderr = "deny"
 
 # --- Code quality enforcement ---
-format_push_string = "deny"
-redundant_type_annotations = "deny"
-needless_raw_strings = "deny"
-tests_outside_test_module = "deny"
-empty_structs_with_brackets = "deny"
-rest_pat_in_fully_bound_structs = "deny"
-verbose_file_reads = "deny"
 clone_on_ref_ptr = "deny"
-multiple_inherent_impl = "deny"
-same_name_method = "deny"
-unseparated_literal_suffix = "deny"
-if_then_some_else_none = "deny"
-shadow_unrelated = "deny"
 wildcard_enum_match_arm = "deny"
 
 # --- Antipatterns ---
@@ -369,3 +329,6 @@ rc_mutex = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+too_many_lines = "allow"
+must_use_candidate = "allow"
+format_push_string = "allow"

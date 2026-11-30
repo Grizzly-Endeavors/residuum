@@ -14,10 +14,6 @@ use tokio::sync::mpsc;
 
 use residuum_workspace::watch::WatchSet;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one arm per conversation event, each a field-for-field move into its frame"
-)]
 pub(crate) fn main_conversation_frame(event: MainConversationEvent) -> ServerMessage {
     match event {
         MainConversationEvent::TurnStarted { turn_id, origin } => ServerMessage::TurnStarted {

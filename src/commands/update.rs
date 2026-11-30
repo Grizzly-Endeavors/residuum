@@ -1,4 +1,4 @@
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 
 #[derive(clap::Args)]
 pub(super) struct UpdateArgs {
@@ -10,7 +10,7 @@ pub(super) struct UpdateArgs {
 
 #[tracing::instrument(skip_all)]
 pub(super) async fn run_update_command(args: &UpdateArgs) -> Result<(), FatalError> {
-    use residuum::hub::update;
+    use residuum_hub::update;
 
     let current = residuum::BUILD_INFO.version;
     println!("residuum: checking for updates...");
@@ -44,7 +44,7 @@ pub(super) async fn run_update_command(args: &UpdateArgs) -> Result<(), FatalErr
         && residuum::daemon::is_process_running(pid)
     {
         if args.yes {
-            let gateway_addr = super::resolve_gateway_addr(&residuum::config::residuum_root()?);
+            let gateway_addr = super::resolve_gateway_addr(&residuum_config::residuum_root()?);
             let url = format!("http://{gateway_addr}/api/hub/update/restart");
             let response = match super::hub_client::local_hub_client().build() {
                 Ok(client) => client.post(&url).send().await,

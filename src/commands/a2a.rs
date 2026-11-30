@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use residuum::a2a::A2aKeys;
-use residuum::checkpoints::CheckpointEngine;
-use residuum::util::FatalError;
+use residuum_a2a::A2aKeys;
+use residuum_checkpoints::CheckpointEngine;
+use residuum_core::util::FatalError;
 
 #[derive(clap::Subcommand)]
 pub(super) enum A2aCommand {
@@ -32,7 +32,7 @@ pub(super) async fn run_a2a_command(command: &A2aCommand) -> Result<(), FatalErr
 }
 
 async fn run_a2a_keys_command(command: &A2aKeysCommand) -> Result<(), FatalError> {
-    run_a2a_keys_command_at(residuum::config::default_hub_dir()?, command).await
+    run_a2a_keys_command_at(residuum_config::default_hub_dir()?, command).await
 }
 
 async fn run_a2a_keys_command_at(
@@ -179,7 +179,7 @@ mod tests {
 
         let engine = CheckpointEngine::open_for_cli(dir.path()).unwrap();
         let page = engine
-            .list_checkpoints(residuum::checkpoints::RepoKind::Hub, None, None, None, None)
+            .list_checkpoints(residuum_checkpoints::RepoKind::Hub, None, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -191,7 +191,7 @@ mod tests {
         assert!(
             page.items
                 .iter()
-                .all(|c| c.trigger == residuum::checkpoints::CheckpointTrigger::PreConfigWrite)
+                .all(|c| c.trigger == residuum_checkpoints::CheckpointTrigger::PreConfigWrite)
         );
     }
 

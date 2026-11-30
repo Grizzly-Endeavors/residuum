@@ -12,10 +12,6 @@
     clippy::panic,
     reason = "test assertions use panic on unexpected variants"
 )]
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,19 +23,19 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tokio_util::sync::CancellationToken;
 
-use residuum::agent::Agent;
-use residuum::agent::context::PromptContext;
-use residuum::agent::{Tool, ToolRegistry};
-use residuum::bus::interrupt::Interrupt;
-use residuum::bus::{EndpointName, MainConversationEvent, TurnOrigin, spawn_broker, topics};
-use residuum::inference::{
+use residuum_agent::Agent;
+use residuum_agent::context::PromptContext;
+use residuum_agent::{Tool, ToolRegistry};
+use residuum_bus::interrupt::Interrupt;
+use residuum_bus::{EndpointName, MainConversationEvent, TurnOrigin, spawn_broker, topics};
+use residuum_inference::{
     CompletionOptions, InferenceError, InferenceProvider, InferenceResponse, Message, StreamDelta,
     StreamSink, ToolCall, ToolDefinition,
 };
-use residuum::inference::{ToolError, ToolResult};
-use residuum::memory::types::Visibility;
-use residuum::protocol::{ClientMessage, ServerMessage};
-use residuum::workspace::identity::IdentityFiles;
+use residuum_inference::{ToolError, ToolResult};
+use residuum_memory::types::Visibility;
+use residuum_protocol::{ClientMessage, ServerMessage};
+use residuum_workspace::identity::IdentityFiles;
 
 struct MockProvider {
     responses: Vec<String>,
@@ -81,14 +77,14 @@ fn make_agent(responses: Vec<String>) -> Agent {
     Agent::new(
         Box::new(MockProvider::new(responses)),
         ToolRegistry::new(),
-        residuum::mcp::McpRegistry::new_shared(),
+        residuum_mcp::McpRegistry::new_shared(),
         IdentityFiles::default(),
-        residuum::agent::AgentConfig {
+        residuum_agent::AgentConfig {
             options: CompletionOptions::default(),
             tz: chrono_tz::UTC,
             layout: None,
         },
-        residuum::agent::HopCounter::new(0),
+        residuum_agent::HopCounter::new(0),
     )
 }
 
@@ -96,14 +92,14 @@ fn make_agent_with(provider: Box<dyn InferenceProvider>, tools: ToolRegistry) ->
     Agent::new(
         provider,
         tools,
-        residuum::mcp::McpRegistry::new_shared(),
+        residuum_mcp::McpRegistry::new_shared(),
         IdentityFiles::default(),
-        residuum::agent::AgentConfig {
+        residuum_agent::AgentConfig {
             options: CompletionOptions::default(),
             tz: chrono_tz::UTC,
             layout: None,
         },
-        residuum::agent::HopCounter::new(0),
+        residuum_agent::HopCounter::new(0),
     )
 }
 
@@ -211,14 +207,14 @@ async fn start_test_gateway(
     let publisher = bus.publisher();
     let ep = EndpointName::from("ws");
 
-    let file_registry = residuum::hub::file_server::FileRegistry::new("scout");
-    let mut subs = residuum::gateway::websocket::subscriber::WsSubscribers::new(
+    let file_registry = residuum_hub::file_server::FileRegistry::new("scout");
+    let mut subs = residuum_gateway::websocket::subscriber::WsSubscribers::new(
         &bus,
         &bus,
         ep.clone(),
         file_registry,
-        tokio::sync::watch::channel(residuum::workspace::watch::WatchSet::default()).1,
-        &residuum::gateway::turn_journal::TurnJournal::spawn(&bus)
+        tokio::sync::watch::channel(residuum_workspace::watch::WatchSet::default()).1,
+        &residuum_gateway::turn_journal::TurnJournal::spawn(&bus)
             .await
             .unwrap(),
     )
@@ -266,7 +262,7 @@ async fn start_test_gateway(
 async fn run_test_turn_loop(
     mut agent: Agent,
     mut inbound_rx: mpsc::Receiver<InboundMessage>,
-    publisher: residuum::bus::Publisher,
+    publisher: residuum_bus::Publisher,
     ep: EndpointName,
     broadcast_tx: broadcast::Sender<ServerMessage>,
 ) {

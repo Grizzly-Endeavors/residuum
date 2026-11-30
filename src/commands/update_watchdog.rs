@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use residuum::util::FatalError;
+use residuum_core::util::FatalError;
 
 #[derive(clap::Args)]
 pub(super) struct UpdateWatchdogArgs {
@@ -27,7 +27,7 @@ enum WatchdogStart {
 pub(super) async fn run_update_watchdog(args: &UpdateWatchdogArgs) -> Result<(), FatalError> {
     residuum::logging::init_default_tracing();
 
-    let config_dir = residuum::config::default_hub_dir()?;
+    let config_dir = residuum_config::default_hub_dir()?;
     let ready_path = residuum::daemon::ready_file_path(&config_dir);
 
     tracing::info!(
@@ -123,7 +123,7 @@ async fn supervise_until_exit(mut child: std::process::Child) -> Result<(), Fata
     let mut sigint = signal(SignalKind::interrupt())
         .map_err(|e| FatalError::Gateway(format!("failed to register SIGINT handler: {e}")))?;
 
-    let mut wait_task = residuum::util::spawn_blocking_in_span(move || child.wait());
+    let mut wait_task = residuum_core::util::spawn_blocking_in_span(move || child.wait());
 
     let status = loop {
         tokio::select! {
@@ -179,9 +179,9 @@ fn roll_back(
     );
 
     residuum::daemon::remove_ready_file(config_dir);
-    residuum::hub::update::write_rollback_notice(
+    residuum_hub::update::write_rollback_notice(
         config_dir,
-        &residuum::hub::update::RollbackNotice {
+        &residuum_hub::update::RollbackNotice {
             attempted_version: args.target_version.clone(),
             reason: reason.to_string(),
             at: chrono::Utc::now(),
@@ -272,7 +272,7 @@ mod tests {
             "the preserved backup should be consumed by the restore"
         );
 
-        let notice = residuum::hub::update::read_rollback_notice(dir.path()).unwrap();
+        let notice = residuum_hub::update::read_rollback_notice(dir.path()).unwrap();
         assert_eq!(notice.attempted_version, "v2026.09.24");
         assert_eq!(notice.reason, "did not become healthy within 60s");
     }

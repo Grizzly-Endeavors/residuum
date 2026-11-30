@@ -4,10 +4,6 @@
 //! other's changes, and whoever loses is told who changed it.
 //!
 //! covers: residuum-hub, residuum-tools, residuum-checkpoints, residuum-workspace
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
 #![expect(
     clippy::panic,
@@ -22,20 +18,20 @@ use axum::response::Response;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
-use residuum::agent::ToolRegistry;
-use residuum::checkpoints::{CheckpointContext, CheckpointEngine, CheckpointTrigger, RepoKind};
-use residuum::config::paths::TeamPaths;
-use residuum::hub::web::{
+use residuum_agent::ToolRegistry;
+use residuum_checkpoints::{CheckpointContext, CheckpointEngine, CheckpointTrigger, RepoKind};
+use residuum_config::paths::TeamPaths;
+use residuum_hub::web::{
     ConfigApiState, WorkbenchApiState, WorkspaceScope, agent_repair_api_router,
     workbench_api_router,
 };
-use residuum::inference::ToolResult;
-use residuum::tools::testing::tools_for;
-use residuum::workspace::team_files::TeamWriter;
-use residuum::workspace::testing::TeamHub;
-use residuum::workspace::version::version_token;
+use residuum_inference::ToolResult;
 use residuum_net::tunnel::TunnelStatus;
 use residuum_net::workbench::WorkbenchServing;
+use residuum_tools::testing::tools_for;
+use residuum_workspace::team_files::TeamWriter;
+use residuum_workspace::testing::TeamHub;
+use residuum_workspace::version::version_token;
 
 struct Fixture {
     hub: TeamHub,
@@ -369,7 +365,7 @@ async fn a_workbench_delete_takes_the_path_locks_and_records_the_user() {
         dir: workbench.clone(),
         serving: WorkbenchServing::Running { port: 7702 },
         tunnel_status_rx: rx,
-        checkpoints: residuum::checkpoints::testing::test_engine(),
+        checkpoints: residuum_checkpoints::testing::test_engine(),
         team: Some(hub.coordinator.view_for_user(hub.agent_dir("scout"))),
     });
 

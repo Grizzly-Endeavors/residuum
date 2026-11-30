@@ -1,61 +1,52 @@
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-
 use ts_rs::TS;
 
-use residuum::background::team::{
+use residuum_background::team::{
     A2aVisibility, Actor, AgentErrorKind, AgentLastError, AgentState, AgentSummary,
     CreateAgentRequest, DeleteOutcome,
 };
-use residuum::checkpoints::{
+use residuum_checkpoints::{
     CheckpointDetail, CheckpointPage, RepoKind, RepoStats, RestoreOutcome, UndoOutcome,
 };
-use residuum::hub::mail::{
+use residuum_hub::mail::{
     MailAttachment, MailMessage, MailReplyResponse, MailSeen, MailSendResponse, MailSender,
     MailThread, MailThreadPage, MailThreadSummary,
 };
-use residuum::hub::overview::{AgentOverview, OverviewResponse};
-use residuum::hub::push::{
+use residuum_hub::overview::{AgentOverview, OverviewResponse};
+use residuum_hub::push::{
     PatchPushDeviceRequest, PushDevice, PushDeviceList, PushDeviceResponse, PushEvent, PushFailure,
     PushKeyResponse, PushPayload, PushPreferences, PushPreferencesPatch, PushTestResult,
     PutPushDeviceRequest, WebPushSubscription, WebPushSubscriptionKeys,
 };
-use residuum::hub::team_events::{
+use residuum_hub::team_events::{
     TeamEvent, TeamEventKind, TeamEventLevel, TeamEventPage, TeamEventPlace, TeamEventTarget,
 };
-use residuum::hub::types::{
+use residuum_hub::types::{
     AgentActivity, AgentListResponse, AgentPatch, DeletedAgent, DeletedAgentListResponse,
     HubClientMessage, HubEvent, HubSocketFrame, NoticeLevel, RestoreAgentRequest,
 };
-use residuum::inference::{ImageData, MessageAttachment};
-use residuum::interfaces::teams::setup_types::{
+use residuum_inference::{ImageData, MessageAttachment};
+use residuum_interfaces::teams::setup_types::{
     AtkStatus, CleanupFailure, CleanupRequest, CleanupResult, CreatedResources, LogLine, LogStream,
     SetupError, SetupResult, SignInPrompt, SuggestedEndpointSource, TeamsSetupForm, TeamsSetupJob,
     TeamsSetupPhase, TeamsSetupPrereqs, TeamsSetupRedirect, TeamsSetupStart, TeamsSetupState,
     ToolStatus,
 };
-use residuum::pairing::types::{
+use residuum_net::pairing::types::{
     CreatePairingRequestBody, DeviceInfo, DeviceListResponse, HandoffBody, PairLinkResponse,
     PairedResponse, PairingPollResponse, PairingRequestCreated, PairingRequestStatus,
     PairingStateResponse, PendingPairingInfo, PollPairingBody, RecoveryCodeBody,
     RecoveryCodesResponse, RedeemTokenBody, WorkbenchHandoffResponse,
 };
-use residuum::protocol::{
-    ActionInfo, ClientMessage, PulseInfo, ServerMessage, SessionListResponse, WorkbenchInfo,
-};
-use residuum::remote_access::status::{
+use residuum_net::remote_access::status::{
     CertificateInfo, InstanceInfo, JoinProgress, JoinState, PendingJoinInfo, PinInfo,
     RemoteAccessState, RemoteAccessStatus, RemoteHosts, SiblingInfo,
 };
 use residuum_net::workbench::ArtifactSummary;
+use residuum_protocol::{
+    ActionInfo, ClientMessage, PulseInfo, ServerMessage, SessionListResponse, WorkbenchInfo,
+};
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exports all protocol types sequentially into TypeScript"
-)]
 fn export_protocol_types() {
     let out_dir = std::env::var("RESIDUUM_TS_EXPORT_DIR")
         .unwrap_or_else(|_| "web/src/lib/generated".to_owned());

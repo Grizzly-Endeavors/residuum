@@ -1,5 +1,5 @@
-use residuum::config::HubConfig;
-use residuum::util::FatalError;
+use residuum_config::HubConfig;
+use residuum_core::util::FatalError;
 
 use super::ServeArgs;
 use super::startup_config::ensure_hub_config_loads_or_has_fallback;
@@ -11,9 +11,9 @@ enum ForegroundExit {
 
 #[tracing::instrument(skip_all)]
 pub(crate) async fn run_serve_foreground(args: &ServeArgs) -> Result<(), FatalError> {
-    let residuum_root = residuum::config::residuum_root()?;
-    let hub_dir = residuum::config::paths::hub_dir(&residuum_root);
-    let pid_path = residuum::config::HubPaths::new(&hub_dir).pid_file();
+    let residuum_root = residuum_config::residuum_root()?;
+    let hub_dir = residuum_config::paths::hub_dir(&residuum_root);
+    let pid_path = residuum_config::HubPaths::new(&hub_dir).pid_file();
 
     let pid_lock = residuum::daemon::acquire_pid_lock(&pid_path)?;
 
@@ -54,15 +54,15 @@ async fn run_setup_mode() -> Result<ForegroundExit, FatalError> {
             ))
         })?;
     }
-    let hub_dir = residuum::config::paths::hub_dir(&tmp_root);
+    let hub_dir = residuum_config::paths::hub_dir(&tmp_root);
     HubConfig::bootstrap_at(&hub_dir)?;
     println!(
         "setup mode: config will be written under {}",
         tmp_root.display()
     );
     match residuum::wiring::run_hub(&tmp_root).await? {
-        residuum::hub::HubExit::Shutdown => {}
-        residuum::hub::HubExit::Restart => {
+        residuum_hub::HubExit::Shutdown => {}
+        residuum_hub::HubExit::Restart => {
             tracing::warn!(
                 "restart requested in setup mode; exiting instead. Start residuum normally to run the updated binary"
             );
@@ -77,19 +77,19 @@ async fn run_serve_foreground_inner(args: &ServeArgs) -> Result<ForegroundExit, 
         return Box::pin(run_setup_mode()).await;
     }
 
-    let residuum_root = residuum::config::residuum_root()?;
-    let hub_dir = residuum::config::paths::hub_dir(&residuum_root);
+    let residuum_root = residuum_config::residuum_root()?;
+    let hub_dir = residuum_config::paths::hub_dir(&residuum_root);
     HubConfig::bootstrap_at(&hub_dir)?;
 
-    if residuum::config::discover_agents(&residuum_root)?.is_empty() {
+    if residuum_config::discover_agents(&residuum_root)?.is_empty() {
         tracing::info!("no agent found, serving the setup wizard");
     }
 
     ensure_hub_config_loads_or_has_fallback(&residuum_root, &hub_dir)?;
 
     match residuum::wiring::run_hub(&residuum_root).await? {
-        residuum::hub::HubExit::Restart => Ok(ForegroundExit::Restart),
-        residuum::hub::HubExit::Shutdown => Ok(ForegroundExit::Done),
+        residuum_hub::HubExit::Restart => Ok(ForegroundExit::Restart),
+        residuum_hub::HubExit::Shutdown => Ok(ForegroundExit::Done),
     }
 }
 
@@ -99,7 +99,7 @@ async fn run_serve_foreground_inner(args: &ServeArgs) -> Result<ForegroundExit, 
 /// The install path, not `current_exe`: after an update renamed the running
 /// binary aside, Linux reports the renamed old file as `current_exe`.
 fn relaunch_command() -> Result<std::process::Command, FatalError> {
-    let exe = residuum::hub::update::install_path().map_err(|e| {
+    let exe = residuum_hub::update::install_path().map_err(|e| {
         FatalError::Gateway(format!(
             "failed to determine current executable for restart: {e}"
         ))
@@ -122,7 +122,7 @@ fn relaunch(
 
     residuum::daemon::remove_ready_file(&config_dir);
 
-    if let Some(pending) = residuum::hub::update::take_pending_rollback(&config_dir) {
+    if let Some(pending) = residuum_hub::update::take_pending_rollback(&config_dir) {
         return relaunch_with_watchdog(pid_lock, pid_path, &config_dir, &pending);
     }
     relaunch_plain(pid_lock, pid_path)
@@ -142,7 +142,7 @@ fn relaunch_with_watchdog(
     pid_lock: residuum::daemon::PidFileLock,
     pid_path: &std::path::Path,
     config_dir: &std::path::Path,
-    pending: &residuum::hub::update::PendingRollback,
+    pending: &residuum_hub::update::PendingRollback,
 ) -> Result<(), FatalError> {
     let watchdog_args = watchdog_args(pending, std::env::args().skip(1));
     tracing::info!(
@@ -170,7 +170,7 @@ fn relaunch_with_watchdog(
     pid_lock: residuum::daemon::PidFileLock,
     pid_path: &std::path::Path,
     config_dir: &std::path::Path,
-    pending: &residuum::hub::update::PendingRollback,
+    pending: &residuum_hub::update::PendingRollback,
 ) -> Result<(), FatalError> {
     remove_pid_file(pid_path);
     drop(pid_lock);
@@ -193,7 +193,7 @@ fn relaunch_with_watchdog(
 }
 
 fn watchdog_args(
-    pending: &residuum::hub::update::PendingRollback,
+    pending: &residuum_hub::update::PendingRollback,
     serve_args: impl IntoIterator<Item = String>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn the_watchdog_starts_the_install_path_and_keeps_the_preserved_binary_apart() {
         let install = std::env::temp_dir().join("bin").join("residuum");
-        let pending = residuum::hub::update::PendingRollback {
+        let pending = residuum_hub::update::PendingRollback {
             gateway_binary: install.clone(),
             previous_version: "v2026.10.10".to_string(),
             target_version: "v2026.10.12".to_string(),
@@ -278,7 +278,7 @@ mod tests {
         );
         assert_eq!(
             flag_value(&args, "--prev-exe"),
-            residuum::hub::update::previous_binary_path(&install)
+            residuum_hub::update::previous_binary_path(&install)
                 .display()
                 .to_string()
         );
