@@ -20,9 +20,7 @@
 # container mounts the installed playwright-core read-only to run its browser
 # server, so both ends are the same version by construction.
 #
-# The port is published on the host's loopback. A command run under
-# scripts/with-loopback-network.sh, which has a network of its own, reaches it
-# through the Unix socket bridge that script sets up.
+# The port is published on the host's loopback.
 #
 # PLAYWRIGHT_IMAGE_REGISTRY pulls the image from a mirror of mcr.microsoft.com
 # instead, such as the CI cluster's registry; the image path under it is the same.
