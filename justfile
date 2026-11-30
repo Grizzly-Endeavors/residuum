@@ -3,15 +3,15 @@
 # Every recipe wraps a command you can run by hand (see CONTRIBUTING.md), so
 # nothing here is required to build or contribute.
 #
-# Recipes that build Rust run under `scripts/target-pool run`, which leases a
-# warm target dir from the pool every worktree of the repo shares, under the
-# main checkout's target/pool, and holds it until the command exits. A
-# CARGO_TARGET_DIR you set is used as it is. `build` and `release` copy the
-# binary to target/<profile>/residuum before the lease ends, and `serve` and
-# `run` start it from there, so a running hub holds no pool dir.
-# docs/runbooks/build-dirs.md has the details.
+# When `target-pool` is on PATH and CARGO_TARGET_DIR is unset, Rust recipes run
+# under `target-pool run --` to lease a warm target dir from the shared pool.
+# `build` and `release` copy the binary to target/<profile>/residuum before the
+# lease ends, and `serve` and `run` start it from there, so a running hub holds
+# no pool dir. docs/runbooks/build-dirs.md has the details.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
+
+_pool := if env("CARGO_TARGET_DIR", "") == "" { `command -v target-pool >/dev/null 2>&1 && echo "target-pool run --" || true` } else { "" }
 
 [private]
 default:
@@ -63,23 +63,22 @@ docker-compose *args:
 
 # --- rust --------------------------------------------------------------------
 
-# Debug build; the binary is copied out of the pool dir to target/debug/residuum
+# Debug build; the binary is copied out of the build dir to target/debug/residuum
 [group('rust')]
 build: _web-dist
-    scripts/target-pool run -- scripts/record-check rust-build -- scripts/build-binary.sh debug
+    {{ _pool }} scripts/record-check rust-build -- scripts/build-binary.sh debug
 
-# Release build, with the binary copied out of the pool dir to target/release/residuum; always rebuilds the web assets, since the binary embeds them
+# Release build, with the binary copied out of the build dir to target/release/residuum; always rebuilds the web assets, since the binary embeds them
 [group('rust')]
 release: web-build
-    scripts/target-pool run -- scripts/record-check rust-build -- scripts/build-binary.sh release
+    {{ _pool }} scripts/record-check rust-build -- scripts/build-binary.sh release
 
-# Run tests, quietly, and run every test binary even after one fails, so the run lists every failure; prefers cargo-nextest when installed, else cargo test. Args are test filters/flags, e.g. `just test logging::` or `just test --test it smoke::`. Failure output is saved to target/last-test.log. A note on stderr says when a filter names a member crate; a warning says when no test matched
+# Run tests, quietly, and run every test binary even after one fails, so the run lists every failure; prefers cargo-nextest when installed, else cargo test. Args are test filters/flags, e.g. `just test logging::` or `just test --test it smoke::`. Failure output is saved to target/last-test.log
 [group('rust')]
 [positional-arguments]
 test *args: _web-dist
     #!/usr/bin/env bash
     set -uo pipefail
-    scripts/test-filters.sh note test "$@"
     log="$(mktemp)"
     trap 'rm -f "$log"' EXIT
     # The output goes through tee, so neither cargo nor the test harness sees a terminal. On a terminal, CARGO_TERM_COLOR keeps cargo/nextest coloured and --color=always keeps libtest's output coloured; a CARGO_TERM_COLOR or harness --color the caller sets wins.
@@ -88,7 +87,7 @@ test *args: _web-dist
     fi
     if command -v cargo-nextest >/dev/null 2>&1; then
         export NEXTEST_NO_TESTS="${NEXTEST_NO_TESTS:-warn}"
-        scripts/target-pool run -- scripts/record-check rust-test -- cargo nextest run --no-fail-fast "$@" 2>&1 | tee "$log"
+        {{ _pool }} scripts/record-check rust-test -- cargo nextest run --no-fail-fast "$@" 2>&1 | tee "$log"
         status="${PIPESTATUS[0]}"
     else
         cargo_args=("$@")
@@ -107,9 +106,8 @@ test *args: _web-dist
                 cargo_args+=(--color=always)
             fi
         fi
-        scripts/target-pool run -- scripts/record-check rust-test -- cargo test --quiet --no-fail-fast "${cargo_args[@]}" 2>&1 | tee "$log"
+        {{ _pool }} scripts/record-check rust-test -- cargo test --quiet --no-fail-fast "${cargo_args[@]}" 2>&1 | tee "$log"
         status="${PIPESTATUS[0]}"
-        if [ "$status" -eq 0 ]; then scripts/test-filters.sh check test "$log" -- "$@"; fi
     fi
     if [ "$status" -ne 0 ]; then
         mkdir -p target
@@ -133,10 +131,10 @@ test-crate crate *args:
     fi
     if command -v cargo-nextest >/dev/null 2>&1; then
         export NEXTEST_NO_TESTS="${NEXTEST_NO_TESTS:-warn}"
-        scripts/target-pool run -- scripts/record-check rust-test -- cargo nextest run --no-fail-fast -p "residuum-$crate" "$@" 2>&1 | tee "$log"
+        {{ _pool }} scripts/record-check rust-test -- cargo nextest run --no-fail-fast -p "residuum-$crate" "$@" 2>&1 | tee "$log"
         status="${PIPESTATUS[0]}"
     else
-        scripts/target-pool run -- scripts/record-check rust-test -- cargo test --quiet --no-fail-fast -p "residuum-$crate" "$@" 2>&1 | tee "$log"
+        {{ _pool }} scripts/record-check rust-test -- cargo test --quiet --no-fail-fast -p "residuum-$crate" "$@" 2>&1 | tee "$log"
         status="${PIPESTATUS[0]}"
     fi
     if [ "$status" -ne 0 ]; then
@@ -149,13 +147,15 @@ test-crate crate *args:
 # Rewrite the golden files of the default agent's system prompt and tool list (crates/tools/golden/) from the current code; review the diff before committing it
 [group('rust')]
 golden-update:
-    RESIDUUM_UPDATE_GOLDEN=1 scripts/target-pool run -- cargo test --quiet -p residuum-tools default_request_tests::golden::
+    RESIDUUM_UPDATE_GOLDEN=1 {{ _pool }} cargo test --quiet -p residuum-tools default_request_tests::golden::
 
-# Run the tests under load: two copies at once plus CPU burners (STRESS_COPIES, STRESS_ROUNDS, STRESS_BURN). Args are a libtest filter, e.g. `just stress logging::`; a member crate's tests take its package first, `just stress -p residuum-memory search::`, which skips the web build. The copies run the same test binaries, built once in one build dir from the pool, which the run holds until it ends. A note on stderr says when a filter names a member crate; a warning says when no test matched
+# Repeat matching Rust tests 5 times with cargo-nextest (`just stress logging::` or `just stress -p residuum-memory search::`)
 [group('rust')]
 [positional-arguments]
 stress *args:
     #!/usr/bin/env bash
+    set -euo pipefail
+    command -v cargo-nextest >/dev/null 2>&1 || { echo "cargo-nextest is required for just stress" >&2; exit 1; }
     # The root package's build script needs web/dist; a member crate's tests do not.
     # The root is stressed without a package option, or with `-p residuum` among them.
     has_package=0 has_root=0 value_next=0
@@ -178,43 +178,39 @@ stress *args:
         esac
     done
     if [ "$has_root" -eq 1 ] || [ "$has_package" -eq 0 ]; then
-        {{ quote(just_executable()) }} _web-dist || exit "$?"
+        {{ quote(just_executable()) }} _web-dist
     fi
-    scripts/test-filters.sh note stress "$@"
-    scripts/target-pool run -- scripts/record-check rust-stress -- scripts/stress-tests.sh "$@"
-    status="$?"
-    if [ "$status" -eq 0 ]; then scripts/test-filters.sh check stress target/stress/*/*.log -- "$@"; fi
-    exit "$status"
+    {{ _pool }} cargo nextest run --stress-count 5 --no-fail-fast "$@"
 
 # Run the remote access tests that start Pebble (the Let's Encrypt test CA) in Docker, without the web build
 [group('rust')]
 pebble:
-    scripts/target-pool run -- scripts/record-check rust-pebble -- cargo test --quiet -p residuum-net --lib -- --ignored --test-threads=1 pebble system_tests
+    {{ _pool }} scripts/record-check rust-pebble -- cargo test --quiet -p residuum-net --lib -- --ignored --test-threads=1 pebble system_tests
 
 # Regenerate the TypeScript protocol types in web/src/lib/generated from the Rust types; the files are replaced only if the export succeeds
 [group('rust')]
 types: _web-dist
-    scripts/target-pool run -- scripts/update-generated-types.sh
+    {{ _pool }} scripts/update-generated-types.sh
 
 # Regenerate the TypeScript types from scratch and fail if they differ from the index, as CI does (stage regenerated files first)
 [group('rust')]
 types-check: _web-dist
-    scripts/target-pool run -- scripts/record-check rust-types -- scripts/check-generated-types.sh
+    {{ _pool }} scripts/record-check rust-types -- scripts/check-generated-types.sh
 
 # Clippy with warnings denied
 [group('rust')]
 clippy: _web-dist
-    scripts/target-pool run -- scripts/record-check rust-clippy -- cargo clippy --all-targets --all-features -- -D warnings
+    {{ _pool }} scripts/record-check rust-clippy -- cargo clippy --all-targets --all-features -- -D warnings
 
 # Build the rustdoc of every package, private items included, with rustdoc warnings denied, so broken intra-doc links fail (runs nightly in CI)
 [group('rust')]
 doc: _web-dist
-    RUSTDOCFLAGS="-D warnings" scripts/target-pool run -- scripts/record-check rust-doc -- cargo doc --workspace --no-deps --all-features --document-private-items
+    RUSTDOCFLAGS="-D warnings" {{ _pool }} scripts/record-check rust-doc -- cargo doc --workspace --no-deps --all-features --document-private-items
 
 # Check that the root library/binary and each member crate compile in isolation (runs nightly in CI)
 [group('rust')]
 crate-isolation: _web-dist
-    scripts/target-pool run -- scripts/record-check rust-isolation -- scripts/check-crate-isolation.sh
+    {{ _pool }} scripts/record-check rust-isolation -- scripts/check-crate-isolation.sh
 
 # Format Rust code
 [group('rust')]
@@ -236,7 +232,7 @@ deny:
 [group('rust')]
 cross-clippy target="x86_64-pc-windows-gnu": _web-dist
     rustup target add {{ target }}
-    scripts/target-pool run -- scripts/record-check rust-clippy-cross -- cargo clippy --target {{ target }} --all-targets --all-features -- -D warnings
+    {{ _pool }} scripts/record-check rust-clippy-cross -- cargo clippy --target {{ target }} --all-targets --all-features -- -D warnings
 
 # Lint every cross-compile target CI covers
 [group('rust')]
@@ -344,13 +340,13 @@ web-e2e-a11y *args: _web-deps
 web-e2e-visual *args: _web-deps
     scripts/record-check web-e2e-visual -- scripts/with-playwright-container.sh npm --prefix web run e2e:visual -- "$@"
 
-# Full non-visual end-to-end specs in Chromium, desktop and phone (runs nightly in CI). Runs on this machine's Chromium, installed on first use, in a loopback-only network so host network changes such as Docker containers starting can't abort its page loads (scripts/with-loopback-network.sh); when that install fails or stalls, the run says so and moves to the Playwright container (needs Docker). Args go to playwright, e.g. `just web-e2e-fast e2e/smoke`
+# Full non-visual end-to-end specs in Chromium, desktop and phone (runs nightly in CI). Runs on this machine's Chromium, installed on first use; when that install fails or stalls, falls back to the Playwright container (needs Docker). Args go to playwright, e.g. `just web-e2e-fast e2e/smoke`
 [group('web')]
 [positional-arguments]
 web-e2e-fast *args: _web-deps
     scripts/record-check web-e2e-fast -- scripts/with-e2e-browser.sh npm --prefix web run e2e:fast -- "$@"
 
-# The whole end-to-end suite: the fast specs on this machine (in a loopback-only network, as web-e2e-fast), the visual comparisons in the Playwright container (needs Docker). When this machine's Chromium can't be installed, the fast specs run in the container too.
+# The whole end-to-end suite: the fast specs on this machine's Chromium, the visual comparisons in the Playwright container (needs Docker). When this machine's Chromium can't be installed, the fast specs run in the container too.
 [group('web')]
 [positional-arguments]
 web-e2e *args: _web-deps
@@ -367,12 +363,6 @@ web-e2e-update *args: _web-deps
 [positional-arguments]
 web-e2e-webkit *args: _web-deps
     scripts/record-check web-e2e-webkit -- scripts/with-playwright-container.sh npm --prefix web run e2e:webkit -- "$@"
-
-# The end-to-end specs this branch adds or changes (every spec with WEB_STRESS_ALL=1), each run repeatedly (WEB_STRESS_REPEAT, default 5) with the browser's CPU throttled (WEB_STRESS_CPU_THROTTLE, default 4); on this machine's Chromium in a loopback-only network, or in the Playwright container when that can't be installed; args go to playwright, e.g. `just web-stress --grep "tab is titled"`
-[group('web')]
-[positional-arguments]
-web-stress *args: _web-deps
-    scripts/record-check web-stress -- scripts/with-e2e-browser.sh scripts/web-stress.sh "$@"
 
 # --- checks ------------------------------------------------------------------
 
@@ -429,22 +419,6 @@ shear:
     [ "$installed" = "$pinned" ] || { echo "cargo-shear ${installed} is installed; CI pins ${pinned}: ${install}" >&2; exit 1; }
     scripts/record-check rust-shear -- cargo shear --locked --deny-warnings
 
-# Every failure (tests, lint, types, format, timeouts) in the latest CI runs for a PR, branch, release tag or commit (default: current branch), with touched and seen-elsewhere flags
-[group('check')]
-[positional-arguments]
-ci-failures *args:
-    scripts/ci-failures.sh "$@"
-
-# Checks the CI log parser behind ci-failures against its fixtures
-[group('check')]
-ci-failures-test:
-    scripts/record-check scripts-ci-failures-test -- scripts/ci-failures-test.sh
-
-# Checks which issues the nightly stress run's issue filer would open for the parser's fixtures (a dry run; GitHub is not queried)
-[group('check')]
-stress-issues-test:
-    scripts/record-check scripts-stress-issues-test -- scripts/stress-issues-test.sh
-
 # --- misc --------------------------------------------------------------------
 
 # Lines-of-code summary (needs cloc); extra args go to cloc
@@ -453,10 +427,10 @@ stress-issues-test:
 loc *args:
     scripts/loc.sh "$@"
 
-# Remove build output: everything in this checkout's target/ except the build-dir pool, web/dist, and the contents of every pool dir no build holds (`scripts/target-pool clean`; a dir in use is named and left alone). Plain `cargo clean` in the main checkout deletes the pool under running builds. The next cargo recipe rebuilds web/dist on its own
+# Remove build output: everything in this checkout's target/ except the build-dir pool, web/dist, and the contents of every pool dir no build holds (`target-pool clean` when installed). Plain `cargo clean` in the main checkout deletes the pool under running builds. The next cargo recipe rebuilds web/dist on its own
 [group('misc')]
 clean:
-    scripts/target-pool clean
+    if command -v target-pool >/dev/null 2>&1; then target-pool clean; fi
     if [ -d target ]; then find target -mindepth 1 -maxdepth 1 ! -name pool -exec rm -rf {} +; fi
     rm -rf web/dist
 

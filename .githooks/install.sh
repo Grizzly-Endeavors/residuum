@@ -26,13 +26,13 @@ GIT_COMMON_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-com
 HOOK_DIR="$GIT_COMMON_DIR/hooks"
 mkdir -p "$HOOK_DIR"
 
-for hook in pre-commit commit-msg post-commit; do
-    chmod +x "$SCRIPT_DIR/$hook"
-    # Write beside the target, then rename over it. rename(2) replaces a symlink
-    # entry rather than writing through it, so an old symlink to the tracked hook
-    # is left alone and the swap is atomic.
-    tmp="$(mktemp "$HOOK_DIR/.$hook.XXXXXX")"
-    cat >"$tmp" <<'SHIM'
+hook=pre-commit
+chmod +x "$SCRIPT_DIR/$hook"
+# Write beside the target, then rename over it. rename(2) replaces a symlink
+# entry rather than writing through it, so an old symlink to the tracked hook
+# is left alone and the swap is atomic.
+tmp="$(mktemp "$HOOK_DIR/.$hook.XXXXXX")"
+cat >"$tmp" <<'SHIM'
 #!/usr/bin/env bash
 #
 # Dispatcher for a git hook, written by .githooks/install.sh. Git runs hooks from
@@ -54,14 +54,13 @@ if [ ! -f "$target" ]; then
 fi
 exec "$target" "$@"
 SHIM
-    # mktemp creates the file 0600, and bash must be able to read a script to run it.
-    chmod 755 "$tmp"
-    mv -f "$tmp" "$HOOK_DIR/$hook"
-    echo "installed $hook"
-done
+# mktemp creates the file 0600, and bash must be able to read a script to run it.
+chmod 755 "$tmp"
+mv -f "$tmp" "$HOOK_DIR/$hook"
+echo "installed $hook"
 
-# Remove retired pre-push shim from earlier installs; the merge queue is the single gate.
-rm -f "$HOOK_DIR/pre-push"
+# Remove retired shims from earlier installs.
+rm -f "$HOOK_DIR/pre-push" "$HOOK_DIR/commit-msg" "$HOOK_DIR/post-commit"
 
 # core.hooksPath, if set, wins over .git/hooks and would bypass the shims above.
 # Clear it so there is exactly one place hooks come from.

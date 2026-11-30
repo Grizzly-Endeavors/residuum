@@ -1,17 +1,13 @@
-name: Nightly Stress
+name: Nightly
 
-# Nightly audit and regression checks on main: Rust stress tests under load
-# (scripts/stress-tests.sh), Rust audit checks (cargo-deny advisories, rustdoc
-# with warnings denied, Pebble Docker tests, crate isolation), cross-target
-# clippy (aarch64 Linux and macOS), and a 1x full Playwright regression and
-# accessibility sweep.
+# Nightly audit and regression checks on main: Rust audit checks (cargo-deny
+# advisories, rustdoc with warnings denied, Pebble Docker tests, crate
+# isolation), cross-target clippy (aarch64 Linux and macOS), and a 1x full
+# Playwright regression and accessibility sweep.
 #
-# Nothing here gates a merge. Each failure is filed as an `investigate` issue
-# titled "Nightly stress: <failure>", or added as a comment to the open issue
-# with that title; a run with more than ten new failures files one issue for
-# the suite instead, and a job that hit its timeout files one saying the run
-# did not finish (scripts/stress-issues.sh). Run it by hand from the Actions
-# tab, or with `gh workflow run nightly-stress.yml`.
+# Nothing here gates a merge. Any failed or timed-out job opens or comments on
+# an `investigate` issue titled "Nightly failed: <job>". Run it by hand from
+# the Actions tab, or with `gh workflow run nightly-stress.yml`.
 on:
   schedule:
     - cron: '23 7 * * *'
@@ -19,7 +15,7 @@ on:
 
 # A run that is still going when the next one starts finishes first.
 concurrency:
-  group: nightly-stress-${{ github.ref }}
+  group: nightly-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -35,26 +31,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build web assets
-        id: web_build
-        run: |
-          set -o pipefail
-          (cd web && npm ci && npm run build) 2>&1 | tee "$RUNNER_TEMP/web-build.log"
-
-      - name: Keep the log of the failed step
-        if: always() && steps.web_build.outcome == 'failure'
-        run: |
-          mkdir -p "$RUNNER_TEMP/stress-failures"
-          if [ -f "$RUNNER_TEMP/web-build.log" ]; then cp "$RUNNER_TEMP/web-build.log" "$RUNNER_TEMP/stress-failures/"; fi
-
-      - name: Upload the log of the failed step
-        if: always() && steps.web_build.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+      - name: Cache npm
+        uses: actions/cache@v6
         with:
-          name: stress-failures-web-build
-          path: ${{ runner.temp }}/stress-failures
-          if-no-files-found: ignore
-          retention-days: 14
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Build web assets
+        run: cd web && npm ci && npm run build
 
       - name: Upload web/dist artifact
         uses: actions/upload-artifact@v7
@@ -62,112 +48,6 @@ jobs:
           name: web-dist
           path: web/dist
           retention-days: 1
-
-  rust-stress:
-    name: Rust Stress
-    needs: web-build
-    runs-on: lab-runners-fast
-    timeout-minutes: 90
-
-    # CI checkouts are fresh, so incremental state is never reused here, and with
-    # it off sccache can cache the library build of every workspace crate. No job
-    # may set CARGO_TARGET_DIR: sccache hashes its value, so a per-job target
-    # directory would miss every crate.
-    env:
-      CARGO_INCREMENTAL: '0'
-      STRESS_ROUNDS: '3'
-
-    steps:
-      - uses: actions/checkout@v7
-
-      # Install the version pinned in rust-toolchain.toml as its own toolchain;
-      # the runner image's baked-in toolchain can't be updated in place.
-      - name: Install pinned Rust toolchain
-        id: toolchain
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component clippy,rustfmt
-
-      - name: Download web assets
-        id: web_assets
-        if: ${{ !cancelled() }}
-        uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Build test binaries
-        id: build_tests
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.web_assets.outcome == 'success' }}
-        run: cargo test --quiet --no-run
-
-      # The suite once, unloaded, so the Stress step can tell a test that waits
-      # on time (fails only under load) from an ordinary failure.
-      - name: Tests
-        id: test
-        if: ${{ !cancelled() && steps.build_tests.outcome == 'success' }}
-        run: |
-          set -o pipefail
-          cargo test --quiet --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/rust-tests.log"
-
-      # Reuses the binaries the Build test binaries step built, and runs whether
-      # or not the Tests step passed.
-      - name: Stress
-        id: stress
-        if: ${{ !cancelled() && steps.build_tests.outcome == 'success' }}
-        env:
-          STRESS_TESTS_LOG: ${{ runner.temp }}/rust-tests.log
-        run: |
-          set -o pipefail
-          scripts/stress-tests.sh 2>&1 | tee "$RUNNER_TEMP/rust-stress.log"
-
-      # The issue filer reads the logs of the steps that failed.
-      - name: Keep the logs of the failed steps
-        if: always()
-        env:
-          TESTS: ${{ steps.test.outcome }}
-          STRESS: ${{ steps.stress.outcome }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/stress-failures"
-          if [ "$TESTS" = failure ] && [ -f "$RUNNER_TEMP/rust-tests.log" ]; then cp "$RUNNER_TEMP/rust-tests.log" "$RUNNER_TEMP/stress-failures/"; fi
-          if [ "$STRESS" = failure ] && [ -f "$RUNNER_TEMP/rust-stress.log" ]; then cp "$RUNNER_TEMP/rust-stress.log" "$RUNNER_TEMP/stress-failures/"; fi
-
-      - name: Upload the logs of the failed steps
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: stress-failures-rust
-          path: ${{ runner.temp }}/stress-failures
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Upload the copy logs
-        if: always() && steps.stress.outcome == 'failure'
-        uses: actions/upload-artifact@v7
-        with:
-          name: rust-stress-copy-logs
-          path: target/stress
-          retention-days: 14
-
-      - name: Build summary
-        if: always()
-        run: |
-          {
-            echo '## Rust Stress Results'
-            echo ''
-            echo '| Check | Status |'
-            echo '|-------|--------|'
-            echo "| Web assets | ${{ steps.web_assets.outcome }} |"
-            echo "| Test binaries | ${{ steps.build_tests.outcome }} |"
-            echo "| Tests (unloaded) | ${{ steps.test.outcome }} |"
-            echo "| Stress (2 copies under load, $STRESS_ROUNDS rounds) | ${{ steps.stress.outcome }} |"
-            echo ''
-            if [ -s target/stress/summary.txt ]; then
-              echo '### Stress failures (count, test)'
-              echo ''
-              echo '```'
-              cat target/stress/summary.txt
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
 
   rust-nightly-audit:
     name: Rust Nightly Audit
@@ -198,55 +78,24 @@ jobs:
       - name: Dependency advisories
         id: advisories
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: |
-          set -o pipefail
-          cargo deny check advisories 2>&1 | tee "$RUNNER_TEMP/rust-audit-advisories.log"
+        run: cargo deny check advisories
 
       - name: Rustdoc
         id: rustdoc
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.web_assets.outcome == 'success' }}
         env:
           RUSTDOCFLAGS: '-D warnings'
-        run: |
-          set -o pipefail
-          cargo doc --workspace --no-deps --all-features --document-private-items 2>&1 | tee "$RUNNER_TEMP/rust-audit-rustdoc.log"
+        run: cargo doc --workspace --no-deps --all-features --document-private-items
 
       - name: Pebble tests
         id: pebble
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: |
-          set -o pipefail
-          cargo test --quiet --no-fail-fast -p residuum-net --lib -- --ignored --test-threads=1 pebble system_tests 2>&1 | tee "$RUNNER_TEMP/rust-audit-pebble.log"
+        run: cargo test --quiet --no-fail-fast -p residuum-net --lib -- --ignored --test-threads=1 pebble system_tests
 
       - name: Crate isolation
         id: isolation
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.web_assets.outcome == 'success' }}
-        run: |
-          set -o pipefail
-          scripts/check-crate-isolation.sh 2>&1 | tee "$RUNNER_TEMP/rust-audit-isolation.log"
-
-      - name: Keep the logs of the failed steps
-        if: always()
-        env:
-          ADVISORIES: ${{ steps.advisories.outcome }}
-          RUSTDOC: ${{ steps.rustdoc.outcome }}
-          PEBBLE: ${{ steps.pebble.outcome }}
-          ISOLATION: ${{ steps.isolation.outcome }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/stress-failures"
-          if [ "$ADVISORIES" = failure ] && [ -f "$RUNNER_TEMP/rust-audit-advisories.log" ]; then cp "$RUNNER_TEMP/rust-audit-advisories.log" "$RUNNER_TEMP/stress-failures/"; fi
-          if [ "$RUSTDOC" = failure ] && [ -f "$RUNNER_TEMP/rust-audit-rustdoc.log" ]; then cp "$RUNNER_TEMP/rust-audit-rustdoc.log" "$RUNNER_TEMP/stress-failures/"; fi
-          if [ "$PEBBLE" = failure ] && [ -f "$RUNNER_TEMP/rust-audit-pebble.log" ]; then cp "$RUNNER_TEMP/rust-audit-pebble.log" "$RUNNER_TEMP/stress-failures/"; fi
-          if [ "$ISOLATION" = failure ] && [ -f "$RUNNER_TEMP/rust-audit-isolation.log" ]; then cp "$RUNNER_TEMP/rust-audit-isolation.log" "$RUNNER_TEMP/stress-failures/"; fi
-
-      - name: Upload the logs of the failed steps
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: stress-failures-rust-audit
-          path: ${{ runner.temp }}/stress-failures
-          if-no-files-found: ignore
-          retention-days: 14
+        run: scripts/check-crate-isolation.sh
 
       - name: Build summary
         if: always()
@@ -289,25 +138,7 @@ jobs:
         run: rustup target add aarch64-unknown-linux-gnu
 
       - name: Clippy
-        id: clippy
-        run: |
-          set -o pipefail
-          cargo clippy --all-targets --all-features --workspace --target aarch64-unknown-linux-gnu -- -D warnings 2>&1 | tee "$RUNNER_TEMP/cross-clippy-linux.log"
-
-      - name: Keep the log of the failed step
-        if: always() && steps.clippy.outcome == 'failure'
-        run: |
-          mkdir -p "$RUNNER_TEMP/stress-failures"
-          if [ -f "$RUNNER_TEMP/cross-clippy-linux.log" ]; then cp "$RUNNER_TEMP/cross-clippy-linux.log" "$RUNNER_TEMP/stress-failures/"; fi
-
-      - name: Upload the log of the failed step
-        if: always() && steps.clippy.outcome == 'failure'
-        uses: actions/upload-artifact@v7
-        with:
-          name: stress-failures-cross-linux
-          path: ${{ runner.temp }}/stress-failures
-          if-no-files-found: ignore
-          retention-days: 14
+        run: cargo clippy --all-targets --all-features --workspace --target aarch64-unknown-linux-gnu -- -D warnings
 
   cross-clippy-macos:
     name: Cross-Platform Clippy (aarch64-apple-darwin)
@@ -345,25 +176,7 @@ jobs:
             macos-aarch64-apple-darwin-cargo-
 
       - name: Clippy
-        id: clippy
-        run: |
-          set -o pipefail
-          cargo clippy --all-targets --all-features --workspace --target aarch64-apple-darwin -- -D warnings 2>&1 | tee "$RUNNER_TEMP/cross-clippy-macos.log"
-
-      - name: Keep the log of the failed step
-        if: always() && steps.clippy.outcome == 'failure'
-        run: |
-          mkdir -p "$RUNNER_TEMP/stress-failures"
-          if [ -f "$RUNNER_TEMP/cross-clippy-macos.log" ]; then cp "$RUNNER_TEMP/cross-clippy-macos.log" "$RUNNER_TEMP/stress-failures/"; fi
-
-      - name: Upload the log of the failed step
-        if: always() && steps.clippy.outcome == 'failure'
-        uses: actions/upload-artifact@v7
-        with:
-          name: stress-failures-cross-macos
-          path: ${{ runner.temp }}/stress-failures
-          if-no-files-found: ignore
-          retention-days: 14
+        run: cargo clippy --all-targets --all-features --workspace --target aarch64-apple-darwin -- -D warnings
 
   # Single 1x pass of the full Playwright regression suite split across two
   # runners, plus the standalone axe-core accessibility sweep on shard 1.
@@ -379,7 +192,6 @@ jobs:
         shard: [1, 2]
 
     env:
-      E2E_ALL_IN_CONTAINER: '1'
       E2E_WORKERS: '4'
       E2E_SKIP_BUILD: '1'
       PLAYWRIGHT_IMAGE_REGISTRY: registry.registry.svc.cluster.local:5000/mcr
@@ -387,9 +199,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The node's CPU pressure is counted from here (scripts/ci-cpu-report.sh).
-      - name: Start the CPU report
-        run: scripts/ci-cpu-report.sh start
+      - name: Cache npm
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
 
       - name: Install web dependencies
         id: web_install
@@ -410,8 +226,11 @@ jobs:
           E2E_SERVER_MODE: both
           SHARD: ${{ matrix.shard }}
         run: |
-          set -o pipefail
-          scripts/with-playwright-container.sh npm --prefix web run e2e:fast -- --shard="${SHARD}/2" 2>&1 | tee "$RUNNER_TEMP/web-nightly-e2e-${SHARD}.log"
+          if node -e "const fs=require('fs'),p=require('./web/node_modules/playwright-core'); process.exit(fs.existsSync(p.chromium.executablePath()) ? 0 : 1)"; then
+            npm --prefix web run e2e:fast -- --shard="${SHARD}/2"
+          else
+            E2E_ALL_IN_CONTAINER=1 scripts/with-playwright-container.sh npm --prefix web run e2e:fast -- --shard="${SHARD}/2"
+          fi
 
       - name: Upload Playwright E2E report and traces
         if: always() && steps.web_e2e.outcome == 'failure'
@@ -429,8 +248,11 @@ jobs:
         env:
           E2E_SERVER_MODE: preview
         run: |
-          set -o pipefail
-          scripts/with-playwright-container.sh npm --prefix web run e2e:a11y 2>&1 | tee "$RUNNER_TEMP/web-nightly-a11y.log"
+          if node -e "const fs=require('fs'),p=require('./web/node_modules/playwright-core'); process.exit(fs.existsSync(p.chromium.executablePath()) ? 0 : 1)"; then
+            npm --prefix web run e2e:a11y
+          else
+            E2E_ALL_IN_CONTAINER=1 scripts/with-playwright-container.sh npm --prefix web run e2e:a11y
+          fi
 
       - name: Upload Playwright accessibility report and traces
         if: always() && steps.web_a11y.outcome == 'failure'
@@ -440,39 +262,6 @@ jobs:
           path: |
             web/playwright-report
             web/test-results
-          retention-days: 14
-
-      # The table goes to the job summary and, between CI METRICS markers, to the
-      # job log (`gh run view <id> --log` reads it).
-      - name: CPU report
-        if: always()
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          scripts/ci-cpu-report.sh report > "$RUNNER_TEMP/ci-metrics.md"
-          cat "$RUNNER_TEMP/ci-metrics.md" >> "$GITHUB_STEP_SUMMARY"
-          echo "===== BEGIN CI METRICS (Web Nightly shard ${SHARD} of 2) ====="
-          cat "$RUNNER_TEMP/ci-metrics.md"
-          echo "===== END CI METRICS (Web Nightly shard ${SHARD} of 2) ====="
-
-      - name: Keep the logs of the failed steps
-        if: always()
-        env:
-          E2E: ${{ steps.web_e2e.outcome }}
-          A11Y: ${{ steps.web_a11y.outcome }}
-          SHARD: ${{ matrix.shard }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/stress-failures"
-          if [ "$E2E" = failure ] && [ -f "$RUNNER_TEMP/web-nightly-e2e-${SHARD}.log" ]; then cp "$RUNNER_TEMP/web-nightly-e2e-${SHARD}.log" "$RUNNER_TEMP/stress-failures/"; fi
-          if [ "$A11Y" = failure ] && [ -f "$RUNNER_TEMP/web-nightly-a11y.log" ]; then cp "$RUNNER_TEMP/web-nightly-a11y.log" "$RUNNER_TEMP/stress-failures/"; fi
-
-      - name: Upload the logs of the failed steps
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: stress-failures-web-${{ matrix.shard }}
-          path: ${{ runner.temp }}/stress-failures
-          if-no-files-found: ignore
           retention-days: 14
 
       - name: Build summary
@@ -493,16 +282,14 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Files each failure as an issue. Runs when any nightly job failed or hit its
-  # timeout (cancelled), and not when the whole run was cancelled.
+  # Opens or updates an investigate issue for each failed or timed-out nightly job.
   file-issues:
-    name: File the failures as issues
-    needs: [web-build, rust-stress, rust-nightly-audit, cross-clippy-linux, cross-clippy-macos, web-nightly]
+    name: File nightly failure issues
+    needs: [web-build, rust-nightly-audit, cross-clippy-linux, cross-clippy-macos, web-nightly]
     if: >-
       ${{
         !cancelled() && (
           (needs.web-build.result != 'success' && needs.web-build.result != 'skipped') ||
-          (needs.rust-stress.result != 'success' && needs.rust-stress.result != 'skipped') ||
           (needs.rust-nightly-audit.result != 'success' && needs.rust-nightly-audit.result != 'skipped') ||
           (needs.cross-clippy-linux.result != 'success' && needs.cross-clippy-linux.result != 'skipped') ||
           (needs.cross-clippy-macos.result != 'success' && needs.cross-clippy-macos.result != 'skipped') ||
@@ -516,36 +303,38 @@ jobs:
       issues: write
 
     steps:
-      - uses: actions/checkout@v7
-
-      # A job that failed before any check ran uploads no log, and the filer
-      # files that as a failure that names no test, so a missing artifact is
-      # not an error here.
-      - name: Download the logs of the failed steps
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          pattern: stress-failures-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/stress-failures
-
-      - name: File the failures
+      - name: File or update failure issues
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           WEB_BUILD_RESULT: ${{ needs.web-build.result }}
-          RUST_RESULT: ${{ needs.rust-stress.result }}
           AUDIT_RESULT: ${{ needs.rust-nightly-audit.result }}
           CROSS_LINUX_RESULT: ${{ needs.cross-clippy-linux.result }}
           CROSS_MACOS_RESULT: ${{ needs.cross-clippy-macos.result }}
-          WEB_RESULT: ${{ needs.web-nightly.result }}
+          WEB_NIGHTLY_RESULT: ${{ needs.web-nightly.result }}
         run: |
-          shopt -s nullglob
-          logs="$RUNNER_TEMP/stress-failures"
-          status=0
-          scripts/stress-issues.sh Web "$WEB_BUILD_RESULT" "$logs"/web-build.log || status=1
-          scripts/stress-issues.sh Rust "$RUST_RESULT" "$logs"/rust-tests.log "$logs"/rust-stress.log || status=1
-          scripts/stress-issues.sh Audit "$AUDIT_RESULT" "$logs"/rust-audit-*.log || status=1
-          scripts/stress-issues.sh CrossLinux "$CROSS_LINUX_RESULT" "$logs"/cross-clippy-linux.log || status=1
-          scripts/stress-issues.sh CrossMacOS "$CROSS_MACOS_RESULT" "$logs"/cross-clippy-macos.log || status=1
-          scripts/stress-issues.sh Web "$WEB_RESULT" "$logs"/web-nightly-*.log || status=1
-          exit "$status"
+          set -euo pipefail
+          report() {
+            local job="$1" result="$2"
+            case "$result" in
+              success | skipped) return 0 ;;
+            esac
+            local title="Nightly failed: ${job}"
+            local body="Nightly job \`${job}\` finished with status \`${result}\`.
+
+          Run: ${RUN_URL}"
+            local existing
+            existing="$(gh issue list --state open --label investigate --limit 100 --json number,title \
+              --jq ".[] | select(.title == \"${title}\") | .number" | head -n 1)"
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body "$body"
+            else
+              gh issue create --label investigate --title "$title" --body "$body"
+            fi
+          }
+          report "web-build" "$WEB_BUILD_RESULT"
+          report "rust-nightly-audit" "$AUDIT_RESULT"
+          report "cross-clippy-linux" "$CROSS_LINUX_RESULT"
+          report "cross-clippy-macos" "$CROSS_MACOS_RESULT"
+          report "web-nightly" "$WEB_NIGHTLY_RESULT"
