@@ -1,7 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
 import { MAIL_SEED } from "../../mock/data/mail";
 import { MAX_UPLOAD_BYTES } from "../../mock/mail";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectFileOpen, expectFileRendered } from "../support/lazy";
 
@@ -125,44 +124,47 @@ async function toList(page: Page, isMobile: boolean): Promise<void> {
 }
 
 test.describe("the folders and the agent filter", () => {
-  test("list each folder's conversations, with who they are with", async ({ page, isMobile }) => {
-    await page.goto("/inbox");
-    await expect(rows(page)).toHaveCount(6);
-    await expect(row(page, "Deploy tomorrow", "atlas")).toHaveAccessibleName(/, unread/);
-    await expect(row(page, "Deploy tomorrow", "scout")).toHaveAccessibleName(/, unread/);
-    await expect(row(page, "Daily Digest", "atlas")).not.toHaveAccessibleName(/unread/);
-    await expect(row(page, "Research: local-first sync libraries", "scout")).toHaveAccessibleName(
-      /has attachments/,
-    );
-    await expect(row(page, "Wiki audit: stale pages", "atlas, scout")).toHaveAccessibleName(
-      /4 messages/,
-    );
-    await expect(folder(page, "Inbox")).toHaveAccessibleName("Inbox 2 unread");
-    await expect(folder(page, "Inbox")).toHaveAttribute("aria-current", "page");
-    await expect(inboxLink(page, isMobile)).toHaveAccessibleName("Inbox 2 unread");
-    // The list with its rows, on a phone as well as a desktop.
-    await expectNoAxeViolations(page);
+  test(
+    "list each folder's conversations, with who they are with",
+    { tag: "@critical" },
+    async ({ page, isMobile }) => {
+      await page.goto("/inbox");
+      await expect(rows(page)).toHaveCount(6);
+      await expect(row(page, "Deploy tomorrow", "atlas")).toHaveAccessibleName(/, unread/);
+      await expect(row(page, "Deploy tomorrow", "scout")).toHaveAccessibleName(/, unread/);
+      await expect(row(page, "Daily Digest", "atlas")).not.toHaveAccessibleName(/unread/);
+      await expect(row(page, "Research: local-first sync libraries", "scout")).toHaveAccessibleName(
+        /has attachments/,
+      );
+      await expect(row(page, "Wiki audit: stale pages", "atlas, scout")).toHaveAccessibleName(
+        /4 messages/,
+      );
+      await expect(folder(page, "Inbox")).toHaveAccessibleName("Inbox 2 unread");
+      await expect(folder(page, "Inbox")).toHaveAttribute("aria-current", "page");
+      await expect(inboxLink(page, isMobile)).toHaveAccessibleName("Inbox 2 unread");
+      // The list with its rows, on a phone as well as a desktop.
 
-    // Sent holds what you wrote, worded by who it went to.
-    await folder(page, "Sent").click();
-    await expect.poll(() => address(page)).toBe("/inbox?folder=sent");
-    await expect(folder(page, "Sent")).toHaveAttribute("aria-current", "page");
-    await expect(rows(page)).toHaveCount(3);
-    await expect(row(page, CHANGELOG.subject, "To drifter")).toBeVisible();
-    await expect(row(page, AUDIT.subject, "To atlas, scout")).toBeVisible();
-    await expect(row(page, "Backup rotation", "To atlas")).toBeVisible();
+      // Sent holds what you wrote, worded by who it went to.
+      await folder(page, "Sent").click();
+      await expect.poll(() => address(page)).toBe("/inbox?folder=sent");
+      await expect(folder(page, "Sent")).toHaveAttribute("aria-current", "page");
+      await expect(rows(page)).toHaveCount(3);
+      await expect(row(page, CHANGELOG.subject, "To drifter")).toBeVisible();
+      await expect(row(page, AUDIT.subject, "To atlas, scout")).toBeVisible();
+      await expect(row(page, "Backup rotation", "To atlas")).toBeVisible();
 
-    await folder(page, "Archived").click();
-    await expect.poll(() => address(page)).toBe("/inbox?folder=archived");
-    await expect(rows(page)).toHaveCount(3);
-    await expect(row(page, "Backup rotation", "atlas")).toBeVisible();
-    await expect(row(page, "Last week's digest", "atlas")).toBeVisible();
-    await expect(row(page, "Last week's digest", "scout")).toBeVisible();
+      await folder(page, "Archived").click();
+      await expect.poll(() => address(page)).toBe("/inbox?folder=archived");
+      await expect(rows(page)).toHaveCount(3);
+      await expect(row(page, "Backup rotation", "atlas")).toBeVisible();
+      await expect(row(page, "Last week's digest", "atlas")).toBeVisible();
+      await expect(row(page, "Last week's digest", "scout")).toBeVisible();
 
-    await folder(page, "Inbox").click();
-    await expect.poll(() => address(page)).toBe("/inbox");
-    await expect(rows(page)).toHaveCount(6);
-  });
+      await folder(page, "Inbox").click();
+      await expect.poll(() => address(page)).toBe("/inbox");
+      await expect(rows(page)).toHaveCount(6);
+    },
+  );
 
   test("the filter shows one agent's conversations, in whichever folder is open", async ({
     page,
@@ -214,34 +216,38 @@ test.describe("the folders and the agent filter", () => {
 });
 
 test.describe("reading a thread", () => {
-  test("opening one marks it read, and the unread count drops", async ({ page, isMobile }) => {
-    await page.goto("/inbox");
-    const count = inboxLink(page, isMobile);
-    await expect(count).toHaveAccessibleName("Inbox 2 unread");
+  test(
+    "opening one marks it read, and the unread count drops",
+    { tag: "@critical" },
+    async ({ page, isMobile }) => {
+      await page.goto("/inbox");
+      const count = inboxLink(page, isMobile);
+      await expect(count).toHaveAccessibleName("Inbox 2 unread");
 
-    await row(page, "Deploy tomorrow", "atlas").click();
-    await expect.poll(() => address(page)).toBe("/inbox?thread=atlas/user/mock_1");
-    await expect(heading(page, "Deploy tomorrow")).toBeVisible();
-    await expect(
-      conversation(page).getByText("Reminder to trigger the deployment pipeline tomorrow morning."),
-    ).toBeVisible();
-    await expect(count).toHaveAccessibleName("Inbox 1 unread");
-    if (!isMobile) {
-      // The list is beside the thread: the row is the open one, and no longer unread.
-      await expect(row(page, "Deploy tomorrow", "atlas")).toHaveAttribute("aria-current", "true");
-      await expect(row(page, "Deploy tomorrow", "atlas")).not.toHaveAccessibleName(/unread/);
-      await expect(folder(page, "Inbox")).toHaveAccessibleName("Inbox 1 unread");
-    }
+      await row(page, "Deploy tomorrow", "atlas").click();
+      await expect.poll(() => address(page)).toBe("/inbox?thread=atlas/user/mock_1");
+      await expect(heading(page, "Deploy tomorrow")).toBeVisible();
+      await expect(
+        conversation(page).getByText(
+          "Reminder to trigger the deployment pipeline tomorrow morning.",
+        ),
+      ).toBeVisible();
+      await expect(count).toHaveAccessibleName("Inbox 1 unread");
+      if (!isMobile) {
+        // The list is beside the thread: the row is the open one, and no longer unread.
+        await expect(row(page, "Deploy tomorrow", "atlas")).toHaveAttribute("aria-current", "true");
+        await expect(row(page, "Deploy tomorrow", "atlas")).not.toHaveAccessibleName(/unread/);
+        await expect(folder(page, "Inbox")).toHaveAccessibleName("Inbox 1 unread");
+      }
 
-    // A link opens it too, and reading the last unread thread clears the count.
-    await page.goto("/inbox?thread=scout/user/mock_1");
-    await expect(heading(page, "Deploy tomorrow")).toBeVisible();
-    await expect(count).toHaveAccessibleName("Inbox");
-  });
+      // A link opens it too, and reading the last unread thread clears the count.
+      await page.goto("/inbox?thread=scout/user/mock_1");
+      await expect(heading(page, "Deploy tomorrow")).toBeVisible();
+      await expect(count).toHaveAccessibleName("Inbox");
+    },
+  );
 
-  test("a thread with Markdown and attachments shows them, and passes the accessibility scan", async ({
-    page,
-  }) => {
+  test("a thread with Markdown and attachments shows them", async ({ page }) => {
     await page.goto(`/inbox?thread=${SYNC.threadId}`);
     const thread = conversation(page);
     await expect(heading(page, SYNC.subject)).toBeVisible();
@@ -253,7 +259,6 @@ test.describe("reading a thread", () => {
     await expect(files.getByRole("button", { name: "Open findings.md" })).toBeVisible();
     await expect(files.getByRole("button", { name: "Open benchmark-log.txt" })).toBeVisible();
     await expect(files.getByRole("link", { name: "Download merge-times.png" })).toBeVisible();
-    await expectNoAxeViolations(page);
   });
 
   test("Back leaves the open thread before it leaves the Inbox", async ({ page, isMobile }) => {
@@ -484,7 +489,6 @@ test.describe("New message", () => {
     });
     const staged = compose.getByRole("list", { name: "Attached files" });
     await expect(staged.getByRole("button", { name: "Remove checklist.txt" })).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await mock.manualTime();
     await compose.getByRole("button", { name: "Send" }).click();
@@ -649,8 +653,6 @@ test.describe("attachments", () => {
     ).toBeVisible();
     // The thread it came from stays open beside the panel.
     await expect(heading(page, SYNC.subject)).toBeVisible();
-    if (isMobile) await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-    else await expectNoAxeViolations(page);
 
     await panel.getByRole("button", { name: "Edit" }).click();
     const editor = await expectFileOpen(page, "findings.md");
@@ -781,7 +783,6 @@ test.describe("links", () => {
     await expect(
       gone.getByRole("heading", { name: "That conversation isn't there any more", level: 2 }),
     ).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await gone.getByRole("button", { name: "Back to list" }).click();
     await expect.poll(() => address(page)).toBe("/inbox");
@@ -805,7 +806,6 @@ test.describe("when something fails", () => {
       hasText: "Couldn't load your inbox.",
     });
     await expect(problem).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await page.unroute(listing);
     await problem.getByRole("button", { name: "Try again" }).click();

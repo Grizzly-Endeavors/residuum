@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectSettingsOpen } from "../support/lazy";
 
@@ -48,7 +47,6 @@ test("Home shows what needs the user, every agent, and what happened across the 
   }
   await expect(acrossTheTeam(page).getByText("Residuum started")).toBeVisible();
   await expect(page.getByRole("region", { name: "Coming up" })).toBeVisible();
-  await expectNoAxeViolations(page);
 });
 
 test("the rail's Home count is the number of things that need the user", async ({
@@ -190,7 +188,6 @@ test("needs-you says so when nothing is waiting, and fills in as things arrive",
   expect(removed.ok()).toBe(true);
 
   await expect(needsYou(page).getByText("Nothing is waiting on you.")).toBeVisible();
-  await expectNoAxeViolations(page);
 
   await mock.post("/api/mock/user-inbox-add", {
     params: { agent: "scout" },

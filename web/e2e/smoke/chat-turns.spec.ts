@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { sendFromComposer } from "../support/composer";
 import { expect, test } from "../support/fixtures";
 
@@ -36,55 +35,55 @@ async function top(target: Locator): Promise<number> {
 }
 
 test.describe("a turn that works in rounds", () => {
-  test("keeps each round's steps between the texts around them, and the head last", async ({
-    page,
-    mock,
-  }) => {
-    // The turn waits at its last step, so the layout is looked at while it runs.
-    await mock.post("/api/mock/turn-hold", { data: { held: true } });
-    await openAtlas(page);
-    await mock.manualTime();
-    await send(page, "segments: fix the port");
-    const feed = conversation(page);
-    // The turn head shows from the mock's `turn_started`, so the turn's timers are set.
-    await expect(feed.getByText("Working", { exact: true })).toBeVisible();
-    // Its last step, the edit's result, lands at 1.9s; the turn then waits at the hold.
-    await mock.advance(2_000);
+  test(
+    "keeps each round's steps between the texts around them, and the head last",
+    { tag: "@critical" },
+    async ({ page, mock }) => {
+      // The turn waits at its last step, so the layout is looked at while it runs.
+      await mock.post("/api/mock/turn-hold", { data: { held: true } });
+      await openAtlas(page);
+      await mock.manualTime();
+      await send(page, "segments: fix the port");
+      const feed = conversation(page);
+      // The turn head shows from the mock's `turn_started`, so the turn's timers are set.
+      await expect(feed.getByText("Working", { exact: true })).toBeVisible();
+      // Its last step, the edit's result, lands at 1.9s; the turn then waits at the hold.
+      await mock.advance(2_000);
 
-    const steps = feed.getByRole("button", { name: /^Edit(ing|ed) team\/wiki\/config\.toml/ });
-    await expect(steps).toBeVisible();
-    const read = feed.getByRole("button", { name: /^Read 3 files, thought/ });
-    const ran = feed.getByRole("button", { name: /^Ran 2 commands/ });
-    // The rounds the agent has said something after are collapsed to a line each.
-    await expect(read).toHaveAttribute("aria-expanded", "false");
-    await expect(ran).toHaveAttribute("aria-expanded", "false");
+      const steps = feed.getByRole("button", { name: /^Edit(ing|ed) team\/wiki\/config\.toml/ });
+      await expect(steps).toBeVisible();
+      const read = feed.getByRole("button", { name: /^Read 3 files, thought/ });
+      const ran = feed.getByRole("button", { name: /^Ran 2 commands/ });
+      // The rounds the agent has said something after are collapsed to a line each.
+      await expect(read).toHaveAttribute("aria-expanded", "false");
+      await expect(ran).toHaveAttribute("aria-expanded", "false");
 
-    const inOrder = [
-      read,
-      feed.getByText("Let me check the config first."),
-      ran,
-      feed.getByText("The port is set twice. Fixing:"),
-      steps,
-      feed.getByText("Working", { exact: true }),
-    ];
-    const tops: number[] = [];
-    for (const element of inOrder) tops.push(await top(element));
-    expect(tops).toEqual([...tops].sort((a, b) => a - b));
-    await expectNoAxeViolations(page);
+      const inOrder = [
+        read,
+        feed.getByText("Let me check the config first."),
+        ran,
+        feed.getByText("The port is set twice. Fixing:"),
+        steps,
+        feed.getByText("Working", { exact: true }),
+      ];
+      const tops: number[] = [];
+      for (const element of inOrder) tops.push(await top(element));
+      expect(tops).toEqual([...tops].sort((a, b) => a - b));
 
-    await mock.post("/api/mock/turn-hold", { data: { held: false } });
-    await mock.advance(60_000);
-    await expect(feed.getByText("Done. The port is set once now")).toBeVisible();
-    // Over, the head gives way to how long it took, and the last round is a line too.
-    // The page read the turn's start at 0 and its end in the move that reached
-    // 62s of simulated time (`advance` sets the page's clock to a move's end).
-    await expect(feed.getByText("Working", { exact: true })).toHaveCount(0);
-    await expect(feed.getByText("Worked for 1m 02s", { exact: true })).toBeVisible();
-    await expect(feed.getByRole("button", { name: /^Edited 1 file/ })).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
-  });
+      await mock.post("/api/mock/turn-hold", { data: { held: false } });
+      await mock.advance(60_000);
+      await expect(feed.getByText("Done. The port is set once now")).toBeVisible();
+      // Over, the head gives way to how long it took, and the last round is a line too.
+      // The page read the turn's start at 0 and its end in the move that reached
+      // 62s of simulated time (`advance` sets the page's clock to a move's end).
+      await expect(feed.getByText("Working", { exact: true })).toHaveCount(0);
+      await expect(feed.getByText("Worked for 1m 02s", { exact: true })).toBeVisible();
+      await expect(feed.getByRole("button", { name: /^Edited 1 file/ })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    },
+  );
 
   test("opens a collapsed round to its steps, and they stay where they were", async ({
     page,
@@ -113,54 +112,56 @@ test.describe("a turn that works in rounds", () => {
 });
 
 test.describe("a turn that couldn't finish", () => {
-  test("leaves its account in the feed once the toast is gone, and runs the turn again on the same message", async ({
-    page,
-    mock,
-  }) => {
-    await openAtlas(page);
-    await mock.manualTime();
-    await send(page, "error: check the wiki");
-    const feed = conversation(page);
-    await expect(feed.getByText("Working", { exact: true })).toBeVisible();
-    // The turn fails at 810ms, after its search.
-    await mock.advance(60_000);
+  test(
+    "leaves its account in the feed once the toast is gone, and runs the turn again on the same message",
+    { tag: "@critical" },
+    async ({ page, mock }) => {
+      await openAtlas(page);
+      await mock.manualTime();
+      await send(page, "error: check the wiki");
+      const feed = conversation(page);
+      await expect(feed.getByText("Working", { exact: true })).toBeVisible();
+      // The turn fails at 810ms, after its search.
+      await mock.advance(60_000);
 
-    const account = feed.getByText("atlas couldn't finish this reply");
-    await expect(account).toBeVisible();
-    await expect(
-      feed.getByText("The model provider didn't answer. Try sending your message again"),
-    ).toBeVisible();
-    // The steps it took before it failed are still there.
-    await expect(feed.getByRole("button", { name: /^Searched memory/ })).toBeVisible();
-    await expect(feed.getByText("Working", { exact: true })).toHaveCount(0);
-    await expect(feed.getByText(/^Worked for/)).toHaveCount(0);
+      const account = feed.getByText("atlas couldn't finish this reply");
+      await expect(account).toBeVisible();
+      await expect(
+        feed.getByText("The model provider didn't answer. Try sending your message again"),
+      ).toBeVisible();
+      // The steps it took before it failed are still there.
+      await expect(feed.getByRole("button", { name: /^Searched memory/ })).toBeVisible();
+      await expect(feed.getByText("Working", { exact: true })).toHaveCount(0);
+      await expect(feed.getByText(/^Worked for/)).toHaveCount(0);
 
-    // The toast says the same, until it's dismissed; the account stays.
-    const toast = page.getByRole("alert").filter({ hasText: "The model provider didn't answer" });
-    await expect(toast).toBeVisible();
-    await toast.getByRole("button", { name: "Dismiss" }).click();
-    await expect(toast).toHaveCount(0);
-    await expect(account).toBeVisible();
+      // The toast says the same, until it's dismissed; the account stays.
+      const toast = page.getByRole("alert").filter({ hasText: "The model provider didn't answer" });
+      await expect(toast).toBeVisible();
+      await toast.getByRole("button", { name: "Dismiss" }).click();
+      await expect(toast).toHaveCount(0);
+      await expect(account).toBeVisible();
 
-    const details = feed.getByRole("button", { name: "Details" });
-    await details.click();
-    await expect(feed.getByText(/provider returned 503 Service Unavailable/)).toBeVisible();
-    await expectNoAxeViolations(page);
+      const details = feed.getByRole("button", { name: "Details" });
+      await details.click();
+      await expect(feed.getByText(/provider returned 503 Service Unavailable/)).toBeVisible();
 
-    await feed.getByRole("button", { name: "Try again" }).click();
-    // The turn runs again on the message the agent holds: no second bubble.
-    await expect(feed.getByText("error: check the wiki")).toHaveCount(1);
-    // The rerun has started once its head shows, and the account has given way to it.
-    await expect(feed.getByText("Working", { exact: true })).toBeVisible();
-    await expect(account).toHaveCount(0);
-    await mock.advance(60_000);
-    await expect(
-      feed.getByText("The routing doc sends urgent notices to every channel and the rest to one."),
-    ).toBeVisible();
-    await expect(feed.getByText("error: check the wiki")).toHaveCount(1);
-    await expect(account).toHaveCount(0);
-    await expect(feed.getByRole("button", { name: "Try again" })).toHaveCount(0);
-  });
+      await feed.getByRole("button", { name: "Try again" }).click();
+      // The turn runs again on the message the agent holds: no second bubble.
+      await expect(feed.getByText("error: check the wiki")).toHaveCount(1);
+      // The rerun has started once its head shows, and the account has given way to it.
+      await expect(feed.getByText("Working", { exact: true })).toBeVisible();
+      await expect(account).toHaveCount(0);
+      await mock.advance(60_000);
+      await expect(
+        feed.getByText(
+          "The routing doc sends urgent notices to every channel and the rest to one.",
+        ),
+      ).toBeVisible();
+      await expect(feed.getByText("error: check the wiki")).toHaveCount(1);
+      await expect(account).toHaveCount(0);
+      await expect(feed.getByRole("button", { name: "Try again" })).toHaveCount(0);
+    },
+  );
 
   test("says why when the conversation has moved on and the turn can't run again", async ({
     page,
@@ -190,7 +191,6 @@ test.describe("a turn that couldn't finish", () => {
     await expect(account).toBeVisible();
     await expect(feed.getByText("error: check the wiki", { exact: true })).toHaveCount(1);
     await expect(page.getByRole("alert").filter({ hasText: reason })).toBeVisible();
-    await expectNoAxeViolations(page);
   });
 });
 
@@ -270,7 +270,6 @@ test.describe("text and reasoning streaming in", () => {
         }),
       )
       .toBe('""');
-    await expectNoAxeViolations(page);
 
     await mock.advance(60_000);
     await expect(feed.getByText("Would you like me to adjust any of these values?")).toBeVisible();
@@ -335,7 +334,6 @@ test.describe("text and reasoning streaming in", () => {
     await mock.advance(100);
     await expect(feed.getByText("Thinking", { exact: true })).toBeVisible();
     await expect(feed.getByText(/The question is whether to cascade/)).toBeVisible();
-    await expectNoAxeViolations(page);
 
     // The reasoning is complete at 625ms, and the reply's first pieces follow at 665ms.
     // The page read its start in the move to 100ms and its end in the move to
@@ -398,7 +396,6 @@ test.describe("turns from other places", () => {
     await mock.advance(60_000);
     await expect(feed.getByText("Sent to Telegram")).toBeVisible();
     await expect(feed.getByText("Working", { exact: true })).toHaveCount(0);
-    await expectNoAxeViolations(page);
   });
 
   test("a message sent from another tab shows here as it is sent, once in the tab that sent it", async ({

@@ -24,7 +24,9 @@
     "test:coverage": "vitest run --coverage",
     "e2e": "playwright test --project=desktop --project=phone --project=dev-desktop --project=dev-phone --project=preview-desktop --project=preview-phone --project=visual-desktop --project=visual-phone",
     "e2e:fast": "playwright test --project=desktop --project=phone --project=dev-desktop --project=dev-phone --project=preview-desktop --project=preview-phone",
-    "e2e:visual": "playwright test --project=visual-desktop --project=visual-phone",
+    "e2e:critical": "playwright test --project=desktop --project=phone --project=preview-desktop --grep @critical",
+    "e2e:a11y": "playwright test --project=desktop --project=phone e2e/a11y/routes.spec.ts",
+    "e2e:visual": "E2E_SERVER_MODE=dev playwright test --project=visual-desktop --project=visual-phone",
     "e2e:webkit": "playwright test --project=webkit-phone",
     "e2e:report": "playwright show-report"
   },

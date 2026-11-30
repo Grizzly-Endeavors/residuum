@@ -98,6 +98,24 @@ function fixedPortFrom(name: string): number | null {
 /** Which of a worker's servers a project drives. */
 export type MockServerKind = "dev" | "preview";
 
+/** Which mock server kinds Playwright starts for a run (`E2E_SERVER_MODE`). */
+export type ServerMode = MockServerKind | "both";
+
+function serverModeFrom(): ServerMode {
+  const raw = process.env.E2E_SERVER_MODE;
+  if (raw === undefined || raw === "") return "both";
+  if (raw === "preview" || raw === "dev" || raw === "both") return raw;
+  throw new Error(`E2E_SERVER_MODE must be "preview", "dev", or "both", got "${raw}"`);
+}
+
+/** Which mock server kinds Playwright starts for this run (`E2E_SERVER_MODE`, default `"both"`). */
+export const serverMode: ServerMode = serverModeFrom();
+
+/** Whether this run starts mock servers of `kind`. */
+export function includesServer(kind: MockServerKind): boolean {
+  return serverMode === "both" || serverMode === kind;
+}
+
 const fixedBase: Record<MockServerKind, number | null> = {
   dev: fixedPortFrom("E2E_DEV_PORT"),
   preview: fixedPortFrom("E2E_PREVIEW_PORT"),
@@ -163,27 +181,22 @@ function startedServer(kind: MockServerKind, index: number): MockServer {
   };
 }
 
-/**
- * One worker's servers: `dev`, the mock on the Vite dev server, which every
- * project but the preview ones uses, and `preview`, the production build served
- * with the mock, for specs tagged `@preview`.
- */
-export type WorkerServers = Record<MockServerKind, MockServer>;
-
-/** The servers of the worker with this `parallelIndex`, once Playwright has started them. */
-export function serversOf(parallelIndex: number): WorkerServers {
+/** The `kind` server of the worker with this `parallelIndex`, once Playwright has started it. */
+export function serverOf(parallelIndex: number, kind: MockServerKind): MockServer {
   if (!Number.isInteger(parallelIndex) || parallelIndex < 0 || parallelIndex >= workerCount) {
     throw new Error(
       `no mock servers for worker ${String(parallelIndex)}: the suite starts ${String(workerCount)}`,
     );
   }
-  return {
-    dev: startedServer("dev", parallelIndex),
-    preview: startedServer("preview", parallelIndex),
-  };
+  if (!includesServer(kind)) {
+    throw new Error(
+      `E2E_SERVER_MODE="${serverMode}" did not start a ${kind} mock server; run with E2E_SERVER_MODE=${kind} or E2E_SERVER_MODE=both`,
+    );
+  }
+  return startedServer(kind, parallelIndex);
 }
 
-/** Every worker's servers, indexed by the worker's `parallelIndex`, once Playwright has started them. */
-export function startedWorkerServers(): WorkerServers[] {
-  return Array.from({ length: workerCount }, (_, index) => serversOf(index));
+/** Every worker's started `kind` servers, indexed by `parallelIndex`. */
+export function startedServers(kind: MockServerKind): MockServer[] {
+  return Array.from({ length: workerCount }, (_, index) => serverOf(index, kind));
 }

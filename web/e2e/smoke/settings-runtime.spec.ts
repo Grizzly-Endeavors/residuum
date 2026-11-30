@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 
 /**
@@ -7,7 +6,6 @@ import { expect, test } from "../support/fixtures";
  * saved, read back through Reload from disk, and scanned at both sizes.
  */
 
-const overlay = { within: "[data-overlay-host]" } as const;
 const saveBar = (page: Page): Locator => page.getByRole("region", { name: "Unsaved changes" });
 const saved = (page: Page): Locator =>
   page.getByRole("status").filter({ hasText: "Saved config.toml." });
@@ -38,11 +36,9 @@ test("Memory: a threshold is saved, read back from disk, and the reviewing setti
   await expect(page.getByLabel("Look in every")).toBeDisabled();
   await page.getByRole("switch", { name: "Review replies" }).click();
   await expect(page.getByLabel("Look in every")).toBeEnabled();
-  await expectNoAxeViolations(page, overlay);
 
   await page.getByRole("button", { name: "More options" }).click();
   await expect(page.getByLabel("Weight of meaning")).toBeVisible();
-  await expectNoAxeViolations(page, overlay);
 
   await page.getByLabel("Start summarizing at").fill("45000");
   await saveChanges(page);
@@ -69,14 +65,12 @@ test("Memory: Choose the model goes to the reviewing role in the Model section",
       .getByRole("group", { name: "Reviewing replies" })
       .getByRole("combobox", { name: "Provider" }),
   ).toBeFocused();
-  await expectNoAxeViolations(page, overlay);
 });
 
 test("Schedule: pulses are switched off, saved and read back from disk", async ({ page }) => {
   await page.goto("/agent/atlas?settings=atlas/schedule");
   await expect(page.getByRole("heading", { name: "Schedule", level: 2 })).toBeVisible();
   await expect(page.getByLabel("Helper sessions")).toHaveAttribute("placeholder", "10");
-  await expectNoAxeViolations(page, overlay);
 
   const pulses = page.getByRole("switch", { name: "Run pulses" });
   await expect(pulses).toHaveAttribute("aria-checked", "true");
@@ -107,7 +101,6 @@ test("Runtime: a limit and the idle channel are saved and read back from disk", 
   await expect(page.getByLabel("Reply time limit")).toHaveValue("120");
   await expect(page.getByLabel("Reply length")).toHaveValue("16384");
   await expect(page.getByRole("switch", { name: "Catch repeated tool calls" })).toBeChecked();
-  await expectNoAxeViolations(page, overlay);
 
   await page.getByLabel("Reply length").fill("4096");
   await page.getByLabel("Tool calls per turn").fill("40");
@@ -132,7 +125,6 @@ test("Runtime: a refused save names the problem and keeps the number staged", as
 
   await expect(saveBar(page)).toContainText("agent.max_tool_iterations must be at least 1");
   await expect(page.getByLabel("Tool calls per turn")).toHaveValue("0");
-  await expectNoAxeViolations(page, overlay);
 });
 
 test("a stopped agent's Memory, Schedule and Runtime stay editable, with nothing asking to start it", async ({

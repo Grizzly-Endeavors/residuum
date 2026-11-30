@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { sendFromComposer } from "../support/composer";
 import { expect, test } from "../support/fixtures";
 import { solidPng } from "../support/png";
@@ -71,7 +70,6 @@ test("a picture opens full size, fitted to the view, and Esc gives focus back", 
 
   // One picture has nothing to step to.
   await expect(viewer.getByRole("button", { name: "Next image" })).toHaveCount(0);
-  await expectNoAxeViolations(page);
 
   await page.keyboard.press("Escape");
   await expect(viewer).toHaveCount(0);
@@ -115,7 +113,6 @@ test("the arrow keys and the buttons move between a message's pictures, wrapping
     await page.keyboard.press("ArrowLeft");
   }
   await expect(viewer).toHaveAccessibleName("Attached image 2");
-  await expectNoAxeViolations(page);
 
   // Back closes it on a phone, Esc on a desktop; the close button does for both.
   await viewer.getByRole("button", { name: "Close" }).click();

@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 
 /**
@@ -32,7 +31,6 @@ test("the Schedule lists pulses and actions with their next runs", async ({ page
     row(pulses(page), "Legacy identity").getByRole("switch", { name: "Legacy identity" }),
   ).toBeDisabled();
   await expect(row(actions(page), "Review open prs").getByText("Skill: researcher")).toBeVisible();
-  await expectNoAxeViolations(page);
 });
 
 test("a pulse's switch pauses and resumes it", async ({ page }) => {
@@ -77,7 +75,6 @@ test("a failed load shows the error and Try again, never the empty lists", async
   await expect(alert).toBeVisible();
   await expect(page.getByText(/No pulses yet/)).toHaveCount(0);
   await expect(page.getByText(/Nothing scheduled/)).toHaveCount(0);
-  await expectNoAxeViolations(page);
 
   await page.unroute("**/api/agents/atlas/scheduled/pulses");
   await alert.getByRole("button", { name: "Try again" }).click();
@@ -89,7 +86,6 @@ test("a stopped agent's Schedule offers Start, and loads once it runs", async ({
   await page.goto("/agent/drifter/schedule");
   await expect(page.getByRole("heading", { name: "drifter is stopped" })).toBeVisible();
   await expect(page.getByText(/Couldn't load the schedule/)).toHaveCount(0);
-  await expectNoAxeViolations(page);
 
   // An agent the mock starts for the first time gets the sample schedule.
   await page.getByRole("button", { name: "Start drifter" }).click();
@@ -120,7 +116,6 @@ test("a pulse running its scripts shows it, and Stop ends that run", async ({ pa
   });
   await expect(inbox.getByText("Running scripts")).toBeVisible();
   await expect(inbox.getByText(/^Started /)).toBeVisible();
-  await expectNoAxeViolations(page);
 
   await inbox.getByRole("button", { name: "Stop Inbox check" }).click();
   await expect(inbox.getByText(/^Last run was stopped /)).toBeVisible();

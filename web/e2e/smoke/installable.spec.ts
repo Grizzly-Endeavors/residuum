@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectPaletteOpen } from "../support/lazy";
 
@@ -288,7 +287,6 @@ test.describe("Install app on an iPhone", () => {
     const steps = page.getByRole("dialog", { name: "Add Residuum to your Home Screen" });
     await expect(steps).toBeVisible();
     await expect(steps.getByText("Add to Home Screen", { exact: true })).toBeVisible();
-    await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 
     await steps.getByRole("button", { name: "Done" }).click();
     await expect(steps).toBeHidden();

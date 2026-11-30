@@ -1,6 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
 import type { E2EOptions } from "./e2e/support/fixtures";
-import { launchOf, workerCount } from "./e2e/support/servers";
+import { includesServer, launchOf, serverMode, workerCount } from "./e2e/support/servers";
 
 /**
  * End-to-end, accessibility and visual tests against the mock server.
@@ -72,19 +72,30 @@ if (allInContainer && containerBrowser === "") {
 const chromiumBrowser = allInContainer ? inContainer : {};
 
 /**
- * On CI (or with `E2E_SMOKE_ON_BUILD=1`) the `desktop` and `phone` specs run
- * against the production build, as the `preview-*` ones do. The dev server
- * serves every module as its own request, and a shared runner queues each of
- * them, so a page load there takes seconds and a spec with a few of them
- * reaches its timeout; the build loads in a handful of requests. Its service
- * worker is blocked, so these specs see the app as the dev server serves it,
- * and the `preview-*` specs cover the worker. Locally they keep the dev
- * server, which needs no build to try a change.
+ * On CI, with `E2E_SERVER_MODE=preview`, or with `E2E_SMOKE_ON_BUILD=1`, the
+ * `desktop` and `phone` specs run against the production build, as the
+ * `preview-*` ones do. The dev server serves every module as its own request,
+ * and a shared runner queues each of them, so a page load there takes seconds
+ * and a spec with a few of them reaches its timeout; the build loads in a
+ * handful of requests. Its service worker is blocked, so these specs see the
+ * app as the dev server serves it, and the `preview-*` specs cover the worker.
+ * Locally (`E2E_SERVER_MODE=both` or `dev`) they keep the dev server, which
+ * needs no build to try a change.
  */
-const smokeOnBuild = process.env.CI !== undefined || process.env.E2E_SMOKE_ON_BUILD === "1";
+const smokeOnBuild =
+  serverMode === "preview" ||
+  (serverMode === "both" &&
+    (process.env.CI !== undefined || process.env.E2E_SMOKE_ON_BUILD === "1"));
 const smokeServer = smokeOnBuild
   ? ({ mockServer: "preview", serviceWorkers: "block" } as const)
   : ({} as const);
+
+/**
+ * `E2E_SKIP_BUILD=1` tells the first preview server to serve an existing
+ * `web/dist` (e.g. downloaded from a CI build artifact) instead of running
+ * `npm run build` before starting `vite preview`.
+ */
+const skipBuild = process.env.E2E_SKIP_BUILD === "1";
 
 /** What makes a screenshot repeatable: the container's browser, the mock's time and no motion. */
 const visualUse = {
@@ -107,7 +118,8 @@ export default defineConfig<E2EOptions>({
   outputDir: "test-results",
 
   // Compiles the dev server's modules once, so no spec pays for the first compile of a page or a lazy chunk.
-  globalSetup: "./e2e/support/warmup.ts",
+  // Skipped when `E2E_SERVER_MODE=preview` starts no dev servers.
+  ...(includesServer("dev") ? { globalSetup: "./e2e/support/warmup.ts" } : {}),
 
   // Every worker drives its own mock servers (`e2e/support/servers.ts`), and every test starts by resetting its worker's mock, so any test can run on any worker.
   workers: workerCount,
@@ -198,35 +210,40 @@ export default defineConfig<E2EOptions>({
 
   // Playwright starts these one after another, in this order, so the first preview server's build is in place before the others serve it, and each dev server looks for its port once the one before has taken its own.
   // Each counts as started when the mock prints its ports, which Playwright then stores for the worker processes (`e2e/support/servers.ts`).
+  // `E2E_SERVER_MODE` (`preview` | `dev` | `both`, default `both`) controls which server kinds start; `E2E_SKIP_BUILD=1` serves a prebuilt `web/dist`.
   webServer: [
-    ...Array.from({ length: workerCount }, (_, index) => {
-      const launch = launchOf("dev", index);
-      return {
-        name: launch.name,
-        command: `npm run dev:mock -- ${launch.listenArgs}`,
-        wait: { stdout: launch.listening },
-        env: {
-          MOCK_DETERMINISTIC: "1",
-          MOCK_ARTIFACTS_PORT: String(launch.artifactsPort),
-          // A dependency cache for each dev server (see `cacheDir` in `vite.config.ts`).
-          VITE_CACHE_DIR: `node_modules/.vite-e2e/${String(index)}`,
-        },
-        timeout: 60_000,
-      };
-    }),
-    ...Array.from({ length: workerCount }, (_, index) => {
-      const launch = launchOf("preview", index);
-      return {
-        name: launch.name,
-        // The build is what the preview servers serve, so it is rebuilt every run, once.
-        command: `${index === 0 ? "npm run build && " : ""}npm run preview:mock -- ${launch.listenArgs}`,
-        wait: { stdout: launch.listening },
-        env: {
-          MOCK_DETERMINISTIC: "1",
-          MOCK_ARTIFACTS_PORT: String(launch.artifactsPort),
-        },
-        timeout: index === 0 ? 180_000 : 60_000,
-      };
-    }),
+    ...(includesServer("dev")
+      ? Array.from({ length: workerCount }, (_, index) => {
+          const launch = launchOf("dev", index);
+          return {
+            name: launch.name,
+            command: `npm run dev:mock -- ${launch.listenArgs}`,
+            wait: { stdout: launch.listening },
+            env: {
+              MOCK_DETERMINISTIC: "1",
+              MOCK_ARTIFACTS_PORT: String(launch.artifactsPort),
+              // A dependency cache for each dev server (see `cacheDir` in `vite.config.ts`).
+              VITE_CACHE_DIR: `node_modules/.vite-e2e/${String(index)}`,
+            },
+            timeout: 60_000,
+          };
+        })
+      : []),
+    ...(includesServer("preview")
+      ? Array.from({ length: workerCount }, (_, index) => {
+          const launch = launchOf("preview", index);
+          const buildPrefix = index === 0 && !skipBuild ? "npm run build && " : "";
+          return {
+            name: launch.name,
+            command: `${buildPrefix}npm run preview:mock -- ${launch.listenArgs}`,
+            wait: { stdout: launch.listening },
+            env: {
+              MOCK_DETERMINISTIC: "1",
+              MOCK_ARTIFACTS_PORT: String(launch.artifactsPort),
+            },
+            timeout: index === 0 && !skipBuild ? 180_000 : 60_000,
+          };
+        })
+      : []),
   ],
 });

@@ -1,8 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
-
-const HOST = "[data-overlay-host]";
 
 const sections = (page: Page): Locator =>
   page.getByRole("navigation", { name: "Settings sections" });
@@ -35,7 +32,6 @@ test.describe("Raw config", () => {
     await expect(problems).toContainText(`line ${String(line)}, column 10`);
     await expect(problems).toContainText("invalid value");
     await expect(page.getByRole("tab", { name: "config.toml (unsaved)" })).toBeVisible();
-    await expectNoAxeViolations(page, { within: HOST });
 
     await page.getByRole("button", { name: "Save config.toml" }).click();
     await expect(
@@ -63,7 +59,6 @@ test.describe("Raw config", () => {
     await goToSection(page, isMobile, "Runtime");
     await expect(page.getByText(/unsaved edits to config\.toml in Raw config/)).toBeVisible();
     await expect(timeout(page)).toBeDisabled();
-    await expectNoAxeViolations(page, { within: HOST });
 
     await page.getByRole("button", { name: "Open Raw config" }).click();
     await page.getByRole("button", { name: "Discard edits" }).click();
@@ -126,7 +121,6 @@ test.describe("History", () => {
       .click();
     await page.getByRole("button", { name: "Changes to config.toml" }).click();
     await expect(page.getByRole("region", { name: "Changes to config.toml" })).toBeVisible();
-    await expectNoAxeViolations(page, { within: HOST });
 
     await page.getByRole("button", { name: "Restore config.toml as it was then" }).click();
     await expect(
@@ -152,7 +146,6 @@ test.describe("History", () => {
       await page.request.get("/api/agents/atlas/workspace/file?path=SOUL.md")
     ).text();
     expect(soulAfter).not.toBe(soulBefore);
-    await expectNoAxeViolations(page, { within: HOST });
   });
 
   test("works for a stopped agent", async ({ page }) => {
