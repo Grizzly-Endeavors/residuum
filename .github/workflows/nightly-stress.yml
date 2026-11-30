@@ -382,7 +382,6 @@ jobs:
       E2E_ALL_IN_CONTAINER: '1'
       E2E_WORKERS: '4'
       E2E_SKIP_BUILD: '1'
-      E2E_SERVER_MODE: preview
       PLAYWRIGHT_IMAGE_REGISTRY: registry.registry.svc.cluster.local:5000/mcr
 
     steps:
@@ -408,6 +407,7 @@ jobs:
         id: web_e2e
         if: ${{ !cancelled() && steps.web_install.outcome == 'success' && steps.web_assets.outcome == 'success' }}
         env:
+          E2E_SERVER_MODE: both
           SHARD: ${{ matrix.shard }}
         run: |
           set -o pipefail
@@ -426,13 +426,11 @@ jobs:
       - name: Web accessibility
         id: web_a11y
         if: ${{ !cancelled() && matrix.shard == 1 && steps.web_install.outcome == 'success' && steps.web_assets.outcome == 'success' }}
+        env:
+          E2E_SERVER_MODE: preview
         run: |
           set -o pipefail
-          if grep -q '"e2e:a11y"' web/package.json; then
-            scripts/with-playwright-container.sh npm --prefix web run e2e:a11y 2>&1 | tee "$RUNNER_TEMP/web-nightly-a11y.log"
-          else
-            echo 'e2e:a11y script is not in web/package.json; skipping.'
-          fi
+          scripts/with-playwright-container.sh npm --prefix web run e2e:a11y 2>&1 | tee "$RUNNER_TEMP/web-nightly-a11y.log"
 
       - name: Upload Playwright accessibility report and traces
         if: always() && steps.web_a11y.outcome == 'failure'

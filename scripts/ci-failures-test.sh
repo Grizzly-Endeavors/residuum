@@ -80,20 +80,19 @@ CASES
 }
 check_module_files
 
-# ci-failures.sh and the pre-push hook read RUST_PATHS_RE from ci.yml with this
-# sed expression; it must find the line, and the regex must still match a Rust path.
+# ci-failures.sh reads RUST_PATHS_RE from ci.yml with this sed expression; it
+# must find the line, and the regex must still match a Rust path.
 ci_regex="$(sed -n "s/^ *RUST_PATHS_RE: '\(.*\)'\$/\1/p" "$dir/../.github/workflows/ci.yml")"
 if [[ -z "$ci_regex" ]] || ! grep -qE "$ci_regex" <<<"crates/core/src/lib.rs"; then
     echo "RUST_PATHS_RE can't be read from .github/workflows/ci.yml, or no longer matches crates/" >&2
     status=1
 fi
+# shellcheck disable=SC2034 # read by package_of, which is evaluated from ci-failures.sh
 RUST_PATHS_RE="$ci_regex"
-for copy in .githooks/pre-push scripts/ci-failures.sh; do
-    if grep -qE "^(readonly )?RUST_PATHS_RE='" "$dir/../$copy"; then
-        echo "$copy hard-codes RUST_PATHS_RE; read it from .github/workflows/ci.yml instead" >&2
-        status=1
-    fi
-done
+if grep -qE "^(readonly )?RUST_PATHS_RE='" "$dir/../scripts/ci-failures.sh"; then
+    echo "scripts/ci-failures.sh hard-codes RUST_PATHS_RE; read it from .github/workflows/ci.yml instead" >&2
+    status=1
+fi
 
 # package_of maps a changed path to the package its covers check compares. Only a
 # Rust path maps to a package: a member's path to its crate, any other Rust path
@@ -133,7 +132,7 @@ check_module_covers() {
     local sha="0123abc"
     fn="$(awk '/^module_covers\(\) \{/,/^\}/' "$dir/ci-failures.sh")"
     covers_root="$(mktemp -d)"
-    # shellcheck disable=SC2317 # called by module_covers, through the evaluated function
+    # shellcheck disable=SC2317,SC2329 # called by module_covers, through the evaluated function
     git() {
         [[ "$1" == show ]] || return 1
         cat "$covers_root/${2#*:}"

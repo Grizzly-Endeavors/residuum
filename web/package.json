@@ -17,7 +17,7 @@
     "lint:svelte": "eslint 'src/**/*.svelte'",
     "lint:rest": "eslint . --ignore-pattern 'src/**/*.svelte'",
     "lint:css": "stylelint 'src/**/*.{css,svelte}'",
-    "lint:fix": "eslint 'src/**/*.svelte' --fix && eslint . --ignore-pattern 'src/**/*.svelte' --fix",
+    "lint:fix": "eslint 'src/**/*.svelte' --fix && eslint . --ignore-pattern 'src/**/*.svelte' --fix && stylelint 'src/**/*.{css,svelte}' --fix",
     "format": "prettier --write 'src/**/*.{ts,svelte,js,json,css}' 'build/**/*.ts' 'mock/**/*.ts' 'scripts/**/*.{ts,mjs}' 'e2e/**/*.ts' playwright.config.ts",
     "format:check": "prettier --check 'src/**/*.{ts,svelte,js,json,css}' 'build/**/*.ts' 'mock/**/*.ts' 'scripts/**/*.{ts,mjs}' 'e2e/**/*.ts' playwright.config.ts",
     "test": "vitest run",
