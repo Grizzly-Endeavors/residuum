@@ -1,6 +1,6 @@
 # Contributing to the Residuum Web UI
 
-This guide covers the Residuum web app, the Svelte 5 single-page app the Rust binary embeds: how to run it without the backend, the checks every change passes, and how it is tested. [ARCHITECTURE.md](./ARCHITECTURE.md) explains how the app is put together, and [AESTHETIC.md](./AESTHETIC.md) covers the visual system.
+This guide covers the Residuum web app, the Svelte 5 single-page app the Rust binary embeds: how to run it without the backend, the checks every change passes, and how it is tested. [AESTHETIC.md](./AESTHETIC.md) covers the visual system.
 
 ## Prerequisites
 
@@ -102,7 +102,7 @@ Routes under `/api/mock/` drive the mock from a spec or by hand: simulate a team
 
 ## Code Quality
 
-`pre-commit` formats wholly-staged web files (including `web/scripts/**`), pushing is instant (no `pre-push` hook), and the merge queue runs `format:check`, `lint`, `check`, `npm test`, initial-route size, and `e2e:critical`. While iterating, run only the narrow check for what you changed (`npx vitest run <file>`, `npm run lint`, `npm run check`, or `just web-e2e-visual` on demand when editing styles); do not run full E2E, coverage, or stress suites before pushing.
+`pre-commit` formats wholly-staged web files (including `web/scripts/**`), pushing is instant (no `pre-push` hook), and the merge queue runs `format:check`, `lint`, `check`, `npm test`, initial-route size, and `e2e:critical`. While iterating, run only the narrow check for what you changed (`npx vitest run <file>`, `npm run lint`, `npm run check`, or `just web-e2e-visual` on demand when editing styles); do not run full E2E or coverage suites before pushing.
 
 | Script | Does |
 |---|---|
@@ -121,27 +121,19 @@ Routes under `/api/mock/` drive the mock from a spec or by hand: simulate a team
 - **Stylelint.** Outside `src/styles/tokens.css`, stylesheets and `<style>` blocks may not use literal colors, raw `font-size`/`font`, raw `z-index`, literal durations or easings, or `transition: all`; use a `var(--…)` token. Viewport media queries may use only the shell breakpoints; a component with its own responsive rule uses a container query. When no token fits, add one to `tokens.css`.
 - **svelte-check** fails on every warning, accessibility ones included. Fix the markup rather than suppressing the warning.
 - **Generated types.** `src/lib/generated/` comes from the Rust types. After changing an exported Rust type, run `just types` and commit the result; `just types-check` and CI fail when it is stale.
-- **Stores don't navigate.** ESLint rejects importing the router from `src/lib/` (see [ARCHITECTURE.md](./ARCHITECTURE.md#project-structure)).
+- **Stores don't navigate.** ESLint rejects importing the router from `src/lib/`.
 
 ## Testing
 
-Tests sit in five layers. Use the lowest one that can show the behavior: lower layers are faster and break for fewer unrelated reasons.
+Keep each test at the lowest layer that can prove the behavior: lower layers are faster and break for fewer unrelated reasons.
 
 | Layer | Runs in | Use it for | Lives in |
 |---|---|---|---|
-| Unit | Vitest in Node | Stores, routing, formatters, parsers, the mock's logic | `src/**/*.test.ts`, `mock/**/*.test.ts` |
-| Component | Vitest in jsdom with Testing Library | One component's empty, loading, error, populated and live states | `src/components/**/*.test.ts`, `src/**/*.component.test.ts` |
-| End-to-end | Playwright in Chromium, against the mock | `@critical` user journeys (merge queue) and end-to-end flows (nightly) | `e2e/smoke/**/*.spec.ts`, `e2e/harness/**/*.spec.ts` |
-| Accessibility | Standalone axe-core Playwright sweep (nightly) | Top-level places, setup wizard, and overlays | `e2e/a11y/routes.spec.ts` (`npm run e2e:a11y`) |
-| Visual | Playwright screenshots in the Playwright container | On-demand design reference when editing styles (`just web-e2e-visual`) | `e2e/visual/` |
-
-### Test boundaries (keep each test at the lowest layer)
-
-- Logic and state belong in unit tests (`src/**/*.test.ts`, `mock/**/*.test.ts`).
-- UI state and interaction belong in Vitest component tests (`src/components/**/*.test.ts`, `*.component.test.ts`).
-- Playwright is strictly for `@critical` user journeys (merge queue) and high-value end-to-end flows (nightly) — never put exhaustive state matrices in Playwright specs.
-- Never add inline `expectNoAxeViolations` calls to functional specs; accessibility scans belong in `e2e/a11y/routes.spec.ts`.
-- Visual comparisons (`just web-e2e-visual`) are on-demand local checks when editing styles, not a PR gate.
+| Unit | Vitest in Node | Logic, stores, routing, formatters, parsers, mock behavior | `src/**/*.test.ts`, `mock/**/*.test.ts` |
+| Component | Vitest in jsdom with Testing Library | Component state and interaction (empty, loading, error, populated, live) | `src/components/**/*.test.ts`, `src/**/*.component.test.ts` |
+| End-to-end | Playwright in Chromium against the mock | Curated `@critical` user journeys (merge queue) and end-to-end flows (nightly) — never exhaustive state matrices or inline axe scans | `e2e/smoke/**/*.spec.ts`, `e2e/harness/**/*.spec.ts` |
+| Accessibility | Standalone axe-core Playwright sweep (nightly) | Top-level places, setup wizard, and overlays (never inline `expectNoAxeViolations` in functional specs) | `e2e/a11y/routes.spec.ts` (`npm run e2e:a11y`) |
+| Visual | Playwright screenshots in the Playwright container | On-demand local design check when editing styles (`just web-e2e-visual`), not a PR gate | `e2e/visual/` |
 
 `npm test` runs the unit and component layers (or `npx vitest run <file>` for one file while iterating). Pushing has no `pre-push` hook; the merge queue runs `npm test` and `e2e:critical`.
 
@@ -165,7 +157,6 @@ Tests sit in five layers. Use the lowest one that can show the behavior: lower l
 | `just web-e2e` | Everything, with the visual comparisons in the container | Docker |
 | `just web-e2e-update` | Regenerates visual baselines (`-g "<title>"` for some) | Docker |
 | `just web-e2e-webkit` | The specs in a WebKit iPhone, in the container (local only) | Docker |
-| `just web-stress` | On-demand CPU-throttled repeat for proving a flaky-spec fix (not required before pushing) | Chromium or Docker |
 
 Extra arguments go to Playwright: `just web-e2e-fast e2e/smoke/chat.spec.ts`, `--grep`, `--headed`, `--debug`. The recipes name their projects, so `--project` adds rather than narrows; to run one project, call Playwright directly: `cd web && ../scripts/with-loopback-network.sh npx playwright test --project=phone e2e/smoke`. `npm run e2e:report` opens the last HTML report.
 
@@ -192,7 +183,7 @@ CI runs untagged specs against the build because the dev server serves each modu
 
 ### Servers and state
 
-- Playwright starts a deterministic mock on the dev server and/or the production build for every worker, controlled by `E2E_SERVER_MODE` (`preview`, `dev`, or `both`; default `both` locally). CI runs with `E2E_SERVER_MODE=preview` and `E2E_SKIP_BUILD=1` so it serves the downloaded `web/dist` artifact without starting dev servers, running Vite warmup, or rebuilding `web/dist`; `e2e:visual` sets `E2E_SERVER_MODE=dev` so it skips preview servers and builds. Each server binds a free port on 127.0.0.1 itself, so parallel suites never collide and a mock you started by hand can keep running. `E2E_DEV_PORT` and `E2E_PREVIEW_PORT` pin the first worker's ports.
+- Playwright starts a deterministic mock on the dev server and/or the production build for every worker, controlled by `E2E_SERVER_MODE` (`preview`, `dev`, or `both`; default `both` locally). Merge-queue smoke runs with `E2E_SERVER_MODE=preview` and `E2E_SKIP_BUILD=1` so it serves the downloaded `web/dist` artifact without starting dev servers, running Vite warmup, or rebuilding `web/dist`; `e2e:visual` sets `E2E_SERVER_MODE=dev` so it skips preview servers and builds. Each server binds a free port on 127.0.0.1 itself, so parallel suites never collide and a mock you started by hand can keep running. `E2E_DEV_PORT` and `E2E_PREVIEW_PORT` pin the first worker's ports.
 - Tests reach the servers at 127.0.0.1, never `localhost`, which can resolve to `::1` where another process holds the port.
 - Every test starts with `POST /api/mock/reset` on its worker's mock, and tests run fully parallel, so never rely on another test's state.
 - `E2E_WORKERS` sets the worker count (default: one per two CPUs, at most six). Use it instead of `--workers`, because servers start per worker.
@@ -270,15 +261,10 @@ The visual suite is a small design reference: one shot per distinct surface or c
 |---|---|
 | Pull request (`ci.yml`) | `Changes` diff check only; `CI gate` passes immediately so the PR can enter the merge queue |
 | Merge queue (`ci.yml`, batches changing `web/` non-Markdown, `assets/workbench/sdk.js`, `assets/*.example.*`, or web CI scripts/workflows) | `Web Build` builds `web/dist` once as an artifact; `Web Checks` (`format:check`, `lint`, `check`, `npm test`, initial-route size) and `Web Critical Smoke` (`npm run e2e:critical` with zero inline `axe-core`, `E2E_SERVER_MODE=preview`, `E2E_SKIP_BUILD=1`) |
-| Nightly on `main` (`nightly-stress.yml`, 07:23 UTC) | Shared `Web Build`, then `Web Nightly`: 1× full `e2e:fast` across 2 shards plus standalone `e2e:a11y` on shard 1 (`E2E_SERVER_MODE=preview`, `E2E_SKIP_BUILD=1`); auto-files `investigate` issues on failure |
+| Nightly on `main` (`nightly-stress.yml`, 07:23 UTC) | Shared `Web Build`, then `Web Nightly`: 1× full `e2e:fast` across 2 shards (`E2E_SERVER_MODE=both`, `E2E_SKIP_BUILD=1`) plus standalone `e2e:a11y` on shard 1 (`E2E_SERVER_MODE=preview`); files `Nightly failed: <job>` `investigate` issues on failure |
 | Release (`release.yml`) | Verifies non-`-test` tag is on `origin/main` (already gated) and builds `web/dist` once for all release binaries; does not re-run `web-checks.yml` |
 
-The merge queue web checks live in `.github/workflows/web-checks.yml`, called from `ci.yml` (and runnable by hand from the Actions tab). Playwright jobs run in the Playwright container (`E2E_ALL_IN_CONTAINER=1 scripts/with-playwright-container.sh ...`), because the runners have no Chromium. The same command works locally.
-
-**Reproducing flakes (`just web-stress`).** `scripts/web-stress.sh` is an on-demand local helper for reproducing or proving a fix for a flaky spec under CPU throttling — it is not required before pushing:
-
-- `WEB_STRESS_ALL=1 just web-stress e2e/smoke/<spec>.spec.ts` repeats one spec under CPU throttling (default 5 repeats, 4× throttle).
-- `WEB_STRESS_REPEAT`, `WEB_STRESS_CPU_THROTTLE`, `WEB_STRESS_WORKERS` and `WEB_STRESS_BUDGET` tune it; extra arguments go to Playwright (`just web-stress --grep "tab is titled"`).
+The merge queue web checks live in `.github/workflows/web-checks.yml`, called from `ci.yml` (and runnable by hand from the Actions tab). CI Playwright jobs use the runner's pre-baked Playwright Chromium when available and fall back to the Playwright container (`scripts/with-playwright-container.sh`) otherwise. Inspect failed runs with `gh run view <id> --log-failed`.
 
 ## Running Against the Real Backend
 
