@@ -12,6 +12,7 @@ jobs:
   version:
     name: Extract Version
     runs-on: lab-runners-light
+    timeout-minutes: 10
 
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -19,6 +20,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Extract and validate version
         id: version
@@ -27,6 +30,13 @@ jobs:
           if ! echo "$TAG" | grep -qE '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[0-9]+|-test)?$'; then
             echo "::error::Tag '$TAG' does not match CalVer format vYYYY.0M.0D(-N|-test)"
             exit 1
+          fi
+          if [[ "$TAG" != *-test ]]; then
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::Tag '$TAG' ($(git rev-parse --short HEAD)) is not an ancestor of origin/main; releases must ship a commit that already cleared CI gate on main"
+              exit 1
+            fi
           fi
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -41,25 +51,29 @@ jobs:
             echo "**Version:** ${{ steps.version.outputs.version }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The checks of the merge queue lane, on the tagged commit. The suites under
-  # load run nightly (nightly-stress.yml) and do not gate a release, and the
-  # visual comparisons report on pull requests only.
-  rust:
-    name: Rust
-    uses: ./.github/workflows/rust-checks.yml
-    with:
-      pebble: true
+  web-build:
+    name: Web Build
+    needs: [version]
+    runs-on: lab-runners-fast
+    timeout-minutes: 15
 
-  web:
-    name: Web
-    uses: ./.github/workflows/web-checks.yml
+    steps:
+      - uses: actions/checkout@v7
 
-  # The builds run beside the checks instead of after them. Nothing leaves the
-  # workflow until both pass: the Docker image and the GitHub release need the
-  # Rust and web checks.
+      - name: Build web assets
+        run: cd web && npm ci && npm run build
+
+      - name: Upload web/dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
   build:
     name: Build (${{ matrix.artifact }})
-    needs: [version]
+    needs: [version, web-build]
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -82,6 +96,7 @@ jobs:
     runs-on: ${{ fromJSON(matrix.runner) }}
 
     env:
+      CARGO_INCREMENTAL: '0'
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
     steps:
@@ -96,14 +111,23 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component clippy,rustfmt
 
-      - name: Setup Node.js (macOS)
+      - name: Cache cargo registry and target dir (macOS)
         if: runner.os == 'macOS'
-        uses: actions/setup-node@v7
+        uses: actions/cache@v6
         with:
-          node-version: lts/*
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-release-aarch64-apple-darwin-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            macos-release-aarch64-apple-darwin-cargo-
 
-      - name: Build web assets
-        run: cd web && npm ci && npm run build
+      - name: Download web assets
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
 
       - name: Add target
         if: matrix.cross
@@ -148,6 +172,7 @@ jobs:
     name: Check mac/ changes
     needs: [version]
     runs-on: lab-runners-light
+    timeout-minutes: 10
 
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
@@ -161,7 +186,7 @@ jobs:
         id: diff
         run: |
           CURRENT_TAG="${GITHUB_REF_NAME}"
-          PREVIOUS_TAG=$(git tag --sort=-version:refname | grep -E '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}' | grep -v "^${CURRENT_TAG}$" | head -1)
+          PREVIOUS_TAG=$(git tag --sort=-version:refname | grep -E '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}' | grep -v -- '-test$' | grep -Fxv -- "${CURRENT_TAG}" | head -1 || true)
           if [ -z "$PREVIOUS_TAG" ]; then
             echo "No previous tag found — treating as changed"
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -181,6 +206,7 @@ jobs:
     needs: [version, mac-check]
     if: needs.mac-check.outputs.changed == 'true'
     runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v7
@@ -209,8 +235,9 @@ jobs:
 
   docker:
     name: Docker Image
-    needs: [version, rust, web, build]
+    needs: [version, build]
     runs-on: lab-runners-wide
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v7
@@ -264,9 +291,10 @@ jobs:
 
   release:
     name: Create Release
-    needs: [version, rust, web, build, mac-app]
-    if: always() && !failure() && !cancelled()
+    needs: [version, build, mac-app, docker]
+    if: always() && needs.version.result == 'success' && needs.build.result == 'success' && needs.docker.result == 'success' && (needs.mac-app.result == 'success' || needs.mac-app.result == 'skipped')
     runs-on: lab-runners-light
+    timeout-minutes: 15
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -278,13 +306,6 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: release-artifacts
-
-      - name: Download macOS chat app
-        if: needs.mac-app.result == 'success'
-        uses: actions/download-artifact@v8
-        with:
-          name: ResiduumChat-macos
-          path: release-artifacts/ResiduumChat-macos
 
       - name: Create GitHub Release
         if: "!endsWith(needs.version.outputs.tag, '-test')"
