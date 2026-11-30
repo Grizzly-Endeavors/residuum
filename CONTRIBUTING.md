@@ -20,19 +20,21 @@ Thanks for your interest in contributing. This document covers the workflow and 
    .githooks/install.sh
    ```
 
-With [`just`](https://github.com/casey/just), `just setup` does steps 3 and 5, and `just` lists every recipe. Every recipe wraps a command you can run by hand, so `just` is optional. The ones you'll reach for:
+With [`just`](https://github.com/casey/just), `just setup` installs the git hooks and web dependencies (`hooks` + `web-install`; run `just web-build` to build `web/dist`, or let any Rust `just` recipe build it automatically when needed), and `just` lists every recipe. Every recipe wraps a command you can run by hand, so `just` is optional. The ones you'll reach for:
 
-- `just check` — everything CI runs except the web end-to-end suite, listing every failure
-- `just test <filter>` / `just test-crate <crate> <filter>` — root tests / one member crate's tests
+- `just test-crate <crate> <filter>` / `just test <filter>` — narrow iteration for one member crate or the root crate (uses `cargo-nextest` when installed, falling back to `cargo test --quiet`)
+- `just web-test <file>` — targeted Vitest unit/component tests
 - `just web-mock` — the web UI against a mock API, no backend needed
+- `just web-e2e-visual` — on-demand Playwright visual comparisons when editing styles
 - `just ci-failures` — every failure in your branch's latest CI runs
+- `just check` — local convenience aggregate (web checks, Rust checks, `actionlint`), not required before pushing
 
 Rust builds lease a warm target dir from a pool shared by every worktree; see [docs/runbooks/build-dirs.md](docs/runbooks/build-dirs.md). Use `just clean` rather than `cargo clean`.
 
 ## Branch & PR Workflow
 
 1. Branch from `main` with a prefixed name: `feat/`, `fix/`, `refactor/`, `docs/`, `ci/` or `chore/`.
-2. Commit often. The hooks check each commit and push ([Quality Gates](#quality-gates)).
+2. Commit often. `pre-commit` checks each commit, pushing is instant (no `pre-push` hook), and the merge queue runs the single blocking gate ([Quality Gates](#quality-gates)).
 3. Push and open a PR against `main`, with `closes #N` in the PR body for each issue it closes.
 4. Enqueue it with `gh pr merge <n> --auto` (or "Merge when ready").
 
@@ -40,8 +42,8 @@ Rust builds lease a warm target dir from a pool shared by every worktree; see [d
 
 `main` changes only through the GitHub merge queue. The ruleset in [`.github/rulesets/main.json`](.github/rulesets/main.json) refuses direct and force pushes, and merges a PR only through the queue once its `CI gate` check passes. No approvals are required.
 
-- The queue merges your PR onto the tip of `main` together with any PRs ahead of it, runs the full suite on that batch, and merges the batch only when it passes.
-- On the PR itself, CI runs two early warnings that don't block it: the Windows clippy and the visual comparisons. Fix a Windows clippy failure before enqueueing.
+- The queue merges your PR onto the tip of `main` together with any PRs ahead of it, runs the lean blocking gate on that batch, and merges the batch only when it passes.
+- On the PR itself, `ci.yml` runs only `Changes` and passes `CI gate` immediately so the PR can enter the merge queue.
 - Put `closes #N` in the PR body. The queue writes the merge commit message, and a keyword in a comment closes nothing.
 - Check status with `gh pr view <n> --json state,autoMergeRequest,statusCheckRollup`, or see the queue at https://github.com/Grizzly-Endeavors/residuum/queue/main.
 - A PR ejected from the queue (failed batch, conflict, or a four-hour timeout) stays out until re-enqueued. Fix the cause (`just ci-failures <n>`), push, and enqueue again.
@@ -52,14 +54,15 @@ Changing the ruleset itself: [docs/runbooks/ci.md](docs/runbooks/ci.md).
 
 ### Rust Toolchain
 
-`rust-toolchain.toml` pins the Rust version for every build: your machine, CI and releases. Code that passes the hooks lints the same in CI. A toolchain bump is its own PR, with fixes for any new lints.
+`rust-toolchain.toml` pins the Rust version for every build: your machine, CI and releases. A toolchain bump is its own PR, with fixes for any new lints.
 
 ### Cross-Platform Checks
 
-Releases build Linux x86_64 and aarch64, macOS aarch64 and Windows x86_64 (`x86_64-pc-windows-gnu`). The hooks only build for your own platform, so:
+Releases build Linux x86_64 and aarch64, macOS aarch64 and Windows x86_64 (`x86_64-pc-windows-gnu`).
 
-- Every Rust PR runs clippy for the Windows target as an early warning, and every merge queue batch runs it as a gate. `just cross-clippy` runs it locally.
-- `cross-compile.yml` adds aarch64 Linux and macOS clippy and the full test suite on Windows. It gates batches that change `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml`, a member's `Cargo.toml` or the workflow itself. On a PR it reports without gating when one of those changes, when the PR has the `cross-compile` label, or when dispatched with `gh workflow run cross-compile.yml --ref <branch>`.
+- Every Rust merge queue batch gates on clippy for `x86_64-pc-windows-gnu`; `just cross-clippy` runs it locally.
+- In the merge queue, `cross-compile.yml` runs the full test suite on Windows (`Tests (Windows)`) when a batch changes `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml`, a member's `Cargo.toml`, or `.github/workflows/cross-compile.yml`.
+- `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` clippy run nightly in `nightly-stress.yml` (auto-filing `investigate` issues on failure). On a PR (non-gating), `cross-compile.yml` runs Windows tests plus both `aarch64` clippy jobs when any of the files above change, when the PR has the `cross-compile` label, or when dispatched with `gh workflow run cross-compile.yml --ref <branch>`.
 - Add the `cross-compile` label when a change touches `unsafe`/FFI, `cfg(target_os)`/`cfg(windows)`/`cfg(unix)` branches, filesystem paths, process spawning, signals or permissions.
 - To run code on real Windows, use the VM harness: [docs/runbooks/windows-harness.md](docs/runbooks/windows-harness.md).
 
@@ -67,31 +70,32 @@ Releases build Linux x86_64 and aarch64, macOS aarch64 and Windows x86_64 (`x86_
 
 ### Quality Gates
 
-Do not bypass the hooks: `--no-verify` is not allowed on `git commit` or `git push`. If a hook fails, fix the issue.
+Do not bypass the hooks: `--no-verify` is forbidden. If a hook fails, fix the issue.
 
-**pre-commit**, on what is staged:
-- `cargo fmt` and Prettier, applied and re-staged. A file with both staged and unstaged edits is refused; stage it whole or stash the rest.
-- `cargo deny check` when a manifest is staged (needs `cargo install --locked cargo-deny`).
-- Blocks `dbg!()`, `#[allow(...)]` and growth of the wall-clock backlog ([Waiting in tests](#waiting-in-tests)).
-- Runs the fixture tests for `scripts/ci-failures*`, `scripts/stress-issues*` and `scripts/affected-packages*` when those are staged.
+**pre-commit (<10s)**, on what is staged:
+- `gitleaks` staged secret scan (`gitleaks protect --staged --no-banner --redact`).
+- `rustfmt` and Prettier formatting on wholly-staged Rust and web files (including `web/scripts/**`), re-staged automatically without mutating unstaged edits. Partially-staged files are checked from the staged blob without touching disk and refused if unformatted.
+- Offline `cargo deny check licenses bans sources` when a manifest (`Cargo.toml`, `Cargo.lock`, or `deny.toml`) is staged (needs `cargo install --locked cargo-deny`).
+- Fixture tests for `scripts/ci-failures*` and `scripts/stress-issues*` when those scripts are staged.
+- Blocks `dbg!()` and `#[allow(...)]` in staged Rust diffs (`ACMR`).
 
-**pre-push**, on each pushed commit as pushed (not merged with `main`):
-- When Rust changes: clippy over the affected packages and their dependents, the tests for the code the push touches, the source scans, the generated-types check (`scripts/check-generated-types.sh`), and `cargo shear` for unused dependencies (`just shear` installs the version CI pins).
-- When `web/` changes (Markdown excepted): ESLint, Stylelint, `svelte-check`, and the Vitest tests that import a changed file.
-- It prints which tests it chose, runs every check even after one fails, and ends with a summary.
+**commit-msg** and **post-commit**:
+- `commit-msg` advises on subject style (warns on >72 chars, trailing period, or missing conventional prefix) and fails only if a non-merge subject is under 10 characters.
+- `post-commit` auto-commits changes inside `specs/` to its local-only git repo (`sync: <subject>`) when `specs/.git` exists.
 
-**Check recording**: when a machine has the `check-run` recorder on `PATH`, both hooks and the `just` recipes that run a check, test suite or build report each run to it under the check's id, with `CHECK_RUN_STAGE` set to `commit`, `push` or `manual` (the default for a recipe run by hand). The CI steps that map to each id and the damage level of each part of the product are in `check-runs.toml`, along with the checks whose kind or paths differ from what the recorder works out from the id and the directory the check ran in. The hooks call `check_run <id> <command>` and the recipes call `scripts/record-check <id> -- <command>`; with no recorder installed both run the command as it is. A new check gets an id; it needs an entry in `check-runs.toml` only when its kind is not clear from the id or it reads fewer paths than its directory.
+**No `pre-push` hook:** pushing is instant, and the merge queue is the single blocking gate. While iterating, run only the narrow test for what you changed (`just test-crate <crate> <filter>`, `cd web && npx vitest run <file>`, or `just web-e2e-visual` on demand when editing styles); `just shear` verifies the pinned `cargo-shear` version and checks unused dependencies locally (it does not install `cargo-shear`).
 
-The hook runs the tests of the code you changed, not the whole suite. When you change something other modules depend on (a shared helper, a trait), run their tests too, or `cargo test --quiet`.
+**Check recording**: when a machine has the `check-run` recorder on `PATH`, the `pre-commit` hook and the `just` recipes that run a check, test suite or build report each run to it under the check's id, with `CHECK_RUN_STAGE` set to `commit` or `manual` (the default for a recipe run by hand). The CI steps that map to each id and the damage level of each part of the product are in `check-runs.toml`, along with the checks whose kind or paths differ from what the recorder works out from the id and the directory the check ran in. The hook calls `check_run <id> <command>` and the recipes call `scripts/record-check <id> -- <command>`; with no recorder installed both run the command as it is. A new check gets an id; it needs an entry in `check-runs.toml` only when its kind is not clear from the id or it reads fewer paths than its directory.
 
 | Stage | Runs on | What it runs |
 |-------|---------|--------------|
-| pre-commit | every commit | Formatting, `cargo deny` for manifests, the `dbg!` / `#[allow]` / backlog blocks |
-| pre-push | every push | Clippy, affected tests, generated types, `cargo shear`; web lint, types and related tests |
-| PR (`ci.yml`) | every push to a PR | Early warnings only: Windows clippy, visual comparisons. `CI gate` passes once the diff is read |
-| Merge queue (`ci.yml`) | every batch | The full suite: fmt, host and Windows clippy, rustdoc, `cargo deny`, `cargo shear`, all tests, Pebble tests, generated types, crate isolation; web format, lint, types, unit tests on Node 22 and 24, build, end-to-end; the Docker image when `docker/` changes; `cross-compile.yml` when dependencies or the toolchain change; actionlint when a workflow changes |
-| Nightly (`nightly-stress.yml`) | `main`, 07:23 UTC | The Rust suite under CPU load, the end-to-end specs CPU-throttled; files an `investigate` issue per failing test. Gates nothing |
-| Release (`release.yml`) | a `v*` tag | The merge queue's Rust and web checks beside the release builds; nothing publishes unless both pass |
+| pre-commit | every commit (<10s) | `gitleaks` staged secret scan, wholly-staged Rust/web formatting (including `web/scripts/**`), offline `cargo deny check licenses bans sources` on staged manifests, `ci-failures`/`stress-issues` fixture tests when staged, `dbg!()` and `#[allow(...)]` staged-diff blocks (`ACMR`) |
+| commit-msg / post-commit | every commit | Subject length/style check (fails only under 10 chars); auto-syncs local `specs/` repo if present |
+| Push | every push (instant) | No `pre-push` hook |
+| PR (`ci.yml`) | every push to a PR | `Changes` diff check only; `CI gate` passes immediately so the PR can enter the merge queue |
+| Merge queue (`ci.yml`) | every batch (~4–6m) | Build-once `web/dist` artifact fanned out to Rust (`fmt --check`, Linux + Windows `clippy`, `cargo shear`, `cargo-nextest`, `ts-rs` generated types) and Web (`format:check`, `lint`, `svelte-check` + SW `tsc`, `vitest`, `@critical` Playwright smoke with zero inline `axe-core`); conditional Windows tests (`Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml`, member manifests, `cross-compile.yml`), Docker source build (`docker/`), and `actionlint` (`.github/workflows/`) |
+| Nightly (`nightly-stress.yml`) | `main`, 07:23 UTC | Shared `web/dist` build; Rust stress (3 rounds under CPU load); `rust-nightly-audit` (`cargo deny check advisories`, `rustdoc -D warnings`, Pebble Docker tests, `scripts/check-crate-isolation.sh` on `lab-runners-fast`); `cross-clippy-linux` + `cross-clippy-macos`; 1× full Playwright regression (2 shards) + standalone `e2e:a11y` sweep. Auto-files `investigate` issues on failure; gates nothing |
+| Release (`release.yml`) | a `v*` tag | Verifies non-`-test` tag is on `origin/main` (already gated), builds `web/dist` once, builds cross-platform binaries (+ macOS chat app when `mac/` changed) and Docker image, publishes GitHub Release only after Docker succeeds |
 
 `CI gate` is the only required check. After a red run, `just ci-failures` lists every failure with `touched` and `likely flake` flags; [docs/runbooks/ci.md](docs/runbooks/ci.md) explains them.
 
@@ -99,7 +103,7 @@ The hook runs the tests of the code you changed, not the whole suite. When you c
 
 - **Error messages**: lowercase, no trailing period, with context (`"failed to parse config at {path}"`, not `"parse error"`)
 - **No silent failures**: every error is visible to the user, not buried in debug logs
-- **Comments**: explain *why*, not *what*
+- **Comments**: clear the bar — only document specific facts about external systems not under our control or interface contracts at public/opacity boundaries not expressed by types; no narrating code, bug history, or design rationales
 - **Visibility**: private-first; add `pub(crate)` or `pub` only when needed
 - **Async-first**: sync only for trivial or CPU-bound work
 
@@ -108,7 +112,7 @@ The hook runs the tests of the code you changed, not the whole suite. When you c
 Tests are required for new functionality.
 
 - **Unit tests** go in `#[cfg(test)] mod tests` at the bottom of the file.
-- **Integration tests** are modules of the one test binary in `tests/it/`: add a file and a `mod` line in `tests/it/main.rs`. Each module's doc comment carries one `//! covers: <package>, …` line, which the pre-push hook uses to pick tests. Modules share a process, so a test never changes environment variables, the current directory or the global tracing subscriber. Member crates have no `tests/` directory; tests spanning several crates are `it` modules.
+- **Integration tests** are modules of the one test binary in `tests/it/`: add a file and a `mod` line in `tests/it/main.rs`. Modules share a process, so a test never changes environment variables, the current directory or the global tracing subscriber. Member crates have no `tests/` directory; tests spanning several crates are `it` modules.
 - **Filters** match a test's path, and a member crate's paths start below the crate: `residuum-memory`'s search tests are `search::tests::…`, so run them with `just test-crate memory search::`, not `just test memory::`.
 - **Shared helpers** live in the lowest crate that can hold them, in a `testing` module behind that crate's `test-support` feature.
 - **Golden files** in `crates/tools/golden/` hold the default agent's system prompt and tool list as the model receives them, so a change to prompt or tool text shows up as a diff in review. When you change that text on purpose, run `just golden-update` and commit the rewritten files with the change.
@@ -117,7 +121,7 @@ Tests are required for new functionality.
 
 A test waits on the event it checks, never on elapsed time: a duration that holds on an idle machine fails when several builds share it. Fix a flaky test by making it wait on an event the code exposes (adding the signal when there is none), never by widening a timeout, adding a sleep, or rerunning.
 
-Test code waits through `residuum_core::testing::{wait, gate, clock}` and `residuum_bus::testing`, never `tokio::time::sleep`, `tokio::time::timeout`, `std::thread::sleep` or wiremock's `set_delay`. A source scan (`testing::source_scan`) enforces this. Files that predate the rule are counted in `src/testing/wall_clock_backlog.rs`; counts only go down.
+Test code waits through `residuum_core::testing::{wait, gate, clock}` and `residuum_bus::testing`, never `tokio::time::sleep`, `tokio::time::timeout`, `std::thread::sleep` or wiremock's `set_delay`. A source scan (`testing::source_scan`) enforces this, with a tiny permanent exemption list in `src/testing/source_scan.rs` (`WALL_CLOCK_ALLOWED`).
 
 | You need… | Use |
 |---|---|
@@ -132,7 +136,7 @@ Every wait runs under `wait::HANG_GUARD`, the suite's only deadline; don't short
 
 Write fake executables with `residuum_core::testing::script::write_executable`. Writing and executing a script in-process fails with "Text file busy" when another test thread forks at the wrong moment; the source scan rejects `chmod` and execute-bit modes in test code.
 
-A test you add or fix must pass `just stress <filter>` (`-p residuum-<crate>` for a member) before you push. The nightly run is the backstop: each failure there becomes an `investigate` issue titled `Nightly stress: <test>`. A failure under load only means the test waits on time.
+Use `just stress <filter>` (`-p residuum-<crate>` for a member) on demand to prove a flaky-test fix under load; routine stress runs happen in the nightly schedule (which files each failure as an `investigate` issue titled `Nightly stress: <test>`), not before pushing. A failure under load only means the test waits on time.
 
 #### Lints in tests
 
@@ -196,15 +200,15 @@ Each crate's `Cargo.toml` is the full, exact list of what it depends on.
 - **Every member** inherits `version`, `edition`, `license` and `publish`, sets `[lints] workspace = true`, is named `residuum-<dir>` with a lowercase-and-hyphens `<dir>`, and sets no `[lib] name` (the default log filter `residuum=debug` matches library names starting with `residuum_`).
 - **A test binary that builds an HTTP client installs the TLS provider**: reqwest panics with "No provider set" otherwise. Such a crate includes `crates/core/src/testing/crypto.rs` by `#[path]` under `#[cfg(test)]`, dev-depends on `ctor` and `rustls`, and lists them in `[package.metadata.cargo-shear] ignored`, because `cargo shear` can't see a use in a file included from another crate.
 - **Dependencies are used or removed.** `cargo shear` fails on unused entries and unlinked source files. A use it can't see goes in `[package.metadata.cargo-shear] ignored` with a comment saying why.
-- **Files outside a crate.** A file a member embeds from outside its own directory and outside `assets/` (`residuum-net` embeds `web/src/styles/tokens.css`; `residuum-hub` embeds `web/app-shell-csp.txt` and, in a test, `.github/workflows/release.yml`) needs an entry in `RUST_PATHS_RE` in `.github/workflows/ci.yml`, or CI runs no Rust checks for a change to it alone, and a `classify_path` arm in `scripts/affected-packages.sh` naming that member, so the pre-push hook runs its tests. Two `testing::source_scan` tests fail, saying what to add, when either is missing.
+- **Files outside a crate.** A file a member embeds from outside its own directory and outside `assets/` (`residuum-net` embeds `web/src/styles/tokens.css`; `residuum-hub` embeds `web/app-shell-csp.txt` and, in a test, `.github/workflows/release.yml`) needs an entry in `RUST_PATHS_RE` in `.github/workflows/ci.yml`, or CI runs no Rust checks for a change to it alone. `testing::source_scan` (`files_embedded_from_outside_a_crate_run_its_checks`) fails, saying what to add, when an entry is missing.
 
 ### Where the rules are enforced
 
-- `testing::manifest_scan` (a root test) reads every manifest and fails, naming the file and key, on a broken naming, inheritance, `test-support` or cycle rule, or when `scripts/affected-packages.sh --graph` disagrees with the manifests. The pre-push hook runs it when a manifest changes.
-- `testing::source_scan` covers `src/`, `tests/` and every member: test waits, executable scripts, bare spawns, build-version reads outside `src/lib.rs`, files embedded from outside a crate, and `testing::source_scan::unused_pub`, which fails on a member's `pub` item nothing outside its own crate's tests names (rustc never warns about those).
-- The merge queue's `rust-isolation` job (`scripts/check-crate-isolation.sh`) checks each member alone, and the root without dev-dependency features, so a crate that compiles only because another enables a feature for it fails.
+- `testing::manifest_scan` (a root test) reads every manifest and fails, naming the file and key, on a broken naming, inheritance, `test-support`, or cycle rule. It runs in the root test suite in the merge queue (or locally via `just test testing::manifest_scan`).
+- `testing::source_scan` covers `src/`, `tests/` and every member: test waits, executable scripts, bare spawns, unordered collections in request assembly, build-version reads outside `src/lib.rs`, CLI no-proxy clients, and files embedded from outside a crate.
+- Nightly's `rust-nightly-audit` job (`scripts/check-crate-isolation.sh`, on `lab-runners-fast`; runnable locally with `just crate-isolation`) checks each member alone, and the root without dev-dependency features, so a crate that compiles only because another enables a feature for it fails.
 
-A new member needs: its `Cargo.toml` written to these rules, an entry in `[workspace.dependencies]`, dependency lines in the crates that use it, its alias in `src/lib.rs`, its line in `docs/systems-usage/hub.md` ("Logging"), and the two path entries above for any file it embeds from outside.
+A new member needs: its `Cargo.toml` written to these rules, an entry in `[workspace.dependencies]`, dependency lines in the crates that use it, its alias in `src/lib.rs`, its line in `docs/systems-usage/hub.md` ("Logging"), and the `RUST_PATHS_RE` entry above for any file it embeds from outside.
 
 ### The root facade
 
