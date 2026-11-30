@@ -113,7 +113,10 @@ jobs:
 
       - name: Web critical smoke tests
         id: web_e2e
-        run: scripts/with-playwright-container.sh npm --prefix web run e2e:fast -- e2e/smoke/setup.spec.ts e2e/smoke/chat.spec.ts e2e/smoke/settings.spec.ts e2e/smoke/shell.spec.ts
+        env:
+          E2E_SERVER_MODE: preview
+          E2E_SKIP_BUILD: ${{ inputs.web_dist_artifact != '' && '1' || '' }}
+        run: scripts/with-playwright-container.sh npm --prefix web run e2e:critical
 
       - name: CPU report
         if: always()

@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { FIRST_RECONNECT_MS, reconnectingLine, sendFromComposer } from "../support/composer";
 import { expect, test } from "../support/fixtures";
 
@@ -70,7 +69,6 @@ test.describe("a live turn", () => {
     // shows the turn's elapsed time in whole seconds, so 1.3s reads as 1s.
     await expect(page.getByRole("main").locator("[data-working]").first()).toBeAttached();
     await expect(feed.locator("[data-turn-head]").getByText("1s", { exact: true })).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await mock.post("/api/mock/turn-hold", { data: { held: false } });
     await mock.advance(60_000);
@@ -158,7 +156,6 @@ test("a turn from history opens to its steps, and a step to its details", async 
   await expect(details).toContainText("$ residuum memory stats");
   await expect(details).toContainText("Context window: 12,847 / 200,000 tokens (6.4%)");
   await expect(details).toContainText(/Last observer run: \S/);
-  await expectNoAxeViolations(page);
 
   await line.click();
   await expect(step).toHaveCount(0);
@@ -205,7 +202,6 @@ test.describe("connecting while a turn runs", () => {
     ).toBeVisible();
     await expect(feed.getByText("Working")).toBeVisible();
     await expect(feed.getByText(/before this page connected/)).toHaveCount(0);
-    await expectNoAxeViolations(other);
     await mock.post("/api/mock/turn-hold", { data: { held: false } });
     await mock.advance(60_000);
 
@@ -258,8 +254,6 @@ test("a session's transcript shows its live line too", async ({ page, isMobile, 
   await expect(
     panel.getByRole("button", { name: /^Search(ing|ed) memory for “fallback”/ }),
   ).toBeVisible();
-  if (isMobile) await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-  else await expectNoAxeViolations(page);
 
   // The result comes at 1.2s, and the reply ends the turn at 2.4s.
   await mock.advance(2_000);

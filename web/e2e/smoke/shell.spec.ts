@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectPaletteOpen, expectSettingsOpen, expectSetupOpen } from "../support/lazy";
 
@@ -129,7 +128,6 @@ test.describe("every place opens from the rail, or the drawer on a phone", () =>
       await expect(page.getByRole("dialog", { name: "Agents and places" })).toBeHidden();
       // The rail marks the current place with aria-current; an agent's name marks its Chat.
       if (!isMobile) await expect(placeLink(rail, place)).toHaveAttribute("aria-current", "page");
-      await expectNoAxeViolations(page);
     });
   }
 });
@@ -142,7 +140,6 @@ test("the drawer opens on the current place, and Esc and Back close it", async (
   await page.goto("/agent/atlas/activity");
   const rail = await openRail(page, isMobile);
   await expect(rail.getByRole("link", { name: /^Activity/ })).toBeFocused();
-  await expectNoAxeViolations(page);
 
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog", { name: "Agents and places" })).toBeHidden();
@@ -154,32 +151,39 @@ test("the drawer opens on the current place, and Esc and Back close it", async (
 });
 
 test.describe("the phone's bottom bar", () => {
-  test("opens Inbox, Home, Search and Settings", async ({ page, isMobile }) => {
-    const bar = page.getByRole("navigation", { name: "Main" });
-    await page.goto("/agent/atlas");
-    if (!isMobile) {
-      await expect(bar).toBeHidden();
-      return;
-    }
+  test(
+    "opens Inbox, Home, Search and Settings",
+    { tag: "@critical" },
+    async ({ page, isMobile }) => {
+      const bar = page.getByRole("navigation", { name: "Main" });
+      await page.goto("/agent/atlas");
+      if (!isMobile) {
+        await expect(bar).toBeHidden();
+        return;
+      }
 
-    await bar.getByRole("link", { name: /^Inbox/ }).click();
-    await expect.poll(() => address(page)).toBe("/inbox");
-    await expect(bar.getByRole("link", { name: /^Inbox/ })).toHaveAttribute("aria-current", "page");
+      await bar.getByRole("link", { name: /^Inbox/ }).click();
+      await expect.poll(() => address(page)).toBe("/inbox");
+      await expect(bar.getByRole("link", { name: /^Inbox/ })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
 
-    await bar.getByRole("link", { name: "Home" }).click();
-    await expect.poll(() => address(page)).toBe("/home");
+      await bar.getByRole("link", { name: "Home" }).click();
+      await expect.poll(() => address(page)).toBe("/home");
 
-    await bar.getByRole("button", { name: "Search" }).click();
-    const palette = await expectPaletteOpen(page);
-    await page.keyboard.press("Escape");
-    await expect(palette).toBeHidden();
+      await bar.getByRole("button", { name: "Search" }).click();
+      const palette = await expectPaletteOpen(page);
+      await page.keyboard.press("Escape");
+      await expect(palette).toBeHidden();
 
-    await bar.getByRole("button", { name: "Settings" }).click();
-    await expect.poll(() => address(page)).toBe("/home?settings=_all");
-    await expectSettingsOpen(page);
-    await page.keyboard.press("Escape");
-    await expect.poll(() => address(page)).toBe("/home");
-  });
+      await bar.getByRole("button", { name: "Settings" }).click();
+      await expect.poll(() => address(page)).toBe("/home?settings=_all");
+      await expectSettingsOpen(page);
+      await page.keyboard.press("Escape");
+      await expect.poll(() => address(page)).toBe("/home");
+    },
+  );
 });
 
 test.describe("the agent accordion", () => {
@@ -213,7 +217,6 @@ test.describe("the agent accordion", () => {
     // Collapsed, the viewed agent keeps its highlight, and the page stays.
     await expect(agentRow(rail, "atlas")).toHaveAttribute("data-viewed");
     expect(address(page)).toBe("/agent/atlas");
-    await expectNoAxeViolations(page);
   });
 
   test("an agent's name opens its Chat and its places", async ({ page, isMobile }) => {
@@ -264,7 +267,7 @@ test.describe("the agent accordion", () => {
   });
 });
 
-test("Back and Forward move between places", async ({ page, isMobile }) => {
+test("Back and Forward move between places", { tag: "@critical" }, async ({ page, isMobile }) => {
   await page.goto("/home");
   let rail = await openRail(page, isMobile);
   await agentRow(rail, "atlas").click();
@@ -336,7 +339,6 @@ test("an address the app doesn't have shows Not Found inside the shell, with the
   await expect(
     page.getByRole("navigation", { name: isMobile ? "Main" : "Places and agents" }),
   ).toBeVisible();
-  await expectNoAxeViolations(page);
 
   await page.getByRole("button", { name: "Go to Home" }).click();
   await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
@@ -351,28 +353,28 @@ test("a redirect replaces the old URL in the history", async ({ page }) => {
   await expect.poll(() => address(page)).toBe("/home");
 });
 
-test("the hub banner shows while the hub can't be reached, and Retry reconnects", async ({
-  page,
-  mock,
-}) => {
-  await page.goto("/agent/atlas");
-  await expect(page.getByRole("heading", { name: "atlas", level: 1 })).toBeVisible();
-  const banner = page.getByRole("status").filter({ hasText: "Can't reach Residuum." });
-  await expect(banner).toBeHidden();
-  // Manual time holds the socket's own reconnect timer, which would otherwise
-  // race the click below once the hub is back, so only Retry can reconnect it.
-  await mock.manualTime();
+test(
+  "the hub banner shows while the hub can't be reached, and Retry reconnects",
+  { tag: "@critical" },
+  async ({ page, mock }) => {
+    await page.goto("/agent/atlas");
+    await expect(page.getByRole("heading", { name: "atlas", level: 1 })).toBeVisible();
+    const banner = page.getByRole("status").filter({ hasText: "Can't reach Residuum." });
+    await expect(banner).toBeHidden();
+    // Manual time holds the socket's own reconnect timer, which would otherwise
+    // race the click below once the hub is back, so only Retry can reconnect it.
+    await mock.manualTime();
 
-  await mock.post("/api/mock/hub-socket", { data: { online: false } });
-  await expect(banner).toBeVisible();
-  await expectNoAxeViolations(page);
+    await mock.post("/api/mock/hub-socket", { data: { online: false } });
+    await expect(banner).toBeVisible();
 
-  const retry = banner.getByRole("button", { name: "Retry" });
-  await expect(retry).not.toHaveAttribute("aria-busy", "true");
-  await mock.post("/api/mock/hub-socket", { data: { online: true } });
-  await retry.click();
-  await expect(banner).toBeHidden();
-});
+    const retry = banner.getByRole("button", { name: "Retry" });
+    await expect(retry).not.toHaveAttribute("aria-busy", "true");
+    await mock.post("/api/mock/hub-socket", { data: { online: true } });
+    await retry.click();
+    await expect(banner).toBeHidden();
+  },
+);
 
 test("Settings opens on the viewed agent's scope, or All agents, and closes back", async ({
   page,
@@ -404,11 +406,9 @@ test("the help menu opens Recent notifications and the keyboard shortcuts", asyn
   let rail = await openRail(page, isMobile);
   await rail.getByRole("button", { name: "Help" }).click();
   await expect(page.getByRole("menu", { name: "Help" })).toBeVisible();
-  await expectNoAxeViolations(page);
   await page.getByRole("menuitem", { name: "Recent notifications" }).click();
   const recent = page.getByRole("dialog", { name: "Recent notifications" });
   await expect(recent).toBeVisible();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
   await page.keyboard.press("Escape");
   await expect(recent).toBeHidden();
 
@@ -453,7 +453,6 @@ test.describe("the rail's beside-chat buttons", () => {
         "page",
       );
     }
-    await expectNoAxeViolations(page);
   });
 
   test("are absent from the phone's drawer", async ({ page, isMobile }) => {

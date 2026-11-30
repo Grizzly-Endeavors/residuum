@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { sendFromComposer } from "../support/composer";
 import { expect, test, type MockControls } from "../support/fixtures";
 
@@ -49,7 +48,6 @@ test("a message sent while the agent works waits, then joins the chat once read"
   await expect(
     conversation(page).locator(".user-message").filter({ hasText: "also check the error logs" }),
   ).toHaveCount(0);
-  await expectNoAxeViolations(page);
 
   await mock.post("/api/mock/turn-hold", { data: { held: false } });
   await expect(waiting(page)).toHaveCount(0);

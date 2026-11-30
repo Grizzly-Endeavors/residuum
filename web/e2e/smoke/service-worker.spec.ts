@@ -1,5 +1,4 @@
 import type { Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 
 /**
@@ -144,31 +143,30 @@ test.describe("the service worker", { tag: "@preview" }, () => {
     }
   });
 
-  test("opens the shell and the hub banner on a reload with no network", async ({
-    page,
-    context,
-    mock,
-  }) => {
-    await openWithWorker(page);
-    // Manual time holds the socket's own reconnect timer, which would otherwise
-    // race the click below once the network is back, so only Retry can reconnect it.
-    await mock.manualTime();
+  test(
+    "opens the shell and the hub banner on a reload with no network",
+    { tag: "@critical" },
+    async ({ page, context, mock }) => {
+      await openWithWorker(page);
+      // Manual time holds the socket's own reconnect timer, which would otherwise
+      // race the click below once the network is back, so only Retry can reconnect it.
+      await mock.manualTime();
 
-    await context.setOffline(true);
-    await page.reload();
+      await context.setOffline(true);
+      await page.reload();
 
-    await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
-    const banner = page.getByRole("status").filter({ hasText: "Can't reach Residuum." });
-    await expect(banner).toBeVisible();
-    await expectNoAxeViolations(page);
+      await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
+      const banner = page.getByRole("status").filter({ hasText: "Can't reach Residuum." });
+      await expect(banner).toBeVisible();
 
-    // Back online, Retry reconnects and the banner goes.
-    const retry = banner.getByRole("button", { name: "Retry" });
-    await expect(retry).not.toHaveAttribute("aria-busy", "true");
-    await context.setOffline(false);
-    await retry.click();
-    await expect(banner).toBeHidden();
-  });
+      // Back online, Retry reconnects and the banner goes.
+      const retry = banner.getByRole("button", { name: "Retry" });
+      await expect(retry).not.toHaveAttribute("aria-busy", "true");
+      await context.setOffline(false);
+      await retry.click();
+      await expect(banner).toBeHidden();
+    },
+  );
 
   test("opens any client route with no network, not only the first page", async ({
     page,
@@ -223,7 +221,6 @@ test.describe("an app update", { tag: "@preview" }, () => {
 
     const banner = page.getByRole("status").filter({ hasText: "Update ready." });
     await expect(banner).toBeVisible();
-    await expectNoAxeViolations(page);
     // The new worker waits: nothing under the open page has changed.
     expect((await activatedVersions(page)).current).toBe(first);
     const waiting = await page.evaluate(

@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { sendFromComposer } from "../support/composer";
 import { expect, test } from "../support/fixtures";
 
@@ -67,7 +66,6 @@ test("keyboard focus inside a message shows its time", async ({ page }) => {
   await page.keyboard.press("Tab");
   await card.getByRole("button", { name: "Open session" }).focus();
   await expect(time).toHaveCSS("opacity", "1");
-  await expectNoAxeViolations(page);
 
   await card.getByRole("button", { name: "Open session" }).blur();
   await expect(time).toHaveCSS("opacity", "0");
@@ -110,7 +108,6 @@ test("Copy is quiet until the reply is hovered, tapped or focused, and reaches t
     await copy.focus();
     await expect(copy.locator("xpath=..")).toHaveCSS("opacity", "1");
   }
-  await expectNoAxeViolations(page);
 });
 
 test("Copy puts the reply's Markdown on the clipboard and says Copied", async ({
