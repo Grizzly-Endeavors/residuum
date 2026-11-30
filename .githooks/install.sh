@@ -26,7 +26,7 @@ GIT_COMMON_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-com
 HOOK_DIR="$GIT_COMMON_DIR/hooks"
 mkdir -p "$HOOK_DIR"
 
-for hook in pre-commit commit-msg post-commit pre-push; do
+for hook in pre-commit commit-msg post-commit; do
     chmod +x "$SCRIPT_DIR/$hook"
     # Write beside the target, then rename over it. rename(2) replaces a symlink
     # entry rather than writing through it, so an old symlink to the tracked hook
@@ -59,6 +59,9 @@ SHIM
     mv -f "$tmp" "$HOOK_DIR/$hook"
     echo "installed $hook"
 done
+
+# Remove retired pre-push shim from earlier installs; the merge queue is the single gate.
+rm -f "$HOOK_DIR/pre-push"
 
 # core.hooksPath, if set, wins over .git/hooks and would bypass the shims above.
 # Clear it so there is exactly one place hooks come from.
