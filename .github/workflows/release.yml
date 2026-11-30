@@ -53,8 +53,6 @@ jobs:
   web:
     name: Web
     uses: ./.github/workflows/web-checks.yml
-    with:
-      visual: false
 
   # The builds run beside the checks instead of after them. Nothing leaves the
   # workflow until both pass: the Docker image and the GitHub release need the
