@@ -15,6 +15,9 @@ pub(super) struct CreateAgentArgs {
     /// Maximum tool-call iterations for the agent's turns, from
     /// `cfg.agent.max_tool_iterations`. `None` means unlimited.
     pub max_tool_iterations: Option<usize>,
+    /// The model's context window, from `cfg.agent.context_limit_tokens`.
+    /// `None` means a request is never trimmed.
+    pub context_limit_tokens: Option<usize>,
     /// Guards against a model repeating the exact same tool call, from
     /// `cfg.agent.repeat_call_guard`.
     pub repeat_call_guard: residuum_config::RepeatCallGuardConfig,
@@ -55,6 +58,7 @@ pub(super) async fn create_agent(
         args.hop_counter,
     );
     agent.set_max_tool_iterations(args.max_tool_iterations);
+    agent.set_context_limit_tokens(args.context_limit_tokens);
     agent.set_repeat_call_guard(args.repeat_call_guard);
     if let Err(err) = agent.reload_observations(layout).await {
         tracing::warn!(error = %err, "observation loading degraded");
@@ -172,6 +176,7 @@ mod tests {
                 provider: Box::new(residuum_inference::NullProvider),
                 options: residuum_inference::CompletionOptions::default(),
                 max_tool_iterations: None,
+                context_limit_tokens: None,
                 repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
                 tools: residuum_agent::ToolRegistry::new(),
                 identity: IdentityFiles::default(),

@@ -156,6 +156,15 @@ pub(super) fn resolve_agent_config(
             }
             cfg.max_tool_iterations = Some(limit);
         }
+        if let Some(limit) = s.context_limit_tokens {
+            if limit == 0 {
+                return Err(FatalError::Config(
+                    "agent.context_limit_tokens must be at least 1 (leave it unset to never trim a request)"
+                        .to_string(),
+                ));
+            }
+            cfg.context_limit_tokens = Some(limit);
+        }
         if let Some(v) = s.repeat_call_guard_enabled {
             cfg.repeat_call_guard.enabled = v;
         }

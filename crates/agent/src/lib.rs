@@ -6,6 +6,7 @@ mod crypto;
 
 pub mod auto_mode;
 pub mod context;
+mod context_limit;
 mod core;
 pub mod hop;
 mod prefix_watch;

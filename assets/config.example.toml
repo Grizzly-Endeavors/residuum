@@ -212,6 +212,10 @@ enabled = true
 #                             # A runaway turn is still stoppable at any time via the
 #                             # web UI's Stop button, /stop, or stop_agent — this only
 #                             # sets an automatic cutoff. Must be at least 1 when set.
+# context_limit_tokens = 200000  # the main model's context window (default: unset). A request
+#                                # estimated past 90% of it is sent without its oldest messages
+#                                # (history on disk is untouched) and you get a notice.
+#                                # Must be at least 1 when set.
 #
 # Guards against a model repeating the exact same tool call (name + byte-identical
 # arguments) over and over without the result ever changing.

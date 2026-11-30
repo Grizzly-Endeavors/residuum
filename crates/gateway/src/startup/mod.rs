@@ -918,6 +918,7 @@ async fn build_tools_and_agent(
             provider: inputs.provider,
             options: inputs.options,
             max_tool_iterations: inputs.cfg.agent.max_tool_iterations,
+            context_limit_tokens: inputs.cfg.agent.context_limit_tokens,
             repeat_call_guard: inputs.cfg.agent.repeat_call_guard,
             tools,
             identity: inputs.identity,

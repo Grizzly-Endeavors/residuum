@@ -23,7 +23,9 @@ use residuum_workspace::identity::IdentityFiles;
 
 use super::context::{
     MemoryContext, PromptContext, RequestLayout, StatusClock, assemble_system_prompt,
+    compute_context_breakdown,
 };
+use super::context_limit::{plan_trim, trim_threshold};
 use super::hop::HopCounter;
 use super::recent_messages::RecentMessages;
 use super::stream::{ChannelSink, DeltaCoalescer, DiscardSink, StreamPiece};
@@ -463,6 +465,11 @@ pub struct TurnResources<'a> {
     /// Cancel / `stop_agent` is the intended safety valve for a runaway
     /// turn. See [`residuum_config::AgentAbilitiesConfig::max_tool_iterations`].
     pub max_tool_iterations: Option<usize>,
+    /// The model's context window in tokens. A request estimated past 90% of
+    /// it is sent without its oldest messages (see
+    /// [`fit_request_to_context_limit`]). `None` never trims; a session's
+    /// turn passes `None`.
+    pub context_limit_tokens: Option<usize>,
     /// Guards against a model repeating the exact same tool call over and
     /// over. See [`residuum_config::AgentAbilitiesConfig::repeat_call_guard`].
     pub repeat_call_guard: residuum_config::RepeatCallGuardConfig,
@@ -910,7 +917,112 @@ async fn finish_turn_with_notice(
     Ok(vec![notice])
 }
 
+/// What the context-limit guard keeps across one turn's model calls.
+struct ContextGuard {
+    /// Index in history of the message that started the turn; the guard
+    /// never leaves out that message or anything after it.
+    turn_start: usize,
+    /// Whether the turn has already told the user its requests are trimmed.
+    reported: bool,
+}
+
+/// How a request is cut down to fit the model's context window.
+struct ContextTrim {
+    /// Index in history of the first message the request keeps.
+    start: usize,
+    /// The request's estimated tokens before the cut.
+    estimated: usize,
+    /// The model's context window.
+    limit: usize,
+    /// Whether the cut is estimated to bring the request under the threshold.
+    enough: bool,
+}
+
+/// Decide whether `request` is too large for the model's context window and,
+/// if so, where in history a smaller one starts. History itself is never
+/// changed: the older messages stay in the buffer and on disk, and the
+/// observer still takes them.
+fn plan_context_trim(
+    request: &ModelRequest,
+    resources: &TurnResources<'_>,
+    recent_messages: &RecentMessages,
+    guard: &mut ContextGuard,
+) -> Option<ContextTrim> {
+    let limit = resources.context_limit_tokens?;
+    let estimated = compute_context_breakdown(request, resources.provider).total_tokens;
+    let threshold = trim_threshold(limit);
+    if estimated <= threshold {
+        return None;
+    }
+    let plan = plan_trim(
+        recent_messages.messages(),
+        guard.turn_start,
+        estimated - threshold,
+    );
+    let Some(plan) = plan else {
+        if !std::mem::replace(&mut guard.reported, true) {
+            tracing::warn!(
+                estimated_tokens = estimated,
+                context_limit_tokens = limit,
+                "request is estimated past the model's context window and has no older messages to leave out"
+            );
+        }
+        return None;
+    };
+    Some(ContextTrim {
+        start: plan.start,
+        estimated,
+        limit,
+        enough: plan.enough,
+    })
+}
+
+/// Tell the user, once per turn, that this turn's requests leave out the
+/// oldest messages because the conversation has outgrown the model.
+async fn notice_context_trimmed(
+    events: &EventContext<'_>,
+    trim: &ContextTrim,
+    estimated_after: usize,
+    reported: &mut bool,
+) {
+    if std::mem::replace(reported, true) {
+        return;
+    }
+    tracing::warn!(
+        dropped_messages = trim.start,
+        estimated_before = trim.estimated,
+        estimated_after,
+        context_limit_tokens = trim.limit,
+        fits = trim.enough,
+        "request is past the model's context window; left out the oldest messages"
+    );
+    let still_large = if trim.enough {
+        ""
+    } else {
+        " This turn alone is still large enough that the model may turn it away."
+    };
+    let notice = format!(
+        "This conversation has outgrown the model's context window, so the {} oldest messages \
+         were left out of this request. Nothing was deleted. Memory may be behind: check the \
+         memory model in Settings, or send /observe.{still_large}",
+        trim.start
+    );
+    if let Err(e) = events
+        .publisher
+        .publish(
+            topics::Notification(NotifyName::from(SYSTEM_CHANNEL)),
+            NoticeEvent::new(notice),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "failed to publish context-trimmed notice");
+    }
+}
+
 /// Build the request for one loop iteration and make the model call.
+///
+/// A main-agent request estimated past 90% of the configured context window
+/// is built from the history without its oldest messages instead.
 ///
 /// Returns the response and whether it streamed to the main conversation,
 /// or `None` when the user stopped the turn during the call; the stop note
@@ -922,8 +1034,9 @@ async fn request_model_response(
     recent_messages: &mut RecentMessages,
     events: &EventContext<'_>,
     call: u32,
+    guard: &mut ContextGuard,
 ) -> anyhow::Result<Option<(InferenceResponse, bool)>> {
-    let request = build_model_request(
+    let mut request = build_model_request(
         resources.identity,
         recent_messages,
         memory_ctx,
@@ -933,6 +1046,20 @@ async fn request_model_response(
         resources.options,
     )
     .await;
+    if let Some(trim) = plan_context_trim(&request, resources, recent_messages, guard) {
+        request = build_model_request(
+            resources.identity,
+            &recent_messages.suffix_from(trim.start),
+            memory_ctx,
+            prompt_ctx,
+            resources.tools,
+            resources.mcp_registry,
+            resources.options,
+        )
+        .await;
+        let estimated_after = compute_context_breakdown(&request, resources.provider).total_tokens;
+        notice_context_trimmed(events, &trim, estimated_after, &mut guard.reported).await;
+    }
     recent_messages.watch_request(&request, call > 0);
 
     match call_model(resources, events, &request, call).await? {
@@ -1001,6 +1128,10 @@ pub async fn execute_turn(
     let mut repeat_guard = RepeatCallGuard::new();
     let mut images_noticed = false;
     let mut thinking_drop_noticed = false;
+    let mut context_guard = ContextGuard {
+        turn_start,
+        reported: false,
+    };
 
     let mut iteration: usize = 0;
     loop {
@@ -1034,6 +1165,7 @@ pub async fn execute_turn(
             recent_messages,
             events,
             call,
+            &mut context_guard,
         )
         .await?
         else {
@@ -2525,6 +2657,7 @@ mod tests {
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -2606,6 +2739,7 @@ mod tests {
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -2669,6 +2803,7 @@ mod tests {
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -2934,6 +3069,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3011,6 +3147,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3085,6 +3222,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3178,6 +3316,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3705,6 +3844,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3802,6 +3942,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3924,6 +4065,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4014,6 +4156,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4099,6 +4242,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig {
                 enabled: true,
                 steer_after: 3,
@@ -4185,6 +4329,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig {
                 enabled: true,
                 steer_after: 3,
@@ -4270,6 +4415,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig {
                 enabled: false,
                 steer_after: 3,
@@ -4365,6 +4511,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4481,6 +4628,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4611,6 +4759,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,

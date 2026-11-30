@@ -940,11 +940,14 @@ async fn reload_agent_abilities(rt: &mut AgentRuntime, new_cfg: &Config) {
     rt.agent
         .set_max_tool_iterations(new_cfg.agent.max_tool_iterations);
     rt.agent
+        .set_context_limit_tokens(new_cfg.agent.context_limit_tokens);
+    rt.agent
         .set_repeat_call_guard(new_cfg.agent.repeat_call_guard);
     tracing::debug!(
         modify_mcp = new_cfg.agent.modify_mcp,
         modify_channels = new_cfg.agent.modify_channels,
         max_tool_iterations = ?new_cfg.agent.max_tool_iterations,
+        context_limit_tokens = ?new_cfg.agent.context_limit_tokens,
         repeat_call_guard = ?new_cfg.agent.repeat_call_guard,
         "agent ability gates updated"
     );

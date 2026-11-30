@@ -525,6 +525,11 @@ pub struct AgentAbilitiesConfig {
     /// gracefully. `None` means unlimited — the user's own Cancel /
     /// `stop_agent` is the intended safety valve for a runaway turn.
     pub max_tool_iterations: Option<usize>,
+    /// The main model's context window in tokens. When set, a main-agent
+    /// request estimated past 90% of it is sent with its oldest messages left
+    /// out instead of being sent whole. `None` means requests are never
+    /// trimmed.
+    pub context_limit_tokens: Option<usize>,
     /// Guards against a model repeating the exact same tool call over and
     /// over (see [`RepeatCallGuardConfig`]).
     pub repeat_call_guard: RepeatCallGuardConfig,
@@ -536,6 +541,7 @@ impl Default for AgentAbilitiesConfig {
             modify_mcp: DEFAULT_AGENT_MODIFY_MCP,
             modify_channels: DEFAULT_AGENT_MODIFY_CHANNELS,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: RepeatCallGuardConfig::default(),
         }
     }

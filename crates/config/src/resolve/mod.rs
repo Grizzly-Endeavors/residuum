@@ -986,6 +986,28 @@ observer_force_threshold_tokens = 50000
     }
 
     #[test]
+    fn context_limit_tokens_is_unset_by_default_and_round_trips() {
+        let models = "[models]\nmain = \"anthropic/claude-sonnet-4-6\"\n";
+        let default_cfg = resolve_test("", models).unwrap();
+        assert_eq!(default_cfg.agent.context_limit_tokens, None);
+        let custom_cfg = resolve_test("[agent]\ncontext_limit_tokens = 1000000\n", models).unwrap();
+        assert_eq!(custom_cfg.agent.context_limit_tokens, Some(1_000_000));
+    }
+
+    #[test]
+    fn context_limit_tokens_of_zero_is_rejected() {
+        let err = resolve_test(
+            "[agent]\ncontext_limit_tokens = 0\n",
+            "[models]\nmain = \"anthropic/claude-sonnet-4-6\"\n",
+        )
+        .expect_err("a zero limit should be rejected at load");
+        assert!(
+            err.to_string().contains("context_limit_tokens"),
+            "error should name the offending setting: {err}"
+        );
+    }
+
+    #[test]
     fn repeat_call_guard_defaults_to_three_and_six_enabled() {
         let cfg = resolve_test("", "[models]\nmain = \"anthropic/claude-sonnet-4-6\"\n").unwrap();
         assert!(

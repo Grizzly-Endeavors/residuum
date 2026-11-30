@@ -520,6 +520,7 @@ pub(crate) async fn execute_subagent(
         identity: &resources.identity,
         options: &resources.options,
         max_tool_iterations: resources.max_tool_iterations,
+        context_limit_tokens: None,
         repeat_call_guard: resources.repeat_call_guard,
         stop_token,
         transcript_sink,

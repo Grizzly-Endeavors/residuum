@@ -194,6 +194,7 @@ async fn run_turn_with(steps: Vec<Step>, options: Options) -> Run {
         identity: &identity,
         options: &completion,
         max_tool_iterations: options.max_tool_iterations,
+        context_limit_tokens: None,
         repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
         stop_token: &options.stop_token,
         transcript_sink: Some(&sink),

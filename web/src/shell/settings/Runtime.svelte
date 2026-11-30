@@ -125,6 +125,21 @@
   </SettingsGroup>
 
   <SettingsGroup
+    title="Long conversations"
+    lede="If memory falls behind, the conversation can outgrow what the model accepts."
+  >
+    <ConfigNumber
+      {scope}
+      field="agent_context_limit_tokens"
+      label="Model context window"
+      unit="tokens"
+      placeholder="Not set"
+      min={1}
+      hint="When a request is estimated to pass 90% of this, the oldest messages are left out of it. Nothing is deleted. Leave blank to never trim."
+    />
+  </SettingsGroup>
+
+  <SettingsGroup
     title="Stopping runaway turns"
     lede="You can stop a turn yourself at any time. These stop it automatically."
   >

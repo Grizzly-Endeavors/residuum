@@ -201,6 +201,10 @@ pub(super) struct AgentAbilitiesConfigFile {
     /// Maximum tool-call iterations per turn before it stops itself
     /// gracefully. Unset means unlimited. Must be at least 1 when set.
     pub(super) max_tool_iterations: Option<usize>,
+    /// The main model's context window in tokens; requests estimated past 90%
+    /// of it are trimmed before sending. Unset means never trimmed. Must be
+    /// at least 1 when set.
+    pub(super) context_limit_tokens: Option<usize>,
     /// Master switch for the repeat-identical-tool-call guard.
     pub(super) repeat_call_guard_enabled: Option<bool>,
     /// Consecutive identical calls at which a steering note is appended.

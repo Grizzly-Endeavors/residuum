@@ -50,6 +50,10 @@ pub struct Agent {
     /// startup and kept current on every config reload (see
     /// [`Agent::set_max_tool_iterations`]).
     max_tool_iterations: Option<usize>,
+    /// The model's context window, from
+    /// [`residuum_config::AgentAbilitiesConfig::context_limit_tokens`]. A
+    /// request estimated past it is sent with its oldest messages left out.
+    context_limit_tokens: Option<usize>,
     /// Guards against a model repeating the exact same tool call. Set from
     /// [`residuum_config::AgentAbilitiesConfig::repeat_call_guard`] at startup
     /// and kept current on every config reload (see
@@ -164,6 +168,7 @@ impl Agent {
             recent_messages: RecentMessages::new(),
             options: config.options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             observations: None,
             recent_context: None,
@@ -269,6 +274,12 @@ impl Agent {
     /// startup, or after a config reload). `None` means unlimited.
     pub fn set_max_tool_iterations(&mut self, limit: Option<usize>) {
         self.max_tool_iterations = limit;
+    }
+
+    /// Set the model's context window for future turns (e.g. at startup, or
+    /// after a config reload). `None` means a request is never trimmed.
+    pub fn set_context_limit_tokens(&mut self, limit: Option<usize>) {
+        self.context_limit_tokens = limit;
     }
 
     /// Set the repeat-call guard config for future turns (e.g. at startup,
@@ -556,6 +567,7 @@ impl Agent {
             identity: &self.identity,
             options: &options,
             max_tool_iterations: self.max_tool_iterations,
+            context_limit_tokens: self.context_limit_tokens,
             repeat_call_guard: self.repeat_call_guard,
             stop_token,
             // The main agent persists its transcript separately
@@ -1478,6 +1490,135 @@ mod tests {
             attachments: Vec::new(),
             context: None,
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_history_is_trimmed_before_the_provider_call() {
+        const LIMIT: usize = 20_000;
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(
+            vec![InferenceResponse::new("ok".to_string(), vec![])],
+            interrupt_tx,
+        );
+        let captured = Arc::clone(&provider.captured);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        agent.set_context_limit_tokens(Some(LIMIT));
+        agent.restore_messages(
+            (0..40)
+                .flat_map(|i| {
+                    [
+                        Message::user(format!("old question {i} {}", "x".repeat(4_000))),
+                        Message::assistant(format!("old answer {i}"), None),
+                    ]
+                })
+                .collect(),
+        );
+        let stored = agent.message_count();
+
+        let (publisher, ep) = test_bus();
+        agent
+            .process_message(
+                "the newest question",
+                &publisher,
+                Some(&ep),
+                "",
+                None,
+                &PromptContext::default(),
+                &mut interrupt_rx,
+                &[],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let calls = captured.lock().await;
+        let sent = calls.first().expect("the provider was called");
+        let sent_tokens = residuum_memory::tokens::estimate_message_tokens(sent);
+        assert!(
+            sent_tokens <= LIMIT,
+            "the request must fit the limit, was about {sent_tokens} tokens"
+        );
+        assert!(
+            !sent.iter().any(|m| m.content.contains("old question 0 ")),
+            "the oldest messages are left out"
+        );
+        assert!(
+            sent.iter().any(|m| m.content.contains("old question 39 ")),
+            "the newest history is kept"
+        );
+        assert!(
+            sent.iter()
+                .any(|m| m.content.contains("the newest question")),
+            "the turn's own message is always sent"
+        );
+        assert_eq!(
+            agent.message_count(),
+            stored + 2,
+            "leaving messages out of a request deletes none of them"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_under_the_limit_is_sent_whole() {
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(
+            vec![InferenceResponse::new("ok".to_string(), vec![])],
+            interrupt_tx,
+        );
+        let captured = Arc::clone(&provider.captured);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        agent.set_context_limit_tokens(Some(1_000_000));
+        agent.restore_messages(vec![
+            Message::user("an old question"),
+            Message::assistant("an old answer", None),
+        ]);
+
+        let (publisher, ep) = test_bus();
+        agent
+            .process_message(
+                "hello",
+                &publisher,
+                Some(&ep),
+                "",
+                None,
+                &PromptContext::default(),
+                &mut interrupt_rx,
+                &[],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let calls = captured.lock().await;
+        let sent = calls.first().expect("the provider was called");
+        assert!(
+            sent.iter().any(|m| m.content.contains("an old question")),
+            "a request inside the limit keeps its whole history"
+        );
     }
 
     #[tokio::test]

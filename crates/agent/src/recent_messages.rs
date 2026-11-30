@@ -63,6 +63,18 @@ impl RecentMessages {
         self.recorded_at.get(idx..).unwrap_or_default()
     }
 
+    /// A copy of the history from `start` on, for building a request that
+    /// leaves the older messages out. The copy watches nothing; the history
+    /// it was cut from stays whole.
+    #[must_use]
+    pub(crate) fn suffix_from(&self, start: usize) -> Self {
+        Self {
+            messages: self.messages.get(start..).unwrap_or_default().to_vec(),
+            recorded_at: self.recorded_at.get(start..).unwrap_or_default().to_vec(),
+            prefix_watch: PrefixWatch::default(),
+        }
+    }
+
     /// Get the current message count.
     #[must_use]
     pub fn len(&self) -> usize {
