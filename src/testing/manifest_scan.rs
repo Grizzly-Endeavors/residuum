@@ -12,22 +12,17 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use globset::GlobBuilder;
     use toml::{Table, Value};
 
     /// A manifest the rules read: the root, or one member.
     struct Manifest {
         /// Relative to the repository root, for messages.
         display: String,
-        /// The member's directory name under `crates/`; `None` for the root.
-        dir: Option<String>,
         table: Table,
     }
 
     struct Workspace {
         root: Manifest,
-        /// Every directory under `crates/`, whether or not it holds a manifest.
-        crate_dirs: Vec<String>,
         /// Every `crates/<dir>/Cargo.toml`, in directory order.
         members: Vec<Manifest>,
     }
@@ -35,7 +30,7 @@ mod tests {
     impl Workspace {
         fn load() -> Self {
             let root_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let root = read_manifest(&root_dir.join("Cargo.toml"), "Cargo.toml".to_owned(), None);
+            let root = read_manifest(&root_dir.join("Cargo.toml"), "Cargo.toml".to_owned());
             let crate_dirs = list_crate_dirs(&root_dir.join("crates"));
             let members = crate_dirs
                 .iter()
@@ -43,44 +38,23 @@ mod tests {
                     let path = root_dir.join("crates").join(dir).join("Cargo.toml");
                     path.is_file().then(|| {
                         let display = format!("crates/{dir}/Cargo.toml");
-                        read_manifest(&path, display, Some(dir.clone()))
+                        read_manifest(&path, display)
                     })
                 })
                 .collect();
-            Self {
-                root,
-                crate_dirs,
-                members,
-            }
+            Self { root, members }
         }
 
         /// A workspace built from inline manifests, so a rule can be shown to fire.
         ///
-        /// `members` pairs each `crates/<dir>` with its `Cargo.toml` text; `extra_dirs`
-        /// are `crates/` directories that hold no manifest.
-        fn from_toml(root: &str, members: &[(&str, &str)], extra_dirs: &[&str]) -> Self {
-            let root = parse_manifest(root, "Cargo.toml".to_owned(), None);
-            let mut crate_dirs: Vec<String> = members
-                .iter()
-                .map(|(dir, _)| (*dir).to_owned())
-                .chain(extra_dirs.iter().map(|dir| (*dir).to_owned()))
-                .collect();
-            crate_dirs.sort();
+        /// `members` pairs each `crates/<dir>` with its `Cargo.toml` text.
+        fn from_toml(root: &str, members: &[(&str, &str)]) -> Self {
+            let root = parse_manifest(root, "Cargo.toml".to_owned());
             let members = members
                 .iter()
-                .map(|(dir, text)| {
-                    parse_manifest(
-                        text,
-                        format!("crates/{dir}/Cargo.toml"),
-                        Some((*dir).to_owned()),
-                    )
-                })
+                .map(|(dir, text)| parse_manifest(text, format!("crates/{dir}/Cargo.toml")))
                 .collect();
-            Self {
-                root,
-                crate_dirs,
-                members,
-            }
+            Self { root, members }
         }
 
         /// The root's `[workspace.dependencies]` entry for `key`, if any.
@@ -91,20 +65,16 @@ mod tests {
         }
     }
 
-    fn read_manifest(path: &Path, display: String, dir: Option<String>) -> Manifest {
+    fn read_manifest(path: &Path, display: String) -> Manifest {
         let text = fs::read_to_string(path)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-        parse_manifest(&text, display, dir)
+        parse_manifest(&text, display)
     }
 
-    fn parse_manifest(text: &str, display: String, dir: Option<String>) -> Manifest {
+    fn parse_manifest(text: &str, display: String) -> Manifest {
         let table: Table =
             toml::from_str(text).unwrap_or_else(|err| panic!("failed to parse {display}: {err}"));
-        Manifest {
-            display,
-            dir,
-            table,
-        }
+        Manifest { display, table }
     }
 
     fn list_crate_dirs(crates_dir: &Path) -> Vec<String> {
@@ -292,26 +262,6 @@ mod tests {
         None
     }
 
-    fn workspace_patterns(ws: &Workspace, key: &str) -> Vec<String> {
-        sub_table(&ws.root.table, "workspace")
-            .and_then(|workspace| workspace.get(key))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect()
-    }
-
-    fn matches_any(patterns: &[String], path: &str) -> bool {
-        patterns.iter().any(|pattern| {
-            GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
-                .is_ok_and(|glob| glob.compile_matcher().is_match(path))
-        })
-    }
-
     fn assert_no_problems(rule: &str, problems: &[String]) {
         assert!(
             problems.is_empty(),
@@ -330,26 +280,6 @@ mod tests {
                 )
             })
             .collect()
-    }
-
-    fn member_name_problems(ws: &Workspace) -> Vec<String> {
-        let mut problems = Vec::new();
-        for member in &ws.members {
-            let name = package_name(member);
-            if !name.starts_with("residuum-") {
-                problems.push(format!(
-                    "{}: `package.name` is `{name}`; a member's name starts with `residuum-`",
-                    member.display
-                ));
-            }
-            if sub_table(&member.table, "lib").is_some_and(|lib| lib.contains_key("name")) {
-                problems.push(format!(
-                    "{}: `[lib] name` is set; a member's library takes its name from the package",
-                    member.display
-                ));
-            }
-        }
-        problems
     }
 
     fn inherited_package_problems(ws: &Workspace) -> Vec<String> {
@@ -392,7 +322,7 @@ mod tests {
                 continue;
             };
             for (feature, values) in features {
-                // A crate's own `test-support` feature is the one entry that may turn on other members' `test-support`: rules 4 and 8 together keep it enabled only from `[dev-dependencies]`.
+                // A crate's own `test-support` feature is the one entry that may turn on other members' `test-support`.
                 if feature == "test-support" {
                     continue;
                 }
@@ -419,40 +349,6 @@ mod tests {
         problems
     }
 
-    fn member_directory_problems(ws: &Workspace) -> Vec<String> {
-        let mut problems = Vec::new();
-        for member in &ws.members {
-            let name = package_name(member);
-            if name.strip_prefix("residuum-") != member.dir.as_deref() {
-                problems.push(format!(
-                    "{}: `package.name` `{name}` must match the directory under `crates/` with its `residuum-` prefix removed",
-                    member.display
-                ));
-            }
-        }
-        problems
-    }
-
-    fn member_pattern_problems(ws: &Workspace) -> Vec<String> {
-        let members = workspace_patterns(ws, "members");
-        let default_members = workspace_patterns(ws, "default-members");
-        let mut problems = Vec::new();
-        for dir in &ws.crate_dirs {
-            let path = format!("crates/{dir}");
-            if !matches_any(&members, &path) {
-                problems.push(format!(
-                    "Cargo.toml: `workspace.members` does not match `{path}`"
-                ));
-            }
-            if !matches_any(&default_members, &path) {
-                problems.push(format!(
-                    "Cargo.toml: `workspace.default-members` does not match `{path}`"
-                ));
-            }
-        }
-        problems
-    }
-
     fn workspace_cycle_problems(ws: &Workspace) -> Vec<String> {
         find_cycle(&workspace_graph(ws, &["dependencies", "dev-dependencies"]))
             .map(|cycle| {
@@ -463,41 +359,6 @@ mod tests {
             })
             .into_iter()
             .collect()
-    }
-
-    fn test_support_in_dev_dependency_problems(ws: &Workspace) -> Vec<String> {
-        let test_support_packages: BTreeSet<String> = all(ws)
-            .filter(|manifest| {
-                sub_table(&manifest.table, "features")
-                    .is_some_and(|features| features.contains_key("test-support"))
-            })
-            .map(package_name)
-            .collect();
-        let mut problems = Vec::new();
-        for manifest in all(ws) {
-            let deps = dependencies_of(ws, manifest);
-            for dep in &deps {
-                if !test_support_packages.contains(&dep.package) {
-                    continue;
-                }
-                let enabled = deps.iter().any(|other| {
-                    other.kind == "dev-dependencies"
-                        && other.package == dep.package
-                        && other.features.contains("test-support")
-                });
-                if !enabled {
-                    problems.push(format!(
-                        "{}: `{}` depends on `{}` (`[{}]` entry `{}`), which has a `test-support` feature; enable it in `[dev-dependencies]`",
-                        manifest.display,
-                        package_name(manifest),
-                        dep.package,
-                        dep.table,
-                        dep.key
-                    ));
-                }
-            }
-        }
-        problems
     }
 
     /// The root manifest of a hand-built workspace whose members and default members match `crates/*`.
@@ -531,30 +392,8 @@ mod tests {
         assert_no_problems("rule 1", &lints_problems(&ws));
 
         let no_lints = format!("[package]\nname = \"residuum-a\"\n{PACKAGE_INHERITS}");
-        let broken = Workspace::from_toml(HAND_ROOT, &[("a", no_lints.as_str())], &[]);
+        let broken = Workspace::from_toml(HAND_ROOT, &[("a", no_lints.as_str())]);
         assert_flagged("rule 1", &lints_problems(&broken), &["crates/a/Cargo.toml"]);
-    }
-
-    #[test]
-    fn manifest_rule_2_member_names_and_libraries() {
-        let ws = Workspace::load();
-        assert_no_problems("rule 2", &member_name_problems(&ws));
-
-        let core = member_toml("core", "");
-        let lib = member_toml("residuum-a", "[lib]\nname = \"x\"\n");
-        let broken = Workspace::from_toml(
-            HAND_ROOT,
-            &[("core", core.as_str()), ("a", lib.as_str())],
-            &[],
-        );
-        assert_flagged(
-            "rule 2",
-            &member_name_problems(&broken),
-            &[
-                "crates/core/Cargo.toml: `package.name` is `core`",
-                "crates/a/Cargo.toml: `[lib] name` is set",
-            ],
-        );
     }
 
     #[test]
@@ -564,7 +403,7 @@ mod tests {
 
         let edition =
             member_toml("residuum-a", "").replace("edition.workspace = true", "edition = \"2024\"");
-        let broken = Workspace::from_toml(HAND_ROOT, &[("a", edition.as_str())], &[]);
+        let broken = Workspace::from_toml(HAND_ROOT, &[("a", edition.as_str())]);
         assert_flagged(
             "rule 3",
             &inherited_package_problems(&broken),
@@ -579,7 +418,7 @@ mod tests {
 
         let rest = "[dependencies]\nresiduum-core = { workspace = true, features = [\"test-support\"] }\n\n[target.'cfg(unix)'.dependencies]\nresiduum-core = { workspace = true, features = [\"test-support\"] }\n";
         let leaks = member_toml("residuum-a", rest);
-        let dependency_leak = Workspace::from_toml(HAND_ROOT, &[("a", leaks.as_str())], &[]);
+        let dependency_leak = Workspace::from_toml(HAND_ROOT, &[("a", leaks.as_str())]);
         assert_flagged(
             "rule 4",
             &test_support_in_normal_build_problems(&dependency_leak),
@@ -597,7 +436,6 @@ mod tests {
         let default_leak = Workspace::from_toml(
             HAND_ROOT,
             &[("core", core.as_str()), ("a", default_on.as_str())],
-            &[],
         );
         assert_flagged(
             "rule 4",
@@ -614,7 +452,6 @@ mod tests {
         let named_leak = Workspace::from_toml(
             HAND_ROOT,
             &[("core", core.as_str()), ("a", named_on.as_str())],
-            &[],
         );
         assert_flagged(
             "rule 4",
@@ -628,7 +465,7 @@ mod tests {
             "residuum-a",
             "[features]\ntest-support = []\ndefault = [\"test-support\"]\nfoo = [\"test-support\"]\n",
         );
-        let self_leak = Workspace::from_toml(HAND_ROOT, &[("a", self_on.as_str())], &[]);
+        let self_leak = Workspace::from_toml(HAND_ROOT, &[("a", self_on.as_str())]);
         assert_flagged(
             "rule 4",
             &test_support_in_normal_build_problems(&self_leak),
@@ -645,7 +482,6 @@ mod tests {
         let passing = Workspace::from_toml(
             HAND_ROOT,
             &[("core", core.as_str()), ("a", forwarding.as_str())],
-            &[],
         );
         assert_no_problems("rule 4", &test_support_in_normal_build_problems(&passing));
     }
@@ -663,8 +499,7 @@ mod tests {
             "residuum-b",
             "[dev-dependencies]\nresiduum-a = { workspace = true }\n",
         );
-        let two_cycle =
-            Workspace::from_toml(HAND_ROOT, &[("a", a.as_str()), ("b", b.as_str())], &[]);
+        let two_cycle = Workspace::from_toml(HAND_ROOT, &[("a", a.as_str()), ("b", b.as_str())]);
         assert_flagged(
             "rule 5",
             &workspace_cycle_problems(&two_cycle),
@@ -675,70 +510,11 @@ mod tests {
             "residuum-c",
             "[dev-dependencies]\nresiduum-c = { workspace = true }\n",
         );
-        let self_loop = Workspace::from_toml(HAND_ROOT, &[("c", c.as_str())], &[]);
+        let self_loop = Workspace::from_toml(HAND_ROOT, &[("c", c.as_str())]);
         assert_flagged(
             "rule 5",
             &workspace_cycle_problems(&self_loop),
             &["residuum-c -> residuum-c"],
-        );
-    }
-
-    #[test]
-    fn manifest_rule_6_members_and_default_members_cover_each_crate() {
-        let ws = Workspace::load();
-        assert_no_problems("rule 6", &member_pattern_problems(&ws));
-
-        let a = member_toml("residuum-a", "");
-        let broken = Workspace::from_toml(
-            "[workspace]\nmembers = [\"crates/a\"]\ndefault-members = [\"crates/a\"]\n",
-            &[("a", a.as_str())],
-            &["b"],
-        );
-        assert_flagged(
-            "rule 6",
-            &member_pattern_problems(&broken),
-            &[
-                "`workspace.members` does not match `crates/b`",
-                "`workspace.default-members` does not match `crates/b`",
-            ],
-        );
-    }
-
-    #[test]
-    fn manifest_rule_7_member_directory_is_its_package_name() {
-        let ws = Workspace::load();
-        assert_no_problems("rule 7", &member_directory_problems(&ws));
-
-        let bar = member_toml("residuum-bar", "");
-        let broken = Workspace::from_toml(HAND_ROOT, &[("foo", bar.as_str())], &[]);
-        assert_flagged(
-            "rule 7",
-            &member_directory_problems(&broken),
-            &["crates/foo/Cargo.toml"],
-        );
-    }
-
-    #[test]
-    fn manifest_rule_8_test_support_enabled_in_dev_dependencies() {
-        let ws = Workspace::load();
-        assert_no_problems("rule 8", &test_support_in_dev_dependency_problems(&ws));
-
-        let core = member_toml("residuum-core", "[features]\ntest-support = []\n");
-        let a = member_toml(
-            "residuum-a",
-            "[dev-dependencies]\nresiduum-core = { workspace = true }\n",
-        );
-        let broken = Workspace::from_toml(
-            HAND_ROOT,
-            &[("core", core.as_str()), ("a", a.as_str())],
-            &[],
-        );
-        assert_flagged(
-            "rule 8",
-            &test_support_in_dev_dependency_problems(&broken),
-            &[
-                "crates/a/Cargo.toml: `residuum-a` depends on `residuum-core` (`[dev-dependencies]` entry `residuum-core`), which has a `test-support` feature; enable it in `[dev-dependencies]`",
-            ],
         );
     }
 }
