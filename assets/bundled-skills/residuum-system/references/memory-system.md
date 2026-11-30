@@ -15,7 +15,7 @@ Fires after agent turns when accumulated unobserved message tokens exceed a thre
 - **Soft threshold** (`threshold_tokens`): starts a cooldown timer; fires when cooldown expires.
 - **Force threshold** (`force_threshold_tokens`): fires immediately, bypassing cooldown.
 
-Observation splits the unobserved messages into chunks that each fit the force threshold, oldest first: one observer call and one episode per chunk. Each chunk leaves `recent_messages.json` once its episode is saved, so a later chunk failing leaves that chunk and the ones after it for the next attempt.
+Observation splits the unobserved messages into chunks that each fit the force threshold, oldest first: one observer call and one episode per chunk. Each chunk leaves `recent_messages.json` once its episode is saved, so a later chunk failing leaves that chunk and the ones after it for the next attempt. When the observer's answer comes back empty or cut off mid-JSON, it halves that request and retries each half (down to one message or about 500 tokens) before the attempt counts as a failure.
 
 The thresholds compare an estimate of the unobserved messages' size, at about four characters per token. The estimate counts each message's text as the agent reads it, including its `[From: …]` sender line, its status line, its reasoning text and its tool call metadata, and it counts each image as a fixed 1,600 tokens (stored images don't record their dimensions, so the provider's width-by-height estimate isn't available).
 

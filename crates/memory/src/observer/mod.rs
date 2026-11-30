@@ -16,6 +16,7 @@ use chrono_tz::Tz;
 
 use crate::recent_messages::RecentMessage;
 use crate::types::Visibility;
+pub use parse::ObserverTruncated;
 use parse::parse_observer_response;
 use prompt::{EXTRACTION_CONTENT_PROMPT, build_extraction_prompt, observer_response_schema};
 use residuum_config::{
@@ -339,6 +340,76 @@ impl Observer {
             messages,
         })
     }
+
+    /// [`Self::extract`] over `recent_messages`, halving the request and
+    /// retrying whenever the model's answer comes back cut off (see
+    /// [`ObserverTruncated`]) — an output that ran out of room, which a
+    /// smaller request makes less likely. Halving stops at a single message
+    /// or at [`MIN_SHRINK_TOKENS`] of extraction text, whichever comes first.
+    ///
+    /// The extractions come back in message order, each over its own span,
+    /// and together cover a prefix of `recent_messages`. When a piece fails
+    /// for any other reason, or is still cut off at the minimum size, `error`
+    /// is set and the messages past that prefix are not covered. Callers
+    /// persist `extractions` before acting on the error, so work already done
+    /// isn't redone.
+    pub async fn extract_shrinking(
+        &self,
+        recent_messages: &[RecentMessage],
+        layout: &WorkspaceLayout,
+        conversation: Option<&str>,
+    ) -> ShrinkingExtraction {
+        let mut extractions = Vec::new();
+        let mut pending: std::collections::VecDeque<&[RecentMessage]> =
+            std::collections::VecDeque::from([recent_messages]);
+        while let Some(span) = pending.pop_front() {
+            match self.extract(span, layout, conversation).await {
+                Ok(extraction) => extractions.push(extraction),
+                Err(e) if e.downcast_ref::<ObserverTruncated>().is_some() => {
+                    let tokens: usize = span.iter().map(extraction_tokens).sum();
+                    if span.len() < 2 || tokens <= MIN_SHRINK_TOKENS {
+                        return ShrinkingExtraction {
+                            extractions,
+                            error: Some(e),
+                        };
+                    }
+                    let (first, second) = span.split_at(span.len() / 2);
+                    tracing::warn!(
+                        messages = span.len(),
+                        first = first.len(),
+                        second = second.len(),
+                        "observer response was cut off, retrying as two smaller requests"
+                    );
+                    pending.push_front(second);
+                    pending.push_front(first);
+                }
+                Err(e) => {
+                    return ShrinkingExtraction {
+                        extractions,
+                        error: Some(e),
+                    };
+                }
+            }
+        }
+        ShrinkingExtraction {
+            extractions,
+            error: None,
+        }
+    }
+}
+
+/// Extraction text below which [`Observer::extract_shrinking`] stops halving:
+/// a request this small that still gets a cut-off answer won't be fixed by
+/// being smaller.
+const MIN_SHRINK_TOKENS: usize = 500;
+
+/// What [`Observer::extract_shrinking`] got through.
+pub struct ShrinkingExtraction {
+    /// Extractions over consecutive spans from the start of the request, in
+    /// message order.
+    pub extractions: Vec<Extraction>,
+    /// Why the messages past `extractions` were not extracted, if any.
+    pub error: Option<anyhow::Error>,
 }
 
 /// Estimate the total token count of recent messages.
@@ -667,6 +738,131 @@ mod tests {
             observer.check_thresholds(&messages),
             ObserveAction::ForceNow,
             "above force threshold should return ForceNow"
+        );
+    }
+
+    #[test]
+    fn an_empty_or_cut_off_response_is_reported_as_truncated() {
+        for cut in ["", "  \n", r#"{"observations": [{"content": "a", "timest"#] {
+            let response = InferenceResponse::new(cut.to_string(), vec![]);
+            let Err(e) = parse_observer_response(&response, chrono_tz::UTC) else {
+                panic!("{cut:?} must not parse");
+            };
+            assert!(
+                e.downcast_ref::<ObserverTruncated>().is_some(),
+                "{cut:?} must read as truncated, got: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_response_is_not_reported_as_truncated() {
+        let response = InferenceResponse::new(r#"{"observations": nope}"#.to_string(), vec![]);
+        let Err(e) = parse_observer_response(&response, chrono_tz::UTC) else {
+            panic!("malformed JSON must not parse");
+        };
+        assert!(e.downcast_ref::<ObserverTruncated>().is_none(), "got: {e}");
+    }
+
+    /// An observer over `provider` and a layout for it, kept alive by `_dir`.
+    fn scripted_observer(
+        replies: Vec<Result<String, String>>,
+    ) -> (
+        Observer,
+        crate::testing::RecordedPrompts,
+        WorkspaceLayout,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        let provider =
+            crate::testing::ScriptedMemoryProvider::new(SAMPLE_RESPONSE).with_script(replies);
+        let prompts = provider.prompts();
+        let observer = Observer::new(Box::new(provider), ObserverConfig::default());
+        (observer, prompts, layout, dir)
+    }
+
+    #[tokio::test]
+    async fn a_truncated_response_halves_the_request_and_retries() {
+        let (observer, prompts, layout, _dir) = scripted_observer(vec![Ok(String::new())]);
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert!(shrunk.error.is_none(), "both halves answer");
+        let covered: Vec<usize> = shrunk
+            .extractions
+            .iter()
+            .map(|e| e.messages.len())
+            .collect();
+        assert_eq!(covered, vec![8, 8], "the halves cover the request in order");
+        assert_eq!(
+            prompts.lock().unwrap().len(),
+            3,
+            "the cut-off call plus one call per half"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_is_not_truncation_is_not_retried_smaller() {
+        let (observer, prompts, layout, _dir) = scripted_observer(vec![Err("boom".to_string())]);
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert!(shrunk.extractions.is_empty());
+        assert!(shrunk.error.is_some());
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn work_done_before_a_later_half_fails_is_returned() {
+        let (observer, _prompts, layout, _dir) = scripted_observer(vec![
+            Ok(String::new()),
+            Ok(SAMPLE_RESPONSE.to_string()),
+            Err("boom".to_string()),
+        ]);
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert_eq!(
+            shrunk.extractions.len(),
+            1,
+            "the first half's extraction is kept"
+        );
+        assert_eq!(
+            shrunk.extractions.first().map(|e| e.messages.len()),
+            Some(8)
+        );
+        assert!(
+            shrunk.error.is_some(),
+            "the second half's failure is reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn shrinking_stops_at_the_minimum_size_and_reports_the_truncation() {
+        let (observer, prompts, layout, _dir) = scripted_observer(
+            std::iter::repeat_with(|| Ok(String::new()))
+                .take(32)
+                .collect(),
+        );
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert!(shrunk.extractions.is_empty());
+        assert!(
+            shrunk
+                .error
+                .is_some_and(|e| e.downcast_ref::<ObserverTruncated>().is_some()),
+            "a request that stays cut off at the minimum size ends as a truncation error"
+        );
+        let calls = prompts.lock().unwrap().len();
+        assert!(
+            (2..16).contains(&calls),
+            "halving stopped before one call per message, got {calls}"
         );
     }
 

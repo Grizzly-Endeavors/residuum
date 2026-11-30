@@ -112,30 +112,32 @@ impl SessionMemory {
         let chunks = chunk_within(tail, env.observer.force_threshold_tokens());
         let chunk_count = chunks.len();
         for (index, chunk) in chunks.into_iter().enumerate() {
-            match env.observer.extract(chunk, env.layout, conversation).await {
-                Ok(extraction) => {
-                    tracing::info!(
-                        observations = extraction.observations.len(),
-                        chunk = index + 1,
-                        chunks = chunk_count,
-                        messages = chunk.len(),
-                        "session run extracted observations"
-                    );
-                    self.extracted.extend(extraction.observations);
-                    if extraction.narrative.is_some() {
-                        self.narrative = extraction.narrative;
-                    }
-                    self.covered_through += chunk.len();
+            let shrunk = env
+                .observer
+                .extract_shrinking(chunk, env.layout, conversation)
+                .await;
+            for extraction in shrunk.extractions {
+                tracing::info!(
+                    observations = extraction.observations.len(),
+                    chunk = index + 1,
+                    chunks = chunk_count,
+                    messages = extraction.messages.len(),
+                    "session run extracted observations"
+                );
+                self.covered_through += extraction.messages.len();
+                self.extracted.extend(extraction.observations);
+                if extraction.narrative.is_some() {
+                    self.narrative = extraction.narrative;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        chunk = index + 1,
-                        chunks = chunk_count,
-                        "session observation extraction failed, leaving the rest of the transcript unstaged"
-                    );
-                    return;
-                }
+            }
+            if let Some(e) = shrunk.error {
+                tracing::warn!(
+                    error = %e,
+                    chunk = index + 1,
+                    chunks = chunk_count,
+                    "session observation extraction failed, leaving the rest of the transcript unstaged"
+                );
+                return;
             }
         }
     }

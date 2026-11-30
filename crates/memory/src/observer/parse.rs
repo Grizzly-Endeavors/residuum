@@ -36,6 +36,25 @@ pub(super) struct ObserverParseResult {
     pub(super) narrative: Option<String>,
 }
 
+/// The observer's response ended before its JSON did, or was empty: the
+/// model ran out of output room, which a smaller request makes less likely.
+#[derive(Debug)]
+pub struct ObserverTruncated {
+    detail: String,
+}
+
+impl std::fmt::Display for ObserverTruncated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "observer response was cut off before its JSON was complete: {}",
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for ObserverTruncated {}
+
 /// Parse the model's JSON response into extractions and an optional narrative.
 ///
 /// Tries typed deserialization first (structured output path), then falls back
@@ -73,7 +92,13 @@ pub(super) fn parse_observer_response(
     // Fallback: Value-based parsing for legacy bare arrays and malformed objects
     tracing::debug!("observer structured output failed, falling back to value-based parsing");
     let value: serde_json::Value = serde_json::from_str(json_str).map_err(|e| {
-        anyhow::anyhow!("failed to parse observer response as JSON: {e}\nresponse: {content}")
+        if e.is_eof() {
+            anyhow::Error::new(ObserverTruncated {
+                detail: format!("{e}\nresponse: {content}"),
+            })
+        } else {
+            anyhow::anyhow!("failed to parse observer response as JSON: {e}\nresponse: {content}")
+        }
     })?;
 
     let (items, narrative) = if let Some(arr) = value.as_array() {

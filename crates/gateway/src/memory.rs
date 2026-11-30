@@ -221,48 +221,49 @@ async fn observe_in_chunks(
         stopped: None,
     };
     for (index, chunk) in chunks.into_iter().enumerate() {
-        let extraction = tokio::select! {
+        let shrunk = tokio::select! {
             biased;
             () = shutdown.cancelled() => {
                 tracing::debug!("shutting down, dropping in-flight observation before it was written");
                 pass.stopped = Some(StopReason::Shutdown);
                 return pass;
             }
-            extraction = mem.observer.extract(chunk, &mem.layout, None) => extraction,
+            shrunk = mem.observer.extract_shrinking(chunk, &mem.layout, None) => shrunk,
         };
-        let extraction = match extraction {
-            Ok(extraction) => extraction,
-            Err(e) => {
-                pass.stopped = Some(StopReason::Extract(e));
-                return pass;
-            }
-        };
-        let covered = chunk.len();
-        match mem
-            .merge_writer
-            .merge(extraction, SourceTag::main(), mem.tz)
-            .await
-        {
-            Ok(outcome) => {
-                tracing::info!(
-                    episode_id = %outcome.id,
-                    chunk = index + 1,
-                    chunks = chunk_count,
-                    messages = covered,
-                    "observer extracted episode"
-                );
-                persist_observation_outcome(mem, &outcome, covered).await;
-                pass.observed += covered;
-                if outcome.reflected {
-                    tracing::info!(episode_id = %outcome.id, "reflection triggered");
-                    pass.reflected = true;
+        // A chunk the observer had to split comes back as several
+        // extractions; each is saved, in order, before a failure is acted on.
+        for extraction in shrunk.extractions {
+            let covered = extraction.messages.len();
+            match mem
+                .merge_writer
+                .merge(extraction, SourceTag::main(), mem.tz)
+                .await
+            {
+                Ok(outcome) => {
+                    tracing::info!(
+                        episode_id = %outcome.id,
+                        chunk = index + 1,
+                        chunks = chunk_count,
+                        messages = covered,
+                        "observer extracted episode"
+                    );
+                    persist_observation_outcome(mem, &outcome, covered).await;
+                    pass.observed += covered;
+                    if outcome.reflected {
+                        tracing::info!(episode_id = %outcome.id, "reflection triggered");
+                        pass.reflected = true;
+                    }
+                    pass.reflector_notices.extend(outcome.reflector_notice);
                 }
-                pass.reflector_notices.extend(outcome.reflector_notice);
+                Err(e) => {
+                    pass.stopped = Some(StopReason::Merge(e));
+                    return pass;
+                }
             }
-            Err(e) => {
-                pass.stopped = Some(StopReason::Merge(e));
-                return pass;
-            }
+        }
+        if let Some(e) = shrunk.error {
+            pass.stopped = Some(StopReason::Extract(e));
+            return pass;
         }
     }
     pass
@@ -927,6 +928,59 @@ mod tests {
             mem.observer.automatic_failure_tracker().gate(),
             residuum_core::util::RetryGate::Skip,
             "the failed chunk starts the backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_observer_answer_is_retried_as_halves_and_both_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        tokio::fs::create_dir_all(layout.memory_dir())
+            .await
+            .unwrap();
+        let messages: Vec<_> = (0..8)
+            .map(|i| residuum_inference::Message::user(format!("{i}{}", "x".repeat(400))))
+            .collect();
+        append_recent_messages(
+            &layout.recent_messages_json(),
+            &messages,
+            Visibility::User,
+            TEST_TZ,
+            None,
+        )
+        .await
+        .unwrap();
+        let provider = residuum_memory::testing::ScriptedMemoryProvider::new(CHUNK_RESPONSE)
+            .with_script(vec![Ok(String::new())]);
+        let prompts = provider.prompts();
+        let handle = spawn_broker();
+        let observer = Observer::new(
+            Box::new(provider),
+            residuum_memory::observer::ObserverConfig::default(),
+        );
+        let mem = MemorySubsystems {
+            observer: Arc::new(observer),
+            merge_writer: merge_writer(&layout),
+            layout: layout.clone(),
+            tz: TEST_TZ,
+            publisher: handle.publisher(),
+        };
+
+        assert!(execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await);
+
+        assert_eq!(
+            prompts.lock().unwrap().len(),
+            3,
+            "the cut-off call, then one call per half"
+        );
+        let left = load_recent_messages(&layout.recent_messages_json())
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "both halves were observed and removed");
+        assert_eq!(
+            mem.observer.automatic_failure_tracker().gate(),
+            residuum_core::util::RetryGate::Proceed,
+            "a truncation the halves recovered from is not a failure"
         );
     }
 
