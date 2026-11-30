@@ -2,8 +2,7 @@
 #![recursion_limit = "256"]
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 
 pub mod conversation_router;
 pub mod fire_stops;

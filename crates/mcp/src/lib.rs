@@ -6,5 +6,4 @@ pub use registry::{McpReconcileReport, McpRegistry, McpServerState, McpStatus, S
 pub use types::{McpServerEntry, McpTransport};
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();

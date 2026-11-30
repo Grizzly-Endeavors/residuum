@@ -40,5 +40,4 @@ pub use types::{AgentActivity, AgentPatch, DeletedAgent, HubEvent, RestoreAgentR
 pub use workbench_watcher::spawn_workbench_watcher;
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();

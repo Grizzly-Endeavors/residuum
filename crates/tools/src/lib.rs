@@ -1,8 +1,7 @@
 //! Tool system for agent-invoked operations.
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 
 #[cfg(test)]
 mod a2a_client_e2e_tests;

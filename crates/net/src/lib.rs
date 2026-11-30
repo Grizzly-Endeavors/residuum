@@ -7,5 +7,4 @@ pub mod tunnel;
 pub mod workbench;
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();

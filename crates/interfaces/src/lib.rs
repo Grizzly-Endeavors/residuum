@@ -1,6 +1,5 @@
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 
 pub(crate) mod boot_retry;
 pub(crate) mod chat_state;

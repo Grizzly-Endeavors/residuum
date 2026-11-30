@@ -1,7 +1,6 @@
 mod chunk_extractor;
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 pub mod episode_store;
 mod fork_safe_directory;
 pub mod log_store;
