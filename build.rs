@@ -31,7 +31,11 @@ fn configure_web_dist(is_release: bool) {
             created.err()
         );
         println!("cargo:rustc-env=RESIDUUM_WEB_DIST={}", empty_dir.display());
-        println!("cargo:rerun-if-changed=web/dist/index.html");
+        if dist_dir.exists() {
+            println!("cargo:rerun-if-changed=web/dist");
+        } else {
+            println!("cargo:rerun-if-changed=web");
+        }
     }
 }
 
