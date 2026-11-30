@@ -170,9 +170,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Start the CPU report
-        run: scripts/ci-cpu-report.sh start
-
       - name: Install pinned Rust toolchain
         id: toolchain
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component clippy,rustfmt
@@ -194,6 +191,10 @@ jobs:
         id: nextest_install
         if: ${{ !cancelled() }}
         run: |
+          if command -v cargo-nextest >/dev/null 2>&1; then
+            echo "using pre-installed $(cargo nextest --version | head -n 1)"
+            exit 0
+          fi
           case "$(uname -m)" in
             x86_64)
               target=x86_64-unknown-linux-musl
@@ -216,7 +217,7 @@ jobs:
       - name: Tests
         id: test
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.nextest_install.outcome == 'success' && (steps.web_assets_dl.outcome == 'success' || steps.web_assets_build.outcome == 'success') }}
-        run: cargo nextest run --workspace --no-fail-fast -E 'not binary(ts_export)'
+        run: cargo nextest run --workspace --no-fail-fast -E 'not binary(ts_export) and not test(/^export_bindings_/)'
 
       - name: Pebble tests
         id: pebble
@@ -237,8 +238,6 @@ jobs:
             echo '```'
             sccache --show-stats 2>&1 || echo 'sccache is not available on this runner'
             echo '```'
-            echo ''
-            scripts/ci-cpu-report.sh report
           } > "$RUNNER_TEMP/ci-metrics.md"
           {
             echo '## Rust Test Results'

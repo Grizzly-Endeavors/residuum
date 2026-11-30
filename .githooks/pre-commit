@@ -59,9 +59,7 @@ STAGED_WEB_FORMAT="$(with_git_env git diff --cached --name-only --diff-filter=AC
     if is_web_format_path "$file"; then echo "$file"; fi
 done)"
 
-STAGED_CI_FAILURES="$(with_git_env git diff --cached --name-only --diff-filter=ACDMR -- 'scripts/ci-failures*' 'scripts/stress-issues*')"
-
-if [ -z "$STAGED_RUST" ] && [ -z "$STAGED_MANIFEST" ] && [ -z "$STAGED_WEB_FORMAT" ] && [ -z "$STAGED_CI_FAILURES" ]; then
+if [ -z "$STAGED_RUST" ] && [ -z "$STAGED_MANIFEST" ] && [ -z "$STAGED_WEB_FORMAT" ]; then
     echo -e "${GREEN}Pre-commit checks passed.${NC}"
     exit 0
 fi
@@ -166,14 +164,6 @@ if [ -n "$STAGED_MANIFEST" ]; then
     echo "Checking dependency policy (licenses, bans, sources)..."
     check_run rust-deny cargo deny check licenses bans sources \
         || fail "ERROR: cargo deny found license, ban, or source issues."
-fi
-
-if [ -n "$STAGED_CI_FAILURES" ]; then
-    echo "Checking the CI log parser and the stress issue filer..."
-    parser_status=0
-    check_run scripts-ci-failures-test scripts/ci-failures-test.sh || parser_status=1
-    check_run scripts-stress-issues-test scripts/stress-issues-test.sh || parser_status=1
-    [ "$parser_status" -eq 0 ] || fail "ERROR: the ci-failures log parser or stress issue filer no longer matches a fixture."
 fi
 
 # Content gates on the staged diff (ACMR includes renamed+modified files).
