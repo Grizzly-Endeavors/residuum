@@ -75,6 +75,18 @@ expect_titles "a job that did not fail" "" \
 expect_titles "a skipped job" "" \
     Rust skipped "$fixtures/stress.log"
 
+expect_titles "a Rust audit clippy/rustdoc failure" "Nightly stress: src/checkpoints/backend.rs: this function's return value is unnecessary" \
+    Audit failure "$fixtures/clippy.log"
+
+expect_titles "a Rust audit unparsed failure (e.g. advisory)" "Nightly stress: the Rust audit run failed without naming a failing test" \
+    Audit failure "$fixtures/warning-and-crash.log"
+
+expect_titles "a cross-clippy Linux failure" "Nightly stress: src/checkpoints/backend.rs: this function's return value is unnecessary" \
+    CrossLinux failure "$fixtures/clippy.log"
+
+expect_titles "a cancelled cross-clippy macOS job" "Nightly stress: the aarch64-macos clippy run did not finish" \
+    CrossMacOS cancelled "$fixtures/does-not-exist.log"
+
 if (( status == 0 )); then
     echo "stress-issues: every case opens the expected issues"
 fi
