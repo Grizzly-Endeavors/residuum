@@ -357,6 +357,55 @@ pub fn extraction_tokens(rm: &RecentMessage) -> usize {
     crate::tokens::estimate_tokens(&prompt::format_recent_message(rm))
 }
 
+/// Split `messages` into consecutive chunks whose extraction tokens (see
+/// [`extraction_tokens`]) stay within `budget`, so each chunk's observer
+/// request stays near the budget. A single message larger than `budget` gets
+/// a chunk of its own, since a message is never split or dropped. A
+/// remainder of at most a quarter of the budget joins the chunk before it:
+/// on its own it would cost an observer call, with the extraction prompt, for
+/// a fragment.
+#[must_use]
+pub fn chunk_within(messages: &[RecentMessage], budget: usize) -> Vec<&[RecentMessage]> {
+    let mut chunks = Vec::new();
+    let mut rest = messages;
+    while !rest.is_empty() {
+        let mut len = fitting_len(rest, budget);
+        if within(rest.get(len..).unwrap_or_default(), budget / 4) {
+            len = rest.len();
+        }
+        let (chunk, remainder) = rest.split_at(len);
+        chunks.push(chunk);
+        rest = remainder;
+    }
+    chunks
+}
+
+/// How many leading messages of `messages` fit within `budget` extraction
+/// tokens. Always at least one, so a message over the budget still makes
+/// progress.
+fn fitting_len(messages: &[RecentMessage], budget: usize) -> usize {
+    let mut tokens = 0_usize;
+    for (i, rm) in messages.iter().enumerate() {
+        tokens = tokens.saturating_add(extraction_tokens(rm));
+        if i > 0 && tokens > budget {
+            return i;
+        }
+    }
+    messages.len()
+}
+
+/// Whether `messages` together come to at most `limit` extraction tokens.
+fn within(messages: &[RecentMessage], limit: usize) -> bool {
+    let mut tokens = 0_usize;
+    for rm in messages {
+        tokens = tokens.saturating_add(extraction_tokens(rm));
+        if tokens > limit {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

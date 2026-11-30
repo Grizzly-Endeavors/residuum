@@ -16,10 +16,10 @@ use residuum_bus::Publisher;
 use residuum_bus::notice::{publish_error, publish_notice};
 use residuum_config::WorkspaceLayout;
 use residuum_memory::merge_writer::MemoryMergeWriter;
-use residuum_memory::observer::{ObserveAction, Observer};
+use residuum_memory::observer::{ObserveAction, Observer, chunk_within};
 use residuum_memory::recent_context::{RecentContext, save_recent_context};
 use residuum_memory::recent_messages::{
-    append_recent_messages, load_recent_messages, remove_observed_recent_messages,
+    RecentMessage, append_recent_messages, load_recent_messages, remove_observed_recent_messages,
 };
 use residuum_memory::types::{SourceTag, Visibility};
 
@@ -137,18 +137,23 @@ pub(crate) async fn execute_observation(
         return false;
     }
 
-    let extraction = tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {
-            tracing::debug!("shutting down, dropping in-flight observation before anything was written");
-            return false;
+    let pass = observe_in_chunks(mem, &recent, shutdown).await;
+    for notice in &pass.reflector_notices {
+        publish_reflector_notice(&mem.publisher, *notice).await;
+    }
+    match pass.stopped {
+        None => {
+            if tracker.record_success() == NoticeAction::Recovered {
+                publish_notice(
+                    &mem.publisher,
+                    "[memory] the observer has recovered".to_string(),
+                )
+                .await;
+            }
         }
-        extraction = mem.observer.extract(&recent, &mem.layout, None) => extraction,
-    };
-    let extraction = match extraction {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::warn!(error = %e, "observer failed");
+        Some(StopReason::Shutdown) => {}
+        Some(StopReason::Extract(e)) => {
+            tracing::warn!(error = %e, observed = pass.observed, "observer failed");
             if tracker.record_failure() == NoticeAction::FailureStarted {
                 publish_notice(
                     &mem.publisher,
@@ -159,35 +164,9 @@ pub(crate) async fn execute_observation(
                 )
                 .await;
             }
-            return false;
         }
-    };
-
-    match mem
-        .merge_writer
-        .merge(extraction, SourceTag::main(), mem.tz)
-        .await
-    {
-        Ok(outcome) => {
-            tracing::info!(episode_id = %outcome.id, "observer extracted episode");
-            if tracker.record_success() == NoticeAction::Recovered {
-                publish_notice(
-                    &mem.publisher,
-                    "[memory] the observer has recovered".to_string(),
-                )
-                .await;
-            }
-            persist_observation_outcome(mem, &outcome, recent.len()).await;
-            if outcome.reflected {
-                tracing::info!(episode_id = %outcome.id, "reflection triggered");
-            }
-            if let Some(notice) = outcome.reflector_notice {
-                publish_reflector_notice(&mem.publisher, notice).await;
-            }
-            true
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to merge observation");
+        Some(StopReason::Merge(e)) => {
+            tracing::warn!(error = %e, observed = pass.observed, "failed to merge observation");
             if tracker.record_failure() == NoticeAction::FailureStarted {
                 publish_notice(
                     &mem.publisher,
@@ -197,9 +176,96 @@ pub(crate) async fn execute_observation(
                 )
                 .await;
             }
-            false
         }
     }
+    pass.observed > 0
+}
+
+/// Why a chunked pass over the buffer ended before its last chunk.
+enum StopReason {
+    /// The gateway is shutting down; nothing more is written.
+    Shutdown,
+    /// The observer's model call failed or its answer couldn't be used.
+    Extract(anyhow::Error),
+    /// The extraction came back but couldn't be saved.
+    Merge(anyhow::Error),
+}
+
+/// What one pass over the buffer got through.
+struct ChunkedPass {
+    /// Messages observed and already removed from the buffer.
+    observed: usize,
+    reflected: bool,
+    reflector_notices: Vec<residuum_core::util::NoticeAction>,
+    /// `None` when every chunk was observed.
+    stopped: Option<StopReason>,
+}
+
+/// Observe `recent` (the buffer as loaded) in consecutive chunks that each
+/// fit the observer's force threshold, oldest first, the way a session run's
+/// transcript is — see [`chunk_within`]. Each chunk becomes its own episode
+/// and leaves the buffer as soon as it is saved, so progress survives a
+/// later chunk failing: that chunk and the ones after it stay in the buffer
+/// for the next attempt.
+async fn observe_in_chunks(
+    mem: &MemorySubsystems,
+    recent: &[RecentMessage],
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> ChunkedPass {
+    let chunks = chunk_within(recent, mem.observer.force_threshold_tokens());
+    let chunk_count = chunks.len();
+    let mut pass = ChunkedPass {
+        observed: 0,
+        reflected: false,
+        reflector_notices: Vec::new(),
+        stopped: None,
+    };
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let extraction = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                tracing::debug!("shutting down, dropping in-flight observation before it was written");
+                pass.stopped = Some(StopReason::Shutdown);
+                return pass;
+            }
+            extraction = mem.observer.extract(chunk, &mem.layout, None) => extraction,
+        };
+        let extraction = match extraction {
+            Ok(extraction) => extraction,
+            Err(e) => {
+                pass.stopped = Some(StopReason::Extract(e));
+                return pass;
+            }
+        };
+        let covered = chunk.len();
+        match mem
+            .merge_writer
+            .merge(extraction, SourceTag::main(), mem.tz)
+            .await
+        {
+            Ok(outcome) => {
+                tracing::info!(
+                    episode_id = %outcome.id,
+                    chunk = index + 1,
+                    chunks = chunk_count,
+                    messages = covered,
+                    "observer extracted episode"
+                );
+                persist_observation_outcome(mem, &outcome, covered).await;
+                pass.observed += covered;
+                if outcome.reflected {
+                    tracing::info!(episode_id = %outcome.id, "reflection triggered");
+                    pass.reflected = true;
+                }
+                pass.reflector_notices.extend(outcome.reflector_notice);
+            }
+            Err(e) => {
+                pass.stopped = Some(StopReason::Merge(e));
+                return pass;
+            }
+        }
+    }
+    pass
 }
 
 /// Tell the user about an automatic reflector failure/recovery, in the same
@@ -318,62 +384,53 @@ pub(crate) async fn execute_forced_observation(
         return false;
     }
 
-    let extraction = tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {
-            tracing::debug!("shutting down, dropping forced observation before anything was written");
-            return false;
-        }
-        extraction = mem.observer.extract(&recent, &mem.layout, None) => extraction,
+    let pass = observe_in_chunks(mem, &recent, shutdown).await;
+    let count = pass.observed;
+    let partial = if count == 0 {
+        String::new()
+    } else {
+        format!(
+            " Summarized {count} older message{} before it stopped; the rest are still waiting.",
+            if count == 1 { "" } else { "s" }
+        )
     };
     // A manual force always attempts regardless of the automatic tracker's
     // backoff state, but still reports its outcome to it — a working manual
     // retry should un-stick a stuck automatic backoff just as readily as a
     // later automatic success would.
-    let extraction = match extraction {
-        Ok(e) => {
-            mem.observer.automatic_failure_tracker().record_success();
-            e
-        }
-        Err(e) => {
+    match pass.stopped {
+        Some(StopReason::Shutdown) => return count > 0,
+        Some(StopReason::Extract(e)) => {
             mem.observer.automatic_failure_tracker().record_failure();
-            tracing::warn!(error = %e, "forced observe failed");
+            tracing::warn!(error = %e, observed = count, "forced observe failed");
             publish_error(
                 publisher,
-                "Couldn't summarize older messages. Try again.".to_string(),
+                format!("Couldn't summarize older messages. Try again.{partial}"),
                 Some(format!("{e:#}")),
             )
             .await;
-            return false;
+            return count > 0;
         }
-    };
-
-    let outcome = match mem
-        .merge_writer
-        .merge(extraction, SourceTag::main(), mem.tz)
-        .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!(error = %e, "forced observe failed to merge");
+        Some(StopReason::Merge(e)) => {
+            tracing::warn!(error = %e, observed = count, "forced observe failed to merge");
             publish_error(
                 publisher,
-                "Couldn't summarize older messages. Try again.".to_string(),
+                format!("Couldn't summarize older messages. Try again.{partial}"),
                 Some(format!("{e:#}")),
             )
             .await;
-            return false;
+            return count > 0;
         }
-    };
+        None => {
+            mem.observer.automatic_failure_tracker().record_success();
+        }
+    }
 
-    persist_observation_outcome(mem, &outcome, recent.len()).await;
-
-    let suffix = if outcome.reflected {
+    let suffix = if pass.reflected {
         " and condensed the memory log"
     } else {
         ""
     };
-    let count = recent.len();
     let notice = format!(
         "Summarized {count} older message{}{suffix}.",
         if count == 1 { "" } else { "s" }
@@ -767,6 +824,130 @@ mod tests {
 
         let notice = next_event("the published notice", &mut notices).await;
         assert_eq!(notice.message, "Summarized 2 older messages.");
+    }
+
+    const CHUNK_RESPONSE: &str = r#"{
+        "observations": [
+            {"content": "an observation", "timestamp": "2026-02-21T14:30", "visibility": "user"}
+        ],
+        "narrative": ""
+    }"#;
+
+    /// Three messages of roughly 75 estimated tokens each, under a 100-token
+    /// force threshold, so every message is its own chunk.
+    async fn seed_three_oversized_messages(layout: &WorkspaceLayout) {
+        tokio::fs::create_dir_all(layout.memory_dir())
+            .await
+            .unwrap();
+        let messages: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|c| residuum_inference::Message::user(c.repeat(300)))
+            .collect();
+        append_recent_messages(
+            &layout.recent_messages_json(),
+            &messages,
+            Visibility::User,
+            TEST_TZ,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn chunking_mem(
+        layout: &WorkspaceLayout,
+        provider: residuum_memory::testing::ScriptedMemoryProvider,
+        publisher: Publisher,
+    ) -> MemorySubsystems {
+        let observer = Observer::new(
+            Box::new(provider),
+            residuum_memory::observer::ObserverConfig {
+                force_threshold_tokens: 100,
+                ..residuum_memory::observer::ObserverConfig::default()
+            },
+        );
+        MemorySubsystems {
+            observer: Arc::new(observer),
+            merge_writer: merge_writer(layout),
+            layout: layout.clone(),
+            tz: TEST_TZ,
+            publisher,
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_observation_splits_an_oversized_buffer_into_threshold_sized_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        seed_three_oversized_messages(&layout).await;
+        let provider = residuum_memory::testing::ScriptedMemoryProvider::new(CHUNK_RESPONSE);
+        let prompts = provider.prompts();
+        let handle = spawn_broker();
+        let mem = chunking_mem(&layout, provider, handle.publisher());
+
+        assert!(execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await);
+
+        assert_eq!(
+            prompts.lock().unwrap().len(),
+            3,
+            "each over-threshold chunk must be its own observer call"
+        );
+        let left = load_recent_messages(&layout.recent_messages_json())
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "every chunk was observed and removed");
+    }
+
+    #[tokio::test]
+    async fn automatic_observation_keeps_unobserved_chunks_when_a_later_one_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        seed_three_oversized_messages(&layout).await;
+        let provider =
+            residuum_memory::testing::ScriptedMemoryProvider::new(CHUNK_RESPONSE).with_script(
+                vec![Ok(CHUNK_RESPONSE.to_string()), Err("boom".to_string())],
+            );
+        let handle = spawn_broker();
+        let mem = chunking_mem(&layout, provider, handle.publisher());
+
+        assert!(
+            execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+            "the first chunk was observed, so the agent still reloads"
+        );
+
+        let left = load_recent_messages(&layout.recent_messages_json())
+            .await
+            .unwrap();
+        assert_eq!(
+            left.len(),
+            2,
+            "the failed chunk and the one after it stay for the next attempt"
+        );
+        assert_eq!(
+            mem.observer.automatic_failure_tracker().gate(),
+            residuum_core::util::RetryGate::Skip,
+            "the failed chunk starts the backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_observation_chunks_the_buffer_and_counts_every_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        seed_three_oversized_messages(&layout).await;
+        let provider = residuum_memory::testing::ScriptedMemoryProvider::new(CHUNK_RESPONSE);
+        let prompts = provider.prompts();
+        let handle = spawn_broker();
+        let mut notices = subscribe_notices(&handle).await;
+        let mem = chunking_mem(&layout, provider, handle.publisher());
+
+        assert!(
+            execute_forced_observation(&mem, &tokio_util::sync::CancellationToken::new()).await
+        );
+
+        assert_eq!(prompts.lock().unwrap().len(), 3);
+        let notice = next_event("the published notice", &mut notices).await;
+        assert_eq!(notice.message, "Summarized 3 older messages.");
     }
 
     async fn seed_observation_log(layout: &WorkspaceLayout) {
