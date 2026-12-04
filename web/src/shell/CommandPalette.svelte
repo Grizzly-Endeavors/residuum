@@ -168,6 +168,7 @@
   }
 
   .palette-results {
+    position: relative;
     flex: 1 1 auto;
     min-height: 0;
     padding: var(--space-6);

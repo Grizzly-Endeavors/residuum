@@ -962,4 +962,33 @@ test.describe("the layout", () => {
     expect(thread).not.toBeNull();
     expect((list?.x ?? 0) + (list?.width ?? 0)).toBeLessThanOrEqual(thread?.x ?? 0);
   });
+
+  test("a tall thread scrolls inside its pane without growing or scrolling the document", async ({
+    page,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "Desktop split layout.");
+    await page.setViewportSize({ width: 1280, height: 450 });
+    await page.goto(`/inbox?thread=${AUDIT.threadId}`);
+    await expect(heading(page, AUDIT.subject)).toBeVisible();
+
+    const reply = conversation(page).getByRole("textbox", { name: "Reply" });
+    await expect(reply).toBeVisible();
+    await reply.focus();
+
+    const metrics = await page.evaluate(() => {
+      const pane = document.querySelector<HTMLElement>(".mail-pane");
+      return {
+        docScrollHeight: document.documentElement.scrollHeight,
+        viewportHeight: window.innerHeight,
+        scrollY: window.scrollY,
+        paneScrollHeight: pane?.scrollHeight ?? 0,
+        paneClientHeight: pane?.clientHeight ?? 0,
+      };
+    });
+
+    expect(metrics.paneScrollHeight).toBeGreaterThan(metrics.paneClientHeight);
+    expect(metrics.docScrollHeight).toBeLessThanOrEqual(metrics.viewportHeight);
+    expect(metrics.scrollY).toBe(0);
+  });
 });

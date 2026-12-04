@@ -209,6 +209,7 @@
     grid-template-columns: var(--layout-rail-width) minmax(0, 1fr) auto;
     height: 100%;
     padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+    overflow: clip;
     background: var(--color-stone-0);
   }
 

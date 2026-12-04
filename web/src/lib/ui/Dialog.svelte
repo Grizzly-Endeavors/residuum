@@ -101,6 +101,7 @@
   }
 
   .ui-dialog-body {
+    position: relative;
     flex: 1 1 auto;
     min-height: 0;
     padding: var(--space-12) var(--space-24) var(--space-20);

@@ -88,6 +88,7 @@
   }
 
   .ui-sheet-body {
+    position: relative;
     flex: 1 1 auto;
     min-height: 0;
     padding: var(--space-8) var(--space-16) var(--space-16);
