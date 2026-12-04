@@ -27,6 +27,7 @@
 
 <style>
   .checkpoint-text {
+    position: relative;
     max-height: 40vh;
     margin: 0;
     padding: var(--space-10) var(--space-12);

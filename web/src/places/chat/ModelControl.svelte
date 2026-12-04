@@ -232,6 +232,7 @@
   }
 
   .model-list {
+    position: relative;
     display: flex;
     flex-direction: column;
     max-height: 240px;

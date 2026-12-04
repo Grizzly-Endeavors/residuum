@@ -464,3 +464,28 @@ test.describe("the rail's beside-chat buttons", () => {
     await expect(rail.getByRole("button", { name: /beside chat$/ })).toHaveCount(0);
   });
 });
+
+test("a tall place scrolls inside its pane without growing the document", async ({
+  page,
+  isMobile,
+}) => {
+  test.skip(isMobile, "Desktop shell layout.");
+  await page.setViewportSize({ width: 1280, height: 450 });
+  await page.goto("/agent/scout/activity");
+  await expect(page.getByRole("region", { name: /^Finished/ })).toBeVisible();
+
+  const metrics = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".activity-scroll");
+    return {
+      docScrollHeight: document.documentElement.scrollHeight,
+      viewportHeight: window.innerHeight,
+      scrollY: window.scrollY,
+      paneScrollHeight: scroller?.scrollHeight ?? 0,
+      paneClientHeight: scroller?.clientHeight ?? 0,
+    };
+  });
+
+  expect(metrics.paneScrollHeight).toBeGreaterThan(metrics.paneClientHeight);
+  expect(metrics.docScrollHeight).toBeLessThanOrEqual(metrics.viewportHeight);
+  expect(metrics.scrollY).toBe(0);
+});

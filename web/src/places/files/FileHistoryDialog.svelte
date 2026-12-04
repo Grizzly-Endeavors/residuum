@@ -177,6 +177,7 @@
 
 <style>
   .file-history-list {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
