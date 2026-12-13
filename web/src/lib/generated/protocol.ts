@@ -83,3 +83,6 @@ export type { TeamsSetupRedirect } from "./TeamsSetupRedirect";
 export type { CleanupRequest } from "./CleanupRequest";
 export type { CleanupFailure } from "./CleanupFailure";
 export type { CleanupResult } from "./CleanupResult";
+export type { McpOAuthServerStatus } from "./McpOAuthServerStatus";
+export type { McpOAuthStatusResponse } from "./McpOAuthStatusResponse";
+export type { McpOAuthAuthorizeResponse } from "./McpOAuthAuthorizeResponse";

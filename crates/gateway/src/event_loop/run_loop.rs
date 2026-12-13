@@ -35,8 +35,13 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
         activity,
     } = inputs;
     let (core, receivers) = GatewayCore::new(agent_dir.join("config"), services.hub_dir.clone());
-    let (cfg, hub_cfg, parts, fallback_problem) =
-        load_and_initialize(&agent_dir, hub_cfg, &core.publisher, &services).await?;
+    let (cfg, hub_cfg, parts, fallback_problem) = Box::pin(load_and_initialize(
+        &agent_dir,
+        hub_cfg,
+        &core.publisher,
+        &services,
+    ))
+    .await?;
 
     let (agent_stop_tx, agent_stop_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (model_call_resources_tx, model_call_resources_rx) = tokio::sync::watch::channel(Arc::new(
@@ -81,6 +86,7 @@ pub(crate) async fn start_agent(inputs: AgentStartInputs) -> Result<StartedAgent
             Arc::clone(&parts.session_runtime),
             Arc::clone(&parts.mcp_registry),
         ),
+        mcp_registry: Arc::clone(&parts.mcp_registry),
         session_registry: Arc::clone(&parts.session_registry),
         bus: core.bus_handle.clone(),
         workspace_watch_health: spawned.workspace_watch_health.clone(),

@@ -82,12 +82,28 @@ impl SecretStore {
         let ciphertext = encrypt(&plaintext, &key)?;
 
         let enc_path = config_dir.join(ENCRYPTED_FILE);
-        std::fs::write(&enc_path, &ciphertext).map_err(|e| {
+        let tmp_path = config_dir.join(format!(
+            ".{ENCRYPTED_FILE}.{:08x}.residuum-tmp",
+            rand::random::<u32>()
+        ));
+        std::fs::write(&tmp_path, &ciphertext).map_err(|e| {
             FatalError::Config(format!(
                 "failed to write secrets file at {}: {e}",
-                enc_path.display()
+                tmp_path.display()
             ))
-        })
+        })?;
+        if let Err(error) = residuum_core::util::fs::set_file_mode_600(&tmp_path) {
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&tmp_path, &enc_path) {
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(FatalError::Config(format!(
+                "failed to move secrets file into place at {}: {error}",
+                enc_path.display()
+            )));
+        }
+        Ok(())
     }
 }
 

@@ -45,6 +45,7 @@ const MCP_KEYS = {
   env: "env",
   url: "url",
   headers: "headers",
+  oauth: "oauth",
 } as const satisfies Record<EntryField<McpServerEntry>, string>;
 
 const ROLE_PATHS: Readonly<Record<ModelRoleKey, readonly string[]>> = {

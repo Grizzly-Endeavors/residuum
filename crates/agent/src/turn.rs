@@ -2818,15 +2818,16 @@ done
             transport: residuum_mcp::McpTransport::Stdio,
             headers: std::collections::BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         };
         let mcp_registry = residuum_mcp::McpRegistry::new_shared();
-        let report = wait::guarded("the fake MCP server to connect", async {
+        let report = Box::pin(wait::guarded("the fake MCP server to connect", async {
             mcp_registry
                 .write()
                 .await
                 .reconcile_and_connect(&[entry])
                 .await
-        })
+        }))
         .await;
         assert!(
             report.failures.is_empty(),

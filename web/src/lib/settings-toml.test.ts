@@ -525,6 +525,56 @@ describe("diffMcpServers", () => {
       },
     });
   });
+
+  it("diffs only changed OAuth fields and nulls removed ones", () => {
+    const base = mcpServer({
+      name: "remote",
+      transport: "http",
+      command: "",
+      url: "https://a",
+      oauth: {
+        client_id: "client",
+        client_secret: "secret:old",
+        scopes: ["read"],
+        redirect_uri: "https://old.example.com/callback",
+        client_metadata_url: "https://client.example.com/metadata",
+      },
+    });
+    const current = {
+      ...base,
+      oauth: {
+        client_id: "client",
+        client_secret: "",
+        scopes: ["read", "write"],
+        redirect_uri: "",
+        client_metadata_url: "https://client.example.com/metadata",
+      },
+    };
+
+    expect(diffMcpServers([base], [current])).toEqual({
+      mcpServers: {
+        remote: {
+          oauth: {
+            client_secret: null,
+            scopes: ["read", "write"],
+            redirect_uri: null,
+          },
+        },
+      },
+    });
+  });
+
+  it("keeps an explicitly empty OAuth object distinct from an absent one", () => {
+    const base = mcpServer({ name: "remote", transport: "http", command: "", url: "https://a" });
+    const withEmpty = { ...base, oauth: {} };
+
+    expect(diffMcpServers([base], [withEmpty])).toEqual({
+      mcpServers: { remote: { oauth: {} } },
+    });
+    expect(diffMcpServers([withEmpty], [base])).toEqual({
+      mcpServers: { remote: { oauth: null } },
+    });
+  });
 });
 
 describe("parseMcpJson HTTP server display", () => {
@@ -558,6 +608,55 @@ describe("parseMcpJson HTTP server display", () => {
     const [srv] = parseMcpJson(raw);
     expect(srv?.transport).toBe("stdio");
     expect(srv?.command).toBe("mcp-fs");
+  });
+
+  it("round-trips every OAuth field through parse and serialization", () => {
+    const oauth = {
+      client_id: "client",
+      client_secret: "${agent-key:mcp-remote}",
+      scopes: ["read", "write"],
+      redirect_uri: "https://hub.example.com/oauth/callback",
+      client_metadata_url: "https://client.example.com/metadata",
+    };
+    const raw = JSON.stringify({
+      mcpServers: {
+        remote: { type: "http", url: "https://mcp.example.com/v1", oauth },
+      },
+    });
+    const [srv] = parseMcpJson(raw);
+
+    expect(srv?.oauth).toEqual(oauth);
+    expect(diffMcpServers([], srv === undefined ? [] : [srv])).toEqual({
+      mcpServers: {
+        remote: { type: "http", url: "https://mcp.example.com/v1", oauth },
+      },
+    });
+  });
+
+  it("drops empty OAuth options but preserves an explicitly empty object", () => {
+    const raw = JSON.stringify({
+      mcpServers: {
+        remote: {
+          type: "http",
+          url: "https://mcp.example.com/v1",
+          oauth: {
+            client_id: "",
+            client_secret: " ",
+            scopes: ["", " "],
+            redirect_uri: "",
+            client_metadata_url: "",
+          },
+        },
+      },
+    });
+    const [srv] = parseMcpJson(raw);
+
+    expect(srv?.oauth).toEqual({});
+    expect(diffMcpServers([], srv === undefined ? [] : [srv])).toEqual({
+      mcpServers: {
+        remote: { type: "http", url: "https://mcp.example.com/v1", oauth: {} },
+      },
+    });
   });
 });
 

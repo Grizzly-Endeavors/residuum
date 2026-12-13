@@ -77,7 +77,7 @@ A key not named in `keys` is not in the child's environment. An unknown name fai
 }
 ```
 
-An unknown key fails that server's connection with an error naming the key. MCP references resolve only against the agent key store, never the system secret store: the agent can edit `mcp.json` when `agent.modify_mcp` is on, and a system-secret reference there would let it route a provider key into a server of its choosing.
+An unknown key fails that server's connection with an error naming the key. `${agent-key:<name>}` references resolve only against the agent key store, never the system secret store. Separately, a whole value written as `secret:<name>` resolves against the hub secret store (see [MCP](mcp.md#secretname-references)). Because the agent can edit `mcp.json` when `agent.modify_mcp` is on, that explicit hub-secret syntax can route a provider key into a server of the agent's choosing; OAuth access and refresh tokens are kept in the separate `hub/mcp-oauth/` store and are not available through either reference syntax.
 
 ## Redaction
 

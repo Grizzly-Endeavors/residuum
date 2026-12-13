@@ -24,6 +24,9 @@ use residuum_hub::types::{
     AgentActivity, AgentListResponse, AgentPatch, DeletedAgent, DeletedAgentListResponse,
     HubClientMessage, HubEvent, HubSocketFrame, NoticeLevel, RestoreAgentRequest,
 };
+use residuum_hub::web::mcp_oauth::{
+    McpOAuthAuthorizeResponse, McpOAuthServerStatus, McpOAuthStatusResponse,
+};
 use residuum_inference::{ImageData, MessageAttachment};
 use residuum_interfaces::teams::setup_types::{
     AtkStatus, CleanupFailure, CleanupRequest, CleanupResult, CreatedResources, LogLine, LogStream,
@@ -207,6 +210,10 @@ fn export_protocol_types() {
     CleanupRequest::export_all(&cfg).unwrap();
     CleanupFailure::export_all(&cfg).unwrap();
     CleanupResult::export_all(&cfg).unwrap();
+
+    McpOAuthServerStatus::export_all(&cfg).unwrap();
+    McpOAuthStatusResponse::export_all(&cfg).unwrap();
+    McpOAuthAuthorizeResponse::export_all(&cfg).unwrap();
 
     assert!(
         std::path::Path::new(&out_dir)

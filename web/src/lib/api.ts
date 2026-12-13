@@ -73,6 +73,8 @@ import type {
 import type { PushDeviceList } from "./generated/PushDeviceList";
 import type { PushDeviceResponse } from "./generated/PushDeviceResponse";
 import type { PushKeyResponse } from "./generated/PushKeyResponse";
+import type { McpOAuthAuthorizeResponse } from "./generated/McpOAuthAuthorizeResponse";
+import type { McpOAuthStatusResponse } from "./generated/McpOAuthStatusResponse";
 import { cachedFetch, invalidate } from "./cache";
 import { agentBase, agentPath, hubPath, requireAgent, teamPath } from "./paths";
 import { isDeviceRequiredBody, redirectToPairing } from "./pairing";
@@ -486,6 +488,32 @@ export async function patchMcp(
   diff: Record<string, unknown>,
 ): Promise<ValidateResponse> {
   return patchValidated(agentPath(agent, "/mcp/patch"), diff, cacheKeyMcpRaw(agent));
+}
+
+export async function fetchMcpOAuthStatus(agent: string): Promise<McpOAuthStatusResponse> {
+  return apiFetch<McpOAuthStatusResponse>(agentPath(agent, "/mcp/oauth/status"));
+}
+
+export async function startMcpOAuthSignIn(
+  agent: string,
+  server: string,
+): Promise<McpOAuthAuthorizeResponse> {
+  return apiFetch<McpOAuthAuthorizeResponse>(
+    agentPath(agent, `/mcp/oauth/${encodeURIComponent(server)}/authorize`),
+    { method: "POST" },
+  );
+}
+
+export async function cancelMcpOAuthSignIn(agent: string, server: string): Promise<void> {
+  await apiFetchText(agentPath(agent, `/mcp/oauth/${encodeURIComponent(server)}/cancel`), {
+    method: "POST",
+  });
+}
+
+export async function disconnectMcpOAuth(agent: string, server: string): Promise<void> {
+  await apiFetchText(agentPath(agent, `/mcp/oauth/${encodeURIComponent(server)}/disconnect`), {
+    method: "POST",
+  });
 }
 
 export async function fetchSecretNames(): Promise<string[]> {

@@ -166,6 +166,11 @@ impl HubPaths {
     }
 
     #[must_use]
+    pub fn mcp_oauth_dir(&self) -> PathBuf {
+        self.root.join("mcp-oauth")
+    }
+
+    #[must_use]
     pub fn a2a_keys_toml(&self) -> PathBuf {
         self.root.join("a2a-keys.toml")
     }

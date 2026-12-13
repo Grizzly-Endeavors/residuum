@@ -1,7 +1,16 @@
 <script lang="ts">
-  import { tick } from "svelte";
-  import { SvelteSet } from "svelte/reactivity";
+  import { onMount, tick } from "svelte";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
+  import {
+    cancelMcpOAuthSignIn,
+    disconnectMcpOAuth,
+    fetchMcpOAuthStatus,
+    startMcpOAuthSignIn,
+  } from "../../lib/api";
+  import { userErrorMessage } from "../../lib/errors";
   import { notifyStagedRemoval } from "../../lib/form-undo";
+  import type { McpOAuthServerStatus } from "../../lib/generated/McpOAuthServerStatus";
+  import { mcpOAuthHandoffProblem, takeMcpOAuthHandoff } from "../../lib/mcp-oauth-handoff";
   import { serverNameProblem } from "../../lib/mcp-form";
   import type { McpServerEntry } from "../../lib/types";
   import {
@@ -14,7 +23,7 @@
     type Choice,
   } from "../../lib/ui";
   import McpCatalog from "./McpCatalog.svelte";
-  import McpServerFields from "./McpServerFields.svelte";
+  import McpServerFields, { oauthAuthorizationConflict } from "./McpServerFields.svelte";
   import { fieldError, type AgentSectionProps } from "./sections";
   import SettingsGroup from "./SettingsGroup.svelte";
   import SettingsSection from "./SettingsSection.svelte";
@@ -32,6 +41,12 @@
   };
 
   const open = new SvelteSet<string>();
+  const oauthBusy = new SvelteSet<string>();
+  const oauthTabs = new SvelteMap<string, Window>();
+  let oauthStatus = $state<Record<string, McpOAuthServerStatus>>({});
+  let oauthProblem = $state("");
+  let oauthNotice = $state("");
+  const oauthDirty = $derived(scope.mcpFile.dirty);
 
   const blankServer = (): McpServerEntry => ({
     name: "",
@@ -53,8 +68,12 @@
   const nameProblem = $derived(tried ? serverNameProblem(draft.name, scope.mcpServers) : null);
   const missing = $derived.by(() => {
     if (!tried) return {};
-    if (draftHttp) return (draft.url ?? "").trim() === "" ? { url: "Enter its address." } : {};
-    return draft.command.trim() === "" ? { command: "Enter the command that starts it." } : {};
+    if (!draftHttp) {
+      return draft.command.trim() === "" ? { command: "Enter the command that starts it." } : {};
+    }
+    if ((draft.url ?? "").trim() === "") return { url: "Enter its address." };
+    const conflict = oauthAuthorizationConflict(draft);
+    return conflict === undefined ? {} : { oauth: conflict };
   });
 
   const hasProblems = (name: string): boolean =>
@@ -94,6 +113,136 @@
     addButton?.focus();
   }
 
+  function hasStaticAuthorization(server: McpServerEntry): boolean {
+    return Object.keys(server.headers ?? {}).some((name) => name.toLowerCase() === "authorization");
+  }
+
+  function oauthFor(server: McpServerEntry): McpOAuthServerStatus | undefined {
+    return oauthStatus[server.name];
+  }
+
+  function showOAuth(server: McpServerEntry): boolean {
+    if (server.transport !== "http") return false;
+    if (server.oauth !== undefined) return true;
+    const status = oauthFor(server);
+    if (status === undefined) return false;
+    return (
+      status.runtime === "needs_authorization" ||
+      status.runtime === "stopped" ||
+      status.authorized ||
+      status.pending
+    );
+  }
+
+  function oauthLabel(server: McpServerEntry): string {
+    const status = oauthFor(server);
+    if (status?.pending) return "Signing in…";
+    if (status?.runtime === "needs_authorization") return "Sign in required";
+    if (status?.runtime === "failed") return "Connection failed";
+    if (status?.runtime === "running" && status.authorized) return "Signed in · Connected";
+    if (status?.runtime === "running") return "Connected";
+    if (status?.authorized) return "Signed in";
+    return "OAuth";
+  }
+
+  async function refreshOAuth(): Promise<void> {
+    if (
+      !scope.mcpServers.some(
+        (server) => server.transport === "http" && !hasStaticAuthorization(server),
+      )
+    ) {
+      oauthStatus = {};
+      return;
+    }
+    try {
+      const response = await fetchMcpOAuthStatus(scope.agent);
+      oauthStatus = Object.fromEntries(response.servers.map((server) => [server.name, server]));
+      oauthProblem = "";
+    } catch (error) {
+      oauthProblem = userErrorMessage(error, { action: "Couldn't read MCP sign-in status." });
+    }
+  }
+
+  async function signIn(server: McpServerEntry): Promise<void> {
+    if (oauthDirty) {
+      oauthProblem = "Save or discard your Tool Servers changes before signing in.";
+      return;
+    }
+    const tab = window.open("about:blank", "_blank");
+    if (tab === null) {
+      oauthProblem =
+        "Your browser blocked the sign-in tab. Allow pop-ups for this page, then try again.";
+      return;
+    }
+    oauthBusy.add(server.name);
+    oauthProblem = "";
+    oauthNotice = "";
+    oauthTabs.set(server.name, tab);
+    try {
+      const { url } = await startMcpOAuthSignIn(scope.agent, server.name);
+      tab.opener = null;
+      tab.location.replace(url);
+      await refreshOAuth();
+    } catch (error) {
+      tab.close();
+      oauthTabs.delete(server.name);
+      oauthProblem = userErrorMessage(error, {
+        action: `Couldn't start signing in to ${server.name}.`,
+      });
+    } finally {
+      oauthBusy.delete(server.name);
+    }
+  }
+
+  async function cancelSignIn(server: McpServerEntry): Promise<void> {
+    oauthBusy.add(server.name);
+    oauthProblem = "";
+    try {
+      await cancelMcpOAuthSignIn(scope.agent, server.name);
+      oauthTabs.get(server.name)?.close();
+      oauthTabs.delete(server.name);
+      await refreshOAuth();
+    } catch (error) {
+      oauthProblem = userErrorMessage(error, { action: "Couldn't cancel the sign-in." });
+    } finally {
+      oauthBusy.delete(server.name);
+    }
+  }
+
+  async function signOut(server: McpServerEntry): Promise<void> {
+    oauthBusy.add(server.name);
+    oauthProblem = "";
+    oauthNotice = "";
+    try {
+      await disconnectMcpOAuth(scope.agent, server.name);
+      await refreshOAuth();
+      oauthNotice = `Signed out of ${server.name}. Its local OAuth credentials were removed.`;
+    } catch (error) {
+      oauthProblem = userErrorMessage(error, { action: `Couldn't sign out of ${server.name}.` });
+    } finally {
+      oauthBusy.delete(server.name);
+    }
+  }
+
+  onMount(() => {
+    const handoff = takeMcpOAuthHandoff();
+    const problem = mcpOAuthHandoffProblem(handoff);
+    if (problem !== null) oauthProblem = problem;
+    if (handoff === "connected") oauthNotice = "Signed in and connected to the MCP server.";
+    if (handoff === "authorized")
+      oauthNotice = "Signed in. The server will connect when its agent starts.";
+    void refreshOAuth();
+    const onFocus = (): void => void refreshOAuth();
+    window.addEventListener("focus", onFocus);
+    const timer = window.setInterval(() => {
+      if (Object.values(oauthStatus).some((status) => status.pending)) void refreshOAuth();
+    }, 2000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(timer);
+    };
+  });
+
   function addDraft(): void {
     tried = true;
     if (nameProblem !== null || Object.keys(missing).length > 0) return;
@@ -106,6 +255,7 @@
             transport: "http",
             url: (draft.url ?? "").trim(),
             headers: draft.headers,
+            oauth: draft.oauth,
           }
         : {
             ...blankServer(),
@@ -126,6 +276,8 @@
   lede={`Programs that give ${scope.agent} more tools to use. Changes apply when you save them.`}
 >
   <SettingsGroup title="Servers">
+    {#if oauthProblem}<p class="oauth-message error" role="alert">{oauthProblem}</p>{/if}
+    {#if oauthNotice}<p class="oauth-message" role="status">{oauthNotice}</p>{/if}
     {#if scope.mcpServers.length === 0}
       <EmptyState>No tool servers yet. Add one, or pick one from the catalog.</EmptyState>
     {:else}
@@ -158,6 +310,56 @@
               />
             </div>
             {#if problem}<p class="server-problem">{problem}</p>{/if}
+            {#if showOAuth(server)}
+              {@const status = oauthFor(server)}
+              <div class="oauth-row">
+                <Badge>{oauthLabel(server)}</Badge>
+                <div class="oauth-actions">
+                  {#if status?.pending}
+                    <Button
+                      size="sm"
+                      variant="quiet"
+                      loading={oauthBusy.has(server.name)}
+                      onclick={() => void cancelSignIn(server)}
+                    >
+                      Cancel sign-in
+                    </Button>
+                  {:else}
+                    <Button
+                      size="sm"
+                      icon="external-link"
+                      disabled={oauthDirty || status?.callback_url === ""}
+                      loading={oauthBusy.has(server.name)}
+                      onclick={() => void signIn(server)}
+                    >
+                      {status?.authorized ? "Reauthorize" : "Sign in"}
+                    </Button>
+                    {#if status?.authorized}
+                      <Button
+                        size="sm"
+                        variant="quiet"
+                        disabled={oauthDirty}
+                        loading={oauthBusy.has(server.name)}
+                        onclick={() => void signOut(server)}
+                      >
+                        Sign out
+                      </Button>
+                    {/if}
+                  {/if}
+                </div>
+              </div>
+              {#if oauthDirty}<p class="oauth-hint">
+                  Save or discard your changes before managing sign-in.
+                </p>{/if}
+              {#if expanded && status?.callback_url}
+                <p class="oauth-hint">
+                  OAuth callback: <code>{status.callback_url}</code>
+                </p>
+              {/if}
+            {/if}
+            {#if oauthFor(server)?.error}<p class="server-problem">
+                {oauthFor(server)?.error}
+              </p>{/if}
             {#if expanded}
               <div class="fields">
                 <McpServerFields
@@ -267,6 +469,38 @@
     margin-top: var(--space-4);
     color: var(--color-err-text);
     font-size: var(--font-size-sm);
+  }
+
+  .oauth-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-8);
+    margin-top: var(--space-8);
+  }
+
+  .oauth-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+
+  .oauth-hint {
+    margin-top: var(--space-4);
+    color: var(--color-text-3);
+    font-size: var(--font-size-xs);
+    overflow-wrap: anywhere;
+  }
+
+  .oauth-message {
+    margin-bottom: var(--space-8);
+    color: var(--color-text-2);
+    font-size: var(--font-size-sm);
+
+    &.error {
+      color: var(--color-err-text);
+    }
   }
 
   .fields {

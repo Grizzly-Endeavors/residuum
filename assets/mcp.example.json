@@ -15,6 +15,16 @@
         "X-Custom": "${CUSTOM_HEADER:-default-value}"
       }
     },
+    "oauth-remote": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "oauth": {
+        "client_id": "optional-preregistered-client",
+        "client_secret": "secret:mcp_example_client_secret",
+        "scopes": ["mcp:read"],
+        "redirect_uri": "https://residuum.example/api/agents/main/mcp/oauth/callback"
+      }
+    },
     "claude-desktop-style": {
       "type": "streamable-http",
       "url": "https://mcp.example.com/v1",

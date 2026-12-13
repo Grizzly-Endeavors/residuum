@@ -28,6 +28,7 @@ fn echo_server_entry() -> McpServerEntry {
         transport: McpTransport::default(),
         headers: BTreeMap::new(),
         timeout_secs: None,
+        oauth: None,
     }
 }
 
@@ -111,6 +112,7 @@ async fn connect_nonexistent_server_fails_gracefully() {
         transport: McpTransport::default(),
         headers: BTreeMap::new(),
         timeout_secs: None,
+        oauth: None,
     };
 
     let mut registry = McpRegistry::new();
@@ -157,6 +159,7 @@ async fn reconcile_and_connect_mixed_success_and_failure() {
         transport: McpTransport::default(),
         headers: BTreeMap::new(),
         timeout_secs: None,
+        oauth: None,
     };
     let also_missing = McpServerEntry {
         name: "also-bad".to_string(),
@@ -166,6 +169,7 @@ async fn reconcile_and_connect_mixed_success_and_failure() {
         transport: McpTransport::default(),
         headers: BTreeMap::new(),
         timeout_secs: None,
+        oauth: None,
     };
 
     let mut registry = McpRegistry::new();

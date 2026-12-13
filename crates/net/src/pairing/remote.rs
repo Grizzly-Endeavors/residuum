@@ -14,6 +14,13 @@ pub struct RemoteContext {
     pub(crate) origin: Option<String>,
 }
 
+impl RemoteContext {
+    #[must_use]
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+}
+
 #[must_use]
 pub fn remote_context(extensions: &Extensions) -> Option<RemoteContext> {
     extensions

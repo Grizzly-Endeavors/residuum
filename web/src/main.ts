@@ -6,6 +6,7 @@ import App from "./App.svelte";
 import { startServiceWorker } from "./lib/app-update.svelte";
 import { captureCloudHandoff } from "./lib/cloud-handoff";
 import { startConfigSync } from "./lib/config-sync";
+import { captureMcpOAuthHandoff } from "./lib/mcp-oauth-handoff";
 import { PAIRING_PATH } from "./lib/pairing";
 import { startInstallOffer } from "./shell/install-offer";
 import { startPushClient } from "./shell/push-client.svelte";
@@ -25,6 +26,7 @@ if (__UI_GALLERY__ && window.location.pathname === UI_GALLERY_PATH) {
   );
 } else {
   captureCloudHandoff(window.location.search);
+  captureMcpOAuthHandoff(window.location.search);
   startConfigSync();
   startInstallOffer();
   startServiceWorker();

@@ -183,6 +183,7 @@ describe("every field of every form is in the key-path map", () => {
       env: { A: "1" },
       url: "http://a",
       headers: { H: "1" },
+      oauth: { client_id: "a" },
     };
     const changes: Record<string, unknown> = {
       transport: "http",
@@ -191,6 +192,7 @@ describe("every field of every form is in the key-path map", () => {
       env: { A: "2" },
       url: "http://b",
       headers: { H: "2" },
+      oauth: { client_id: "b" },
     };
     const fields = Object.keys(server).filter((f) => f !== "name");
     expect(fields.sort()).toEqual(Object.keys(changes).sort());
@@ -235,6 +237,11 @@ describe("placing a key path on a field", () => {
       kind: "mcp",
       name: "fs",
       field: "transport",
+    });
+    expect(locateField("agent", "mcp", "mcpServers.fs.oauth.client_id")).toEqual({
+      kind: "mcp",
+      name: "fs",
+      field: "oauth",
     });
     expect(locateField("agent", "providers", "providers.acme.api_key")).toEqual({
       kind: "provider",
@@ -306,6 +313,16 @@ describe("placing a key path on a field", () => {
 });
 
 describe("placing a diagnostic", () => {
+  it("maps a nested OAuth key to the server's OAuth field", () => {
+    const placed = placeDiagnostic("agent", "mcp", {
+      severity: "error",
+      message: "invalid client",
+      location: { kind: "path", path: "mcpServers.fs.oauth.client_id" },
+    });
+
+    expect(placed.field).toEqual({ kind: "mcp", name: "fs", field: "oauth" });
+  });
+
   it("gives a key path its field and section", () => {
     const placed = placeDiagnostic("agent", "providers", {
       severity: "error",

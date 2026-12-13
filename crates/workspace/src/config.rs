@@ -6,7 +6,7 @@ use serde::Deserialize;
 use anyhow::Context;
 
 use residuum_config::{ExternalChannelConfig, ExternalChannelKind};
-use residuum_mcp::types::{McpServerEntry, McpTransport};
+use residuum_mcp::types::{McpOAuthConfig, McpServerEntry, McpTransport};
 
 #[derive(Deserialize)]
 struct McpConfigFile {
@@ -29,6 +29,8 @@ struct McpServerRaw {
     headers: BTreeMap<String, String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    oauth: Option<McpOAuthConfig>,
 }
 
 fn resolve_mcp_server(name: &str, raw: McpServerRaw) -> Result<McpServerEntry, String> {
@@ -47,6 +49,43 @@ fn resolve_mcp_server(name: &str, raw: McpServerRaw) -> Result<McpServerEntry, S
             ));
         }
     };
+
+    if transport == McpTransport::Stdio && raw.oauth.is_some() {
+        return Err(format!(
+            "server '{name}': OAuth is supported only for HTTP servers, server will not load"
+        ));
+    }
+    if raw.oauth.is_some()
+        && raw
+            .headers
+            .keys()
+            .any(|header| header.eq_ignore_ascii_case("authorization"))
+    {
+        return Err(format!(
+            "server '{name}': OAuth and a static Authorization header cannot be used together, server will not load"
+        ));
+    }
+    if raw.oauth.as_ref().is_some_and(|oauth| {
+        oauth
+            .client_id
+            .as_deref()
+            .is_some_and(|client_id| client_id.trim().is_empty())
+    }) {
+        return Err(format!(
+            "server '{name}': oauth.client_id cannot be blank, server will not load"
+        ));
+    }
+    if raw.oauth.as_ref().is_some_and(|oauth| {
+        oauth.client_secret.is_some()
+            && oauth
+                .client_id
+                .as_deref()
+                .is_none_or(|client_id| client_id.trim().is_empty())
+    }) {
+        return Err(format!(
+            "server '{name}': oauth.client_secret requires oauth.client_id, server will not load"
+        ));
+    }
 
     let command = match transport {
         McpTransport::Http => {
@@ -79,6 +118,7 @@ fn resolve_mcp_server(name: &str, raw: McpServerRaw) -> Result<McpServerEntry, S
         transport,
         headers: raw.headers,
         timeout_secs: raw.timeout_secs,
+        oauth: raw.oauth,
     })
 }
 
@@ -603,20 +643,105 @@ mod tests {
     }
 
     #[test]
+    fn load_mcp_servers_with_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "mcpServers": {
+                    "remote": {
+                        "type": "http",
+                        "url": "https://api.example.com/mcp",
+                        "oauth": {
+                            "client_id": "residuum-test",
+                            "client_secret": "secret:mcp_remote",
+                            "scopes": ["read", "write"],
+                            "redirect_uri": "https://residuum.example/api/agents/main/mcp/oauth/callback",
+                            "client_metadata_url": "https://residuum.example/client.json"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let servers = load_mcp_servers(&path).unwrap();
+        let oauth = servers[0].oauth.as_ref().unwrap();
+        assert_eq!(oauth.client_id.as_deref(), Some("residuum-test"));
+        assert_eq!(oauth.client_secret.as_deref(), Some("secret:mcp_remote"));
+        assert_eq!(oauth.scopes, ["read", "write"]);
+        assert!(oauth.redirect_uri.is_some());
+        assert!(oauth.client_metadata_url.is_some());
+    }
+
+    #[test]
+    fn mcp_oauth_diagnostics_cover_invalid_combinations() {
+        let diagnostics = diagnose_mcp_json(
+            r#"{
+                "mcpServers": {
+                    "stdio-oauth": { "command": "server", "oauth": {} },
+                    "two-auth": {
+                        "type": "http",
+                        "url": "https://example.com/mcp",
+                        "headers": { "authorization": "Bearer token" },
+                        "oauth": {}
+                    },
+                    "secret-without-id": {
+                        "type": "http",
+                        "url": "https://example.com/mcp",
+                        "oauth": { "client_secret": "secret:client" }
+                    },
+                    "blank-id": {
+                        "type": "http",
+                        "url": "https://example.com/mcp",
+                        "oauth": { "client_id": "   ", "client_secret": "secret:client" }
+                    }
+                }
+            }"#,
+        );
+        let messages: Vec<String> = diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        assert_eq!(messages.len(), 4);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("only for HTTP"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("cannot be used together"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("requires oauth.client_id"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("cannot be blank"))
+        );
+    }
+
+    #[test]
     fn load_mcp_servers_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.json");
         std::fs::write(&path, r#"{ "mcpServers": {} }"#).unwrap();
 
         let servers = load_mcp_servers(&path).unwrap();
-        assert!(servers.is_empty());
+        assert_eq!(servers.len(), 0);
     }
 
     #[test]
     fn load_mcp_servers_missing_file() {
         let path = Path::new("/tmp/nonexistent/mcp.json");
         let servers = load_mcp_servers(path).unwrap();
-        assert!(servers.is_empty());
+        assert_eq!(servers.len(), 0);
     }
 
     #[test]

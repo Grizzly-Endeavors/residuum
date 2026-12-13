@@ -38,6 +38,7 @@ fn always_blocked_paths(config_dir: &Path, hub_dir: &Path) -> HashSet<PathBuf> {
         hub.push_devices_json(),
         hub.remote_access_json(),
         hub.remote_access_dir(),
+        hub.mcp_oauth_dir(),
     ];
     let templates = ["config.example.toml", "providers.example.toml"]
         .into_iter()
@@ -358,6 +359,27 @@ mod tests {
     }
 
     #[test]
+    fn writes_under_the_mcp_oauth_directory_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_dir = dir.path().join("hub");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let policy = PathPolicy::with_blocked_paths(always_blocked_paths(
+            &dir.path().join("config"),
+            &hub_dir,
+        ));
+        assert!(
+            policy
+                .check_write(&hub_dir.join("mcp-oauth/secrets.key"))
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_write(&hub_dir.join("mcp-oauth-notes.md"))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn blocked_write_paths_cover_every_hub_credential_store() {
         let hub_dir = Path::new("/hub");
         let blocked = always_blocked_paths(Path::new("/cfg"), hub_dir);
@@ -373,6 +395,7 @@ mod tests {
             "push-devices.json",
             "remote-access.json",
             "remote-access",
+            "mcp-oauth",
         ] {
             assert!(
                 blocked.contains(&hub_dir.join(name)),
