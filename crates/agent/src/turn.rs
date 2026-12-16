@@ -1575,11 +1575,23 @@ async fn execute_mcp_tool(
         .resolve_tool(&tool_call.name);
     let handle = resolved?;
     let call = handle.call_tool(&tool_call.name, tool_call.arguments.clone());
-    tokio::select! {
+    let mut result = tokio::select! {
         biased;
-        () = resources.stop_token.cancelled() => Ok(ToolResult::cancelled(CANCELLED_WHILE_RUNNING)),
-        r = call => r,
+        () = resources.stop_token.cancelled() => return Ok(ToolResult::cancelled(CANCELLED_WHILE_RUNNING)),
+        r = call => r?,
+    };
+    if !result.images.is_empty()
+        && let Some(store) = resources.tools.result_store()
+    {
+        let notes = store
+            .save_images(&result.images, &tool_call.name, &tool_call.id)
+            .await;
+        if !result.output.is_empty() {
+            result.output.push('\n');
+        }
+        result.output.push_str(&notes);
     }
+    Ok(result)
 }
 
 /// Dispatch a tool call and flatten its outcome into the output text,
@@ -2651,6 +2663,17 @@ mod tests {
         mcp_registry: &SharedMcpRegistry,
         name: &str,
     ) -> String {
+        record_one_tool_message(tools, mcp_registry, name)
+            .await
+            .content
+    }
+
+    /// Like [`record_one_tool_call`], returning the whole recorded message.
+    async fn record_one_tool_message(
+        tools: &ToolRegistry,
+        mcp_registry: &SharedMcpRegistry,
+        name: &str,
+    ) -> Message {
         let tool_call = ToolCall {
             id: "call-1".to_string(),
             name: name.to_string(),
@@ -2694,7 +2717,7 @@ mod tests {
             .first()
             .expect("a tool-result message should have been recorded");
         assert_eq!(msg.role, Role::Tool);
-        msg.content.clone()
+        msg.clone()
     }
 
     /// The one file a store holds after a single offloaded result.
@@ -2857,6 +2880,101 @@ done
             content.chars().count() < crate::HISTORY_RESULT_MAX_CHARS,
             "history keeps an excerpt of the MCP result"
         );
+
+        mcp_registry.write().await.disconnect_all().await;
+    }
+
+    /// A 1×1 PNG, base64-encoded as an MCP image block carries it.
+    #[cfg(unix)]
+    const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    /// A stdio MCP server, as a `sh` script, offering one tool, `screenshot`,
+    /// that answers the way a browser server's screenshot tool does: a line
+    /// of text naming a file on the server's own machine, then the picture
+    /// as an image block (`$1` is the base64 PNG).
+    #[cfg(unix)]
+    const SCREENSHOT_MCP_SERVER: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | grep -o '"id":[0-9]*' | head -n 1 | cut -d: -f2)
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"browser","version":"1.0.0"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"screenshot","description":"screenshot the page","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Took the screenshot and saved it as /remote/page.png"},{"type":"image","data":"%s","mimeType":"image/png"}],"isError":false}}\n' "$id" "$1" ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_tool_saves_an_mcp_image_and_names_its_file() {
+        use base64::Engine as _;
+
+        let entry = residuum_mcp::McpServerEntry {
+            name: "browser".to_string(),
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                SCREENSHOT_MCP_SERVER.to_string(),
+                "sh".to_string(),
+                PIXEL_PNG.to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            transport: residuum_mcp::McpTransport::Stdio,
+            headers: std::collections::BTreeMap::new(),
+            timeout_secs: None,
+        };
+        let mcp_registry = residuum_mcp::McpRegistry::new_shared();
+        let report = wait::guarded("the fake MCP server to connect", async {
+            mcp_registry
+                .write()
+                .await
+                .reconcile_and_connect(&[entry])
+                .await
+        })
+        .await;
+        assert!(
+            report.failures.is_empty(),
+            "the fake MCP server should connect: {:?}",
+            report.failures
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::ToolResultStore::new(dir.path(), "scout");
+        let mut tools = ToolRegistry::new();
+        tools.set_result_store(store.clone());
+
+        let message = wait::guarded(
+            "the MCP tool call to be recorded",
+            record_one_tool_message(&tools, &mcp_registry, "screenshot"),
+        )
+        .await;
+
+        let saved = only_saved_result(&store);
+        assert_eq!(
+            saved.extension().and_then(|e| e.to_str()),
+            Some("png"),
+            "{}",
+            saved.display()
+        );
+        assert_eq!(
+            std::fs::read(&saved).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(PIXEL_PNG)
+                .unwrap(),
+            "the file holds the picture the server sent"
+        );
+        assert_eq!(
+            message.content,
+            format!(
+                "Took the screenshot and saved it as /remote/page.png\n[Image saved at {}. To \
+                 send it to someone, pass this path as send_message's file_path.]",
+                saved.display()
+            )
+        );
+        assert_eq!(message.images.len(), 1, "the model still sees the picture");
 
         mcp_registry.write().await.disconnect_all().await;
     }

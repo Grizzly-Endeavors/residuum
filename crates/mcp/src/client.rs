@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::types::{McpServerEntry, McpTransport};
 use residuum_core::util::expand_env_vars;
 use residuum_inference::ToolDefinition;
-use residuum_inference::{ToolError, ToolResult};
+use residuum_inference::{ImageData, ToolError, ToolResult, prepare_inline_image};
 
 pub(crate) struct McpClient {
     service: RunningService<RoleClient, ClientConfig>,
@@ -181,7 +181,8 @@ impl McpClientHandle {
         };
 
         let is_error = result.is_error.unwrap_or(false);
-        let output = extract_text_content(&result.content);
+        let mut output = extract_text_content(&result.content);
+        let images = extract_images(&result.content, &mut output);
 
         if is_error {
             tracing::warn!(output = %output, "mcp tool returned error response");
@@ -192,7 +193,7 @@ impl McpClientHandle {
         Ok(ToolResult {
             output,
             is_error,
-            images: vec![],
+            images,
         })
     }
 }
@@ -254,6 +255,40 @@ fn extract_text_content(content: &[ContentBlock]) -> String {
             acc.push_str(s);
             acc
         })
+}
+
+/// The images a tool returned, prepared the way `read_file` prepares one
+/// (scaled down when a side is over the model's limit). An image that can't
+/// be used is left out with a note on `output`, so the model knows the tool
+/// sent one.
+fn extract_images(content: &[ContentBlock], output: &mut String) -> Vec<ImageData> {
+    use base64::Engine as _;
+
+    let mut images = Vec::new();
+    for image in content.iter().filter_map(ContentBlock::as_image) {
+        let prepared = base64::engine::general_purpose::STANDARD
+            .decode(image.data.trim())
+            .map_err(|e| format!("its data isn't valid base64: {e}"))
+            .and_then(|bytes| prepare_inline_image(&bytes, &image.mime_type));
+        match prepared {
+            Ok((data, _)) => images.push(data),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    mime_type = %image.mime_type,
+                    "left out an image an mcp tool returned"
+                );
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&format!(
+                    "[The tool returned an image ({}) that couldn't be used: {e}]",
+                    image.mime_type
+                ));
+            }
+        }
+    }
+    images
 }
 
 impl std::fmt::Debug for McpClient {
@@ -507,6 +542,48 @@ mod tests {
             extract_text_content(&content),
             "hello\nworld",
             "mixed blocks should return only text joined by newlines"
+        );
+    }
+
+    /// A 1×1 PNG, base64-encoded as an MCP image block carries it.
+    const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn extract_images_keeps_each_image_block() {
+        let content = vec![
+            ContentBlock::text("Took the screenshot."),
+            ContentBlock::image(PIXEL_PNG, "image/png"),
+        ];
+        let mut output = extract_text_content(&content);
+
+        let images = extract_images(&content, &mut output);
+
+        assert_eq!(images.len(), 1);
+        let image = images.first().expect("one image");
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(image.data, PIXEL_PNG);
+        assert_eq!(
+            output, "Took the screenshot.",
+            "a usable image adds no note"
+        );
+    }
+
+    #[test]
+    fn extract_images_notes_an_image_it_cannot_use() {
+        let content = vec![
+            ContentBlock::text("Took the screenshot."),
+            ContentBlock::image("not base64!", "image/png"),
+        ];
+        let mut output = extract_text_content(&content);
+
+        let images = extract_images(&content, &mut output);
+
+        assert!(images.is_empty());
+        assert!(
+            output.starts_with(
+                "Took the screenshot.\n[The tool returned an image (image/png) that couldn't be used: "
+            ),
+            "{output}"
         );
     }
 

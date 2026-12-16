@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
+use residuum_inference::ImageData;
 use tokio::io::AsyncWriteExt;
 
 pub const HISTORY_RESULT_MAX_CHARS: usize = 32_000;
@@ -41,7 +43,8 @@ impl ToolResultStore {
         {
             return output;
         }
-        match self.save(&output, tool_name, tool_call_id).await {
+        let name = file_name(tool_name, tool_call_id, ".txt");
+        match self.save(output.as_bytes(), &name).await {
             Ok(path) => {
                 tracing::debug!(
                     tool_name,
@@ -50,10 +53,7 @@ impl ToolResultStore {
                     path = %path.display(),
                     "saved an oversized tool result to a file and kept an excerpt in history"
                 );
-                let store = self.clone();
-                drop(residuum_core::util::spawn_in_span(async move {
-                    store.sweep_expired().await;
-                }));
+                self.sweep_in_background();
                 excerpt(&output, &path)
             }
             Err(e) => {
@@ -69,20 +69,75 @@ impl ToolResultStore {
         }
     }
 
-    async fn save(
+    /// Save each image a tool returned to a file and say where, so the agent
+    /// can pass it on (to `send_message`'s `file_path`, say): the model sees
+    /// an image, but has no other way to name it. Returns one line per image,
+    /// to append to the tool's result.
+    pub(crate) async fn save_images(
         &self,
-        output: &str,
+        images: &[ImageData],
         tool_name: &str,
         tool_call_id: &str,
-    ) -> std::io::Result<PathBuf> {
+    ) -> String {
+        let mut notes = Vec::with_capacity(images.len());
+        for (n, image) in images.iter().enumerate() {
+            let name = file_name(
+                tool_name,
+                tool_call_id,
+                &format!("-{}.{}", n + 1, image_extension(image.request_media_type())),
+            );
+            let saved = match base64::engine::general_purpose::STANDARD.decode(&image.data) {
+                Ok(bytes) => self.save(&bytes, &name).await,
+                Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            };
+            notes.push(match saved {
+                Ok(path) => {
+                    tracing::debug!(
+                        tool_name,
+                        tool_call_id,
+                        path = %path.display(),
+                        "saved an image a tool returned to a file"
+                    );
+                    format!(
+                        "[Image saved at {}. To send it to someone, pass this path as \
+                         send_message's file_path.]",
+                        path.display()
+                    )
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        tool_name,
+                        tool_call_id,
+                        dir = %self.dir.display(),
+                        "failed to save an image a tool returned"
+                    );
+                    format!("[The image couldn't be saved to a file, so it can't be sent on: {e}]")
+                }
+            });
+        }
+        if !images.is_empty() {
+            self.sweep_in_background();
+        }
+        notes.join("\n")
+    }
+
+    fn sweep_in_background(&self) {
+        let store = self.clone();
+        drop(residuum_core::util::spawn_in_span(async move {
+            store.sweep_expired().await;
+        }));
+    }
+
+    async fn save(&self, bytes: &[u8], name: &str) -> std::io::Result<PathBuf> {
         tokio::fs::create_dir_all(&self.dir).await?;
-        let path = self.dir.join(file_name(tool_name, tool_call_id));
+        let path = self.dir.join(name);
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .await?;
-        file.write_all(output.as_bytes()).await?;
+        file.write_all(bytes).await?;
         file.flush().await?;
         Ok(path)
     }
@@ -174,13 +229,24 @@ async fn remove_if_expired(path: &Path, cutoff: SystemTime) -> bool {
     }
 }
 
-fn file_name(tool_name: &str, tool_call_id: &str) -> String {
+/// `suffix` follows the call id: `.txt` for a result, `-<n>.<ext>` for an
+/// image.
+fn file_name(tool_name: &str, tool_call_id: &str, suffix: &str) -> String {
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
     format!(
-        "{stamp}-{}-{}.txt",
+        "{stamp}-{}-{}{suffix}",
         file_name_part(tool_name),
         file_name_part(tool_call_id)
     )
+}
+
+fn image_extension(media_type: &str) -> &'static str {
+    match media_type {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
 }
 
 fn file_name_part(part: &str) -> String {
@@ -395,6 +461,69 @@ mod tests {
         })
         .await;
         assert_eq!(saved_files(store.dir()).len(), 1, "the new result is kept");
+    }
+
+    #[tokio::test]
+    async fn each_image_is_saved_with_its_own_name_and_noted() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ToolResultStore::new(root.path(), "scout");
+        let png = ImageData {
+            media_type: "image/png".to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest"),
+        };
+        let jpeg = ImageData {
+            media_type: "image/jpeg".to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xffrest"),
+        };
+
+        let notes = store
+            .save_images(&[png, jpeg], "browser_take_screenshot", "call-1")
+            .await;
+
+        let mut saved = saved_files(store.dir());
+        saved.sort();
+        let names: Vec<_> = saved
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|n| n.ends_with("-browser_take_screenshot-call-1-1.png")),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n.ends_with("-browser_take_screenshot-call-1-2.jpg")),
+            "{names:?}"
+        );
+        for path in &saved {
+            assert!(
+                notes.contains(&format!("[Image saved at {}.", path.display())),
+                "every file is named: {notes}"
+            );
+        }
+        assert_eq!(notes.lines().count(), 2, "{notes}");
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cannot_be_decoded_is_noted_not_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ToolResultStore::new(root.path(), "scout");
+        let broken = ImageData {
+            media_type: "image/png".to_string(),
+            data: "not base64!".to_string(),
+        };
+
+        let notes = store.save_images(&[broken], "screenshot", "call-1").await;
+
+        assert!(
+            notes.starts_with("[The image couldn't be saved to a file"),
+            "{notes}"
+        );
+        assert_eq!(saved_files(store.dir()), Vec::<PathBuf>::new());
     }
 
     #[test]
