@@ -107,6 +107,33 @@ impl RecentMessages {
         self.prefix_watch.history_rewritten();
     }
 
+    pub(crate) fn note_history_rewritten(&mut self) {
+        self.prefix_watch.history_rewritten();
+    }
+
+    pub(crate) fn drop_observed(&mut self, observed: usize) {
+        if observed == 0 || self.messages.is_empty() {
+            return;
+        }
+        let retained_len = self.last_exchanges(3).len();
+        let max_drop = self.messages.len().saturating_sub(retained_len);
+        let target = observed.min(max_drop);
+        let cut = (1..=target)
+            .rev()
+            .find(|&idx| {
+                self.messages
+                    .get(idx)
+                    .is_some_and(|m| m.role == residuum_inference::Role::User)
+            })
+            .unwrap_or(0);
+        if cut > 0 {
+            self.messages.drain(..cut);
+            let ts_cut = cut.min(self.recorded_at.len());
+            self.recorded_at.drain(..ts_cut);
+            self.prefix_watch.history_rewritten();
+        }
+    }
+
     pub(crate) fn watch_request(&mut self, request: &ModelRequest, within_turn: bool) {
         self.prefix_watch.observe(request, within_turn);
     }
@@ -567,6 +594,28 @@ mod tests {
             watched_causes(&mut edited),
             vec![Cause::HistoryChanged],
             "a changed message nothing rewrote is a cache break"
+        );
+    }
+
+    #[test]
+    fn drop_observed_drops_leading_chunk_and_keeps_unobserved_tail() {
+        let mut recent = RecentMessages::new();
+        for i in 1..=6 {
+            push_user_msg(&mut recent, &format!("u{i}"));
+            push_assistant_msg(&mut recent, &format!("a{i}"));
+        }
+
+        recent.drop_observed(4);
+
+        let contents: Vec<&str> = recent
+            .messages()
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["u3", "a3", "u4", "a4", "u5", "a5", "u6", "a6"],
+            "chunk 1 (u1..a2) is dropped while unobserved chunks stay intact"
         );
     }
 }

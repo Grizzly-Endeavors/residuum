@@ -284,7 +284,7 @@ impl Observer {
     /// retrying whenever the model's answer comes back cut off (see
     /// [`ObserverTruncated`]) — an output that ran out of room, which a
     /// smaller request makes less likely. Halving stops at a single message
-    /// or at [`MIN_SHRINK_TOKENS`] of extraction text, whichever comes first.
+    /// or at `MIN_SHRINK_TOKENS` of extraction text, whichever comes first.
     ///
     /// The extractions come back in message order, each over its own span,
     /// and together cover a prefix of `recent_messages`. When a piece fails

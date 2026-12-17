@@ -466,8 +466,7 @@ pub struct TurnResources<'a> {
     /// turn. See [`residuum_config::AgentAbilitiesConfig::max_tool_iterations`].
     pub max_tool_iterations: Option<usize>,
     /// The model's context window in tokens. A request estimated past 90% of
-    /// it is sent without its oldest messages (see
-    /// [`fit_request_to_context_limit`]). `None` never trims; a session's
+    /// it is sent without its oldest messages. `None` never trims; a session's
     /// turn passes `None`.
     pub context_limit_tokens: Option<usize>,
     /// Guards against a model repeating the exact same tool call over and
@@ -1046,18 +1045,39 @@ async fn request_model_response(
         resources.options,
     )
     .await;
-    if let Some(trim) = plan_context_trim(&request, resources, recent_messages, guard) {
-        request = build_model_request(
-            resources.identity,
-            &recent_messages.suffix_from(trim.start),
-            memory_ctx,
-            prompt_ctx,
-            resources.tools,
-            resources.mcp_registry,
-            resources.options,
-        )
-        .await;
-        let estimated_after = compute_context_breakdown(&request, resources.provider).total_tokens;
+    if let Some(mut trim) = plan_context_trim(&request, resources, recent_messages, guard) {
+        let threshold = trim_threshold(trim.limit);
+        let mut estimated_after;
+        loop {
+            request = build_model_request(
+                resources.identity,
+                &recent_messages.suffix_from(trim.start),
+                memory_ctx,
+                prompt_ctx,
+                resources.tools,
+                resources.mcp_registry,
+                resources.options,
+            )
+            .await;
+            estimated_after = compute_context_breakdown(&request, resources.provider).total_tokens;
+            if estimated_after <= threshold || trim.start >= guard.turn_start {
+                trim.enough = estimated_after <= threshold;
+                break;
+            }
+            let Some(next) = plan_trim(
+                recent_messages
+                    .messages()
+                    .get(trim.start..)
+                    .unwrap_or_default(),
+                guard.turn_start.saturating_sub(trim.start),
+                estimated_after - threshold,
+            ) else {
+                trim.enough = false;
+                break;
+            };
+            trim.start += next.start;
+        }
+        recent_messages.note_history_rewritten();
         notice_context_trimmed(events, &trim, estimated_after, &mut guard.reported).await;
     }
     recent_messages.watch_request(&request, call > 0);

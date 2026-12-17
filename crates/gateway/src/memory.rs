@@ -69,30 +69,56 @@ impl MemorySubsystems {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservationOutcome {
+    None,
+    Partial { observed: usize },
+    Complete,
+}
+
+impl ObservationOutcome {
+    #[must_use]
+    pub(crate) fn any_observed(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn from_pass(pass: &ChunkedPass) -> Self {
+        if pass.observed == 0 {
+            Self::None
+        } else if pass.stopped.is_some() {
+            Self::Partial {
+                observed: pass.observed,
+            }
+        } else {
+            Self::Complete
+        }
+    }
+}
+
 #[tracing::instrument(skip_all)]
 pub(crate) async fn execute_observation(
     mem: &MemorySubsystems,
     shutdown: &tokio_util::sync::CancellationToken,
-) -> bool {
+) -> ObservationOutcome {
     use residuum_core::util::{NoticeAction, RetryGate};
 
     let recent = match load_recent_messages(&mem.layout.recent_messages_json()).await {
         Ok(msgs) => msgs,
         Err(e) => {
             tracing::warn!(error = %e, "failed to load recent messages for observation");
-            return false;
+            return ObservationOutcome::None;
         }
     };
 
     if recent.is_empty() {
-        return false;
+        return ObservationOutcome::None;
     }
 
     let tracker = mem.observer.automatic_failure_tracker();
     if tracker.gate() == RetryGate::Skip {
         tracing::debug!("observer is backing off after a recent failure, skipping this attempt");
         raise_failure_alarm_if_due(mem, &recent, None).await;
-        return false;
+        return ObservationOutcome::None;
     }
 
     let pass = observe_in_chunks(mem, &recent, shutdown).await;
@@ -100,7 +126,7 @@ pub(crate) async fn execute_observation(
         publish_reflector_notice(&mem.publisher, *notice).await;
     }
     let unobserved = recent.get(pass.observed..).unwrap_or_default();
-    match pass.stopped {
+    match &pass.stopped {
         None => {
             if tracker.record_success() == NoticeAction::Recovered {
                 publish_notice(
@@ -139,13 +165,9 @@ pub(crate) async fn execute_observation(
             raise_failure_alarm_if_due(mem, unobserved, Some(format!("{e:#}"))).await;
         }
     }
-    pass.observed > 0
+    ObservationOutcome::from_pass(&pass)
 }
 
-/// Alarm the owner and the agent that the observer keeps failing, once per
-/// failure streak, when [`Observer::claim_failure_alarm`] says it is due: the
-/// first failure notice is easy to miss, and a buffer that keeps growing
-/// unobserved eventually outgrows the main model's context window.
 async fn raise_failure_alarm_if_due(
     mem: &MemorySubsystems,
     unobserved: &[RecentMessage],
@@ -153,6 +175,11 @@ async fn raise_failure_alarm_if_due(
 ) {
     let Some(alarm) = mem.observer.claim_failure_alarm(unobserved) else {
         return;
+    };
+    let times = if alarm.consecutive_failures == 1 {
+        "time"
+    } else {
+        "times"
     };
     tracing::error!(
         consecutive_failures = alarm.consecutive_failures,
@@ -163,7 +190,7 @@ async fn raise_failure_alarm_if_due(
     publish_error(
         &mem.publisher,
         format!(
-            "Memory is falling behind: summarizing the conversation has failed {} times in a \
+            "Memory is falling behind: summarizing the conversation has failed {} {times} in a \
              row, and about {} tokens of it are still waiting. The conversation keeps growing \
              until this is fixed, and can eventually stop the agent from answering. Check the \
              memory model in Settings, or send /observe to try again.",
@@ -174,7 +201,7 @@ async fn raise_failure_alarm_if_due(
     .await;
     let event = residuum_bus::MessageEvent::from_background(format!(
         "[Memory Alert] The observer, which summarizes older conversation into memory, has \
-         failed {} times in a row. About {} tokens of this conversation are waiting to be \
+         failed {} {times} in a row. About {} tokens of this conversation are waiting to be \
          summarized (it is forced at {}). Until it recovers your context keeps growing and can \
          eventually exceed the model's limit. The owner has been alerted; mention it to them \
          if they are around.",
@@ -327,8 +354,16 @@ async fn persist_observation_outcome(
     }
 }
 
-pub(crate) async fn apply_observation_reload(agent: &mut Agent, layout: &WorkspaceLayout) {
-    agent.rotate_messages_after_observation();
+pub(crate) async fn apply_observation_reload(
+    agent: &mut Agent,
+    layout: &WorkspaceLayout,
+    outcome: ObservationOutcome,
+) {
+    match outcome {
+        ObservationOutcome::Complete => agent.rotate_messages_after_observation(),
+        ObservationOutcome::Partial { observed } => agent.drop_observed_messages(observed),
+        ObservationOutcome::None => {}
+    }
     if let Err(e) = agent.reload_observations(layout).await {
         tracing::warn!(error = %e, "failed to reload observations");
     }
@@ -341,7 +376,7 @@ pub(crate) async fn apply_observation_reload(agent: &mut Agent, layout: &Workspa
 pub(crate) async fn execute_forced_observation(
     mem: &MemorySubsystems,
     shutdown: &tokio_util::sync::CancellationToken,
-) -> bool {
+) -> ObservationOutcome {
     let publisher = &mem.publisher;
     let recent = match load_recent_messages(&mem.layout.recent_messages_json()).await {
         Ok(msgs) => msgs,
@@ -353,7 +388,7 @@ pub(crate) async fn execute_forced_observation(
                 Some(format!("{e:#}")),
             )
             .await;
-            return false;
+            return ObservationOutcome::None;
         }
     };
 
@@ -363,7 +398,7 @@ pub(crate) async fn execute_forced_observation(
             "There are no recent messages to summarize.".to_string(),
         )
         .await;
-        return false;
+        return ObservationOutcome::None;
     }
 
     let pass = observe_in_chunks(mem, &recent, shutdown).await;
@@ -376,8 +411,9 @@ pub(crate) async fn execute_forced_observation(
             if count == 1 { "" } else { "s" }
         )
     };
+    let outcome = ObservationOutcome::from_pass(&pass);
     match pass.stopped {
-        Some(StopReason::Shutdown) => return count > 0,
+        Some(StopReason::Shutdown) => return outcome,
         Some(StopReason::Extract(e)) => {
             mem.observer.automatic_failure_tracker().record_failure();
             tracing::warn!(error = %e, observed = count, "forced observe failed");
@@ -387,7 +423,7 @@ pub(crate) async fn execute_forced_observation(
                 Some(format!("{e:#}")),
             )
             .await;
-            return count > 0;
+            return outcome;
         }
         Some(StopReason::Merge(e)) => {
             tracing::warn!(error = %e, observed = count, "forced observe failed to merge");
@@ -397,7 +433,7 @@ pub(crate) async fn execute_forced_observation(
                 Some(format!("{e:#}")),
             )
             .await;
-            return count > 0;
+            return outcome;
         }
         None => {
             mem.observer.automatic_failure_tracker().record_success();
@@ -414,7 +450,7 @@ pub(crate) async fn execute_forced_observation(
         if count == 1 { "" } else { "s" }
     );
     publish_notice(publisher, notice).await;
-    true
+    outcome
 }
 
 #[tracing::instrument(skip_all)]
@@ -550,8 +586,9 @@ mod tests {
             publisher,
         };
 
-        assert!(
-            !execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+        assert_eq!(
+            execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+            ObservationOutcome::None,
             "a failed cycle must not report a reload"
         );
         let first_notice = next_event("the first observer failure notice", &mut notices).await;
@@ -570,8 +607,9 @@ mod tests {
             "a failed observation must not discard unobserved messages"
         );
 
-        assert!(
-            !execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+        assert_eq!(
+            execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+            ObservationOutcome::None,
             "backed off, so nothing should have run"
         );
         bus_barrier(&handle).await;
@@ -659,7 +697,7 @@ mod tests {
             .unwrap();
         let mut agent = test_agent();
 
-        apply_observation_reload(&mut agent, &layout).await;
+        apply_observation_reload(&mut agent, &layout, ObservationOutcome::Complete).await;
     }
 
     #[tokio::test]
@@ -909,7 +947,10 @@ mod tests {
         let handle = spawn_broker();
         let mem = chunking_mem(&layout, provider, handle.publisher());
 
-        assert!(execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await);
+        assert_eq!(
+            execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+            ObservationOutcome::Complete
+        );
 
         assert_eq!(
             prompts.lock().unwrap().len(),
@@ -934,9 +975,10 @@ mod tests {
         let handle = spawn_broker();
         let mem = chunking_mem(&layout, provider, handle.publisher());
 
-        assert!(
+        assert_eq!(
             execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
-            "the first chunk was observed, so the agent still reloads"
+            ObservationOutcome::Partial { observed: 1 },
+            "the first chunk was observed, so the agent reloads partially without wiping unobserved chunks"
         );
 
         let left = load_recent_messages(&layout.recent_messages_json())
@@ -989,7 +1031,10 @@ mod tests {
             publisher: handle.publisher(),
         };
 
-        assert!(execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await);
+        assert_eq!(
+            execute_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+            ObservationOutcome::Complete
+        );
 
         assert_eq!(
             prompts.lock().unwrap().len(),
@@ -1018,8 +1063,9 @@ mod tests {
         let mut notices = subscribe_notices(&handle).await;
         let mem = chunking_mem(&layout, provider, handle.publisher());
 
-        assert!(
-            execute_forced_observation(&mem, &tokio_util::sync::CancellationToken::new()).await
+        assert_eq!(
+            execute_forced_observation(&mem, &tokio_util::sync::CancellationToken::new()).await,
+            ObservationOutcome::Complete
         );
 
         assert_eq!(prompts.lock().unwrap().len(), 3);

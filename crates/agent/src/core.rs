@@ -244,6 +244,11 @@ impl Agent {
         self.recent_messages.prepend(retained);
     }
 
+    pub fn drop_observed_messages(&mut self, observed: usize) {
+        self.forget_failed_turn("history trimmed after a partial observation");
+        self.recent_messages.drop_observed(observed);
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn failed_turn(&self) -> Option<&FailedTurn> {
@@ -434,7 +439,7 @@ impl Agent {
             subconscious,
         )
         .await;
-        if result.is_ok() {
+        if result.is_ok() && !stop_token.is_cancelled() {
             self.shed_seen_images();
         }
         self.save_latest_breakdown(prompt_ctx).await;

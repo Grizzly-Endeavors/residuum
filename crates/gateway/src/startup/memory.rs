@@ -102,9 +102,9 @@ pub(super) fn build_memory_components(
             Reflector::new(
                 reflector_provider,
                 ReflectorConfig {
+                    threshold_tokens: cfg.memory.reflector_threshold_tokens,
                     tz,
                     role_overrides: cfg.role_overrides.get("reflector").cloned(),
-                    ..ReflectorConfig::default()
                 },
             )
         }
