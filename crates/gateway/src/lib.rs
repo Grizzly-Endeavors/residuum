@@ -1,5 +1,3 @@
-//! WebSocket gateway for multi-client access to the agent.
-
 mod actions;
 mod chat_adapters;
 pub(crate) mod event_loop;
@@ -24,5 +22,4 @@ mod testing;
 pub use launcher::GatewayLauncher;
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();

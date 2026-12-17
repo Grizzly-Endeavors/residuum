@@ -1,9 +1,5 @@
-//! Workspace management: identity files, bootstrapping, the change feed, and
-//! the inbox.
-
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 
 pub mod access;
 pub mod bootstrap;

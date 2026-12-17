@@ -4,10 +4,6 @@
 //! client driving it over HTTP. See `docs/systems-usage/a2a.md`.
 //!
 //! covers: residuum-a2a, residuum-background, residuum-tools
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
 #![expect(clippy::expect_used, reason = "test code uses expect for clarity")]
 
@@ -28,60 +24,45 @@ use async_trait::async_trait;
 use futures_util::StreamExt as _;
 use tokio::sync::Mutex as AsyncMutex;
 
-use residuum::a2a::card::{CardRuntime, CardState, SharedCardState};
-use residuum::a2a::executor::SessionExecutor;
-use residuum::a2a::handler::{ResiduumA2aHandler, resume_in_progress_tasks};
-use residuum::a2a::keys_runtime::{A2aKeys, SharedA2aKeys};
-use residuum::a2a::listener::{A2aListener, agent_handler_router};
-use residuum::a2a::static_directory::StaticAgentDirectory;
-use residuum::a2a::task_store::{CALLER_METADATA_KEY, FileTaskStore, SharedTaskStore};
-use residuum::actions::store::ActionStore;
-use residuum::agent::HopCounter;
-use residuum::agent::hop::HopLimits;
-use residuum::background::messaging::AgentMessenger;
-use residuum::background::registry::SessionRegistry;
-use residuum::background::session_tools::{SessionToolFactory as _, SessionToolScope};
-use residuum::background::store::SessionStore;
-use residuum::background::subagent::SubAgentResources;
-use residuum::background::testing::test_memory_extras;
-use residuum::background::types::SubAgentConfig;
-use residuum::background::{SessionRuntime, SessionSpawnRequest};
-use residuum::bus::{
+use residuum_a2a::card::{CardRuntime, CardState, SharedCardState};
+use residuum_a2a::executor::SessionExecutor;
+use residuum_a2a::handler::{ResiduumA2aHandler, resume_in_progress_tasks};
+use residuum_a2a::keys_runtime::{A2aKeys, SharedA2aKeys};
+use residuum_a2a::listener::{A2aListener, agent_handler_router};
+use residuum_a2a::static_directory::StaticAgentDirectory;
+use residuum_a2a::task_store::{CALLER_METADATA_KEY, FileTaskStore, SharedTaskStore};
+use residuum_agent::HopCounter;
+use residuum_agent::hop::HopLimits;
+use residuum_background::messaging::AgentMessenger;
+use residuum_background::registry::SessionRegistry;
+use residuum_background::session_tools::{SessionToolFactory as _, SessionToolScope};
+use residuum_background::store::SessionStore;
+use residuum_background::subagent::SubAgentResources;
+use residuum_background::testing::test_memory_extras;
+use residuum_background::types::SubAgentConfig;
+use residuum_background::{SessionRuntime, SessionSpawnRequest};
+use residuum_bus::{
     BusHandle, EndpointRegistry, Publisher, SessionAddress, SpawnRequestEvent, topics,
 };
-use residuum::config::{A2aConfig, A2aVisibility, Config, ModelSelector, WorkspaceLayout};
-use residuum::inference::{
+use residuum_config::{A2aConfig, A2aVisibility, Config, ModelSelector, WorkspaceLayout};
+use residuum_inference::{
     CompletionOptions, InferenceError, InferenceProvider, InferenceResponse, Message, ToolCall,
     ToolDefinition,
 };
-use residuum::mcp::McpRegistry;
-use residuum::skills::{SkillIndex, SkillState};
-use residuum::tools::SessionTools;
-use residuum::workspace::identity::IdentityFiles;
+use residuum_mcp::McpRegistry;
+use residuum_proactivity::actions::store::ActionStore;
+use residuum_skills::{SkillIndex, SkillState};
+use residuum_tools::SessionTools;
+use residuum_workspace::identity::IdentityFiles;
 
-/// The name of the one agent the harness serves.
 const AGENT_NAME: &str = "solo";
 
-/// Shared queue of scripted model responses, consumed in order by
-/// [`ScriptedProvider`] across every session run a harness spawns.
 type SharedResponseQueue = Arc<AsyncMutex<VecDeque<InferenceResponse>>>;
-/// Every prompt [`ScriptedProvider`] was called with, one entry per
-/// `complete()` call, for assertions on what a session actually saw.
 type SharedSeenMessages = Arc<AsyncMutex<Vec<Vec<Message>>>>;
 
-/// A provider driven entirely by a shared, pre-loaded response queue —
-/// shared across every session run a test harness spawns (initial run and
-/// any resume), so a test can script a whole conversation's worth of model
-/// turns up front. Also records every prompt it was called with, so a test
-/// can assert on what the session actually saw (skill notes, attachment
-/// lines, resume pointers, inline images).
 struct ScriptedProvider {
     queue: SharedResponseQueue,
     seen: SharedSeenMessages,
-    /// Every call waits here before it takes a response, so a test can hold a
-    /// task in `WORKING` (to cancel it, or to register a fake spawned child)
-    /// for as long as it needs. The harness's gate is open unless a test
-    /// closes it.
     gate: GateEntry,
 }
 
@@ -107,12 +88,9 @@ impl InferenceProvider for ScriptedProvider {
     }
 }
 
-/// A minimal but fully populated `Config`, only used where an API demands a
-/// whole `Config` (`gather_for_bug_report`) — nothing here is exercised by
-/// the a2a path itself.
 fn test_config(dir: &std::path::Path) -> Config {
-    use residuum::config::RetryConfig;
-    use residuum::config::{
+    use residuum_config::RetryConfig;
+    use residuum_config::{
         AgentAbilitiesConfig, BackgroundConfig, GatewayConfig, IdleConfig, LearningConfig,
         MemoryConfig, SkillsConfig, SubconsciousSettings, ToolsConfig, TracingConfig,
         WebSearchConfig,
@@ -147,7 +125,7 @@ fn test_config(dir: &std::path::Path) -> Config {
         retry: RetryConfig::default(),
         background: BackgroundConfig::default(),
         agent: AgentAbilitiesConfig::default(),
-        auto_mode: residuum::config::AutoModeConfig::default(),
+        auto_mode: residuum_config::AutoModeConfig::default(),
         idle: IdleConfig::default(),
         temperature: None,
         thinking: None,
@@ -157,17 +135,12 @@ fn test_config(dir: &std::path::Path) -> Config {
         },
         tracing: TracingConfig::default(),
         role_overrides: HashMap::new(),
-        model_catalog: residuum::config::ModelCatalog::default(),
+        model_catalog: residuum_config::ModelCatalog::default(),
         config_dir: dir.to_path_buf(),
         load_notices: vec![],
     }
 }
 
-/// A live A2A server stack: a real `SessionRuntime` driven by a scripted
-/// provider, the real session executor/task store/handler, and the real
-/// `A2aListener` bound to a loopback port — everything Stream E built,
-/// wired together the same way `build_a2a_listener` wires it in production,
-/// with the one agent served at `/agents/solo`.
 struct Harness {
     base_url: String,
     keys: SharedA2aKeys,
@@ -175,24 +148,17 @@ struct Harness {
     session_registry: Arc<SessionRegistry>,
     messenger: Arc<AgentMessenger>,
     bus_handle: BusHandle,
-    skill_state: residuum::skills::SharedSkillState,
+    skill_state: residuum_skills::SharedSkillState,
     card_state: SharedCardState,
     queue: SharedResponseQueue,
     seen: SharedSeenMessages,
-    /// Holds every scripted model call. Open unless a test closes it.
     model_gate: Gate,
     workspace_dir: PathBuf,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    // Kept alive for the harness's lifetime.
     _tempdir: tempfile::TempDir,
 }
 
 impl Drop for Harness {
-    /// Removes the workspace before the temp-dir guard runs. Session and
-    /// checkpoint tasks may still be writing into the workspace when a test
-    /// ends, and a write that lands mid-removal makes `TempDir`'s single
-    /// best-effort `remove_dir_all` give up and leave the directory in
-    /// `/tmp`. Retrying until the tree is gone lets those writers finish.
     fn drop(&mut self) {
         self.shutdown_tx.send(true).ok();
         for _ in 0..50 {
@@ -205,9 +171,8 @@ impl Drop for Harness {
     }
 }
 
-/// Options for building a [`Harness`], so each test only sets what it needs.
 struct HarnessOptions {
-    card_skills: Vec<residuum::a2a::card::AgentCardSkillFile>,
+    card_skills: Vec<residuum_a2a::card::AgentCardSkillFile>,
     workspace_skill: Option<(&'static str, &'static str)>,
     idle_timeout: Duration,
 }
@@ -222,16 +187,13 @@ impl Default for HarnessOptions {
     }
 }
 
-/// Set up the tempdir-backed workspace a harness runs against: required
-/// directories, an optional workspace skill (for the skill-mapping test),
-/// and the workspace agent-card file.
 async fn setup_workspace(
     opts: &HarnessOptions,
 ) -> (
     tempfile::TempDir,
     PathBuf,
     WorkspaceLayout,
-    residuum::skills::SharedSkillState,
+    residuum_skills::SharedSkillState,
 ) {
     let tempdir = tempfile::tempdir().unwrap();
     let workspace_dir = tempdir.path().to_path_buf();
@@ -243,7 +205,7 @@ async fn setup_workspace(
         .await
         .unwrap();
 
-    let skill_dirs = vec![residuum::config::SkillDir::agent(layout.skills_dir())];
+    let skill_dirs = vec![residuum_config::SkillDir::agent(layout.skills_dir())];
     if let Some((name, description)) = opts.workspace_skill {
         let skill_dir = layout.skills_dir().join(name);
         tokio::fs::create_dir_all(&skill_dir).await.unwrap();
@@ -257,7 +219,7 @@ async fn setup_workspace(
     let skill_index = SkillIndex::scan(&skill_dirs).await.unwrap();
     let skill_state = SkillState::new_shared(skill_index, skill_dirs);
 
-    let card_file = residuum::a2a::card::AgentCardFile {
+    let card_file = residuum_a2a::card::AgentCardFile {
         name: "Test Agent".to_string(),
         description: "a test a2a agent".to_string(),
         skills: opts.card_skills.clone(),
@@ -274,32 +236,30 @@ async fn setup_workspace(
     (tempdir, workspace_dir, layout, skill_state)
 }
 
-/// The shared, mostly-inert dependencies `SessionTools` requires but
-/// none of these tests actually exercise (search, feedback tools).
 fn build_support_deps(
     workspace_dir: &std::path::Path,
 ) -> (
-    Arc<residuum::memory::search::HybridSearcher>,
-    Arc<residuum::tracing_service::TracingService>,
-    Arc<residuum::tracing_service::ClientContext>,
+    Arc<residuum_memory::search::HybridSearcher>,
+    Arc<residuum_tracing_service::TracingService>,
+    Arc<residuum_tracing_service::ClientContext>,
 ) {
     let cfg = test_config(workspace_dir);
-    let search_index = Arc::new(residuum::memory::search::MemoryIndex::empty().unwrap());
-    let hybrid_searcher = Arc::new(residuum::memory::search::HybridSearcher::new(
+    let search_index = Arc::new(residuum_memory::search::MemoryIndex::empty().unwrap());
+    let hybrid_searcher = Arc::new(residuum_memory::search::HybridSearcher::new(
         Arc::clone(&search_index),
         None,
         None,
-        residuum::config::SearchConfig::default(),
+        residuum_config::SearchConfig::default(),
     ));
-    let (_, span_buffer) = residuum::util::telemetry::SpanBufferLayer::new(
-        &residuum::util::telemetry::SpanBufferConfig::default(),
+    let (_, span_buffer) = residuum_core::util::telemetry::SpanBufferLayer::new(
+        &residuum_core::util::telemetry::SpanBufferConfig::default(),
     );
-    let tracing_service = Arc::new(residuum::tracing_service::TracingService::new(
+    let tracing_service = Arc::new(residuum_tracing_service::TracingService::new(
         cfg.tracing.clone(),
         span_buffer,
     ));
     let tracing_client_context = Arc::new(
-        residuum::tracing_service::client_context::gather_for_bug_report(
+        residuum_tracing_service::client_context::gather_for_bug_report(
             residuum_core::testing::HARNESS_BUILD,
             &cfg,
         ),
@@ -307,22 +267,18 @@ fn build_support_deps(
     (hybrid_searcher, tracing_service, tracing_client_context)
 }
 
-/// Everything needed to spawn the mini background listener, bundled to keep
-/// [`spawn_harness`] under the line-count lint.
 struct RuntimeDeps {
     session_registry: Arc<SessionRegistry>,
     messenger: Arc<AgentMessenger>,
     bus_handle: BusHandle,
-    skill_state: residuum::skills::SharedSkillState,
+    skill_state: residuum_skills::SharedSkillState,
     workspace_dir: PathBuf,
     layout: WorkspaceLayout,
-    a2a_hub: Arc<residuum::a2a::A2aClientHub>,
-    a2a_tracker: Arc<residuum::a2a::RemoteTaskTracker>,
-    checkpoints: Arc<residuum::checkpoints::CheckpointEngine>,
+    a2a_hub: Arc<residuum_a2a::A2aClientHub>,
+    a2a_tracker: Arc<residuum_a2a::RemoteTaskTracker>,
+    checkpoints: Arc<residuum_checkpoints::CheckpointEngine>,
 }
 
-/// Build the scripted-provider queue/call-log and spawn the mini background
-/// listener that drives every session run in `runtime` from them.
 fn start_scripted_sessions(
     runtime: Arc<SessionRuntime>,
     deps: RuntimeDeps,
@@ -348,8 +304,8 @@ fn start_scripted_sessions(
         action_notify: Arc::new(tokio::sync::Notify::new()),
         endpoint_registry: EndpointRegistry::from_entries(std::iter::empty()),
         tools_path: Arc::new(tokio::sync::RwLock::new(None)),
-        path_policy: residuum::tools::PathPolicy::new_shared(),
-        agent_keys: residuum::agent_keys::AgentKeys::new_shared(&deps.workspace_dir),
+        path_policy: residuum_tools::PathPolicy::new_shared(),
+        agent_keys: residuum_config::agent_keys::AgentKeys::new_shared(&deps.workspace_dir),
         hybrid_searcher,
         tracing_service,
         tracing_client_context,
@@ -362,8 +318,6 @@ fn start_scripted_sessions(
     (queue, seen, model_gate)
 }
 
-/// Build the real executor/handler and start the real `A2aListener` on
-/// `port`, returning its caller-key store and shutdown sender.
 fn start_a2a_listener(
     workspace_dir: &std::path::Path,
     card_state: &SharedCardState,
@@ -374,7 +328,7 @@ fn start_a2a_listener(
     let port = held.port();
     let inner = DefaultRequestHandler::new(
         executor,
-        residuum::a2a::task_store::DelegatingTaskStore(Arc::clone(task_store)),
+        residuum_a2a::task_store::DelegatingTaskStore(Arc::clone(task_store)),
     )
     .with_capabilities(a2a::AgentCapabilities {
         streaming: Some(true),
@@ -387,7 +341,7 @@ fn start_a2a_listener(
 
     let directory = StaticAgentDirectory::new().with_agent(
         AGENT_NAME,
-        residuum::background::team::A2aVisibility::Public,
+        residuum_background::team::A2aVisibility::Public,
         agent_handler_router(handler, Arc::clone(card_state)),
     );
 
@@ -399,22 +353,17 @@ fn start_a2a_listener(
         Arc::clone(&keys),
         shutdown_rx,
     )
-    // The listener serves on the reserved socket itself, so no other process
-    // can take the port, and connections queue on it until it accepts them.
     .with_bound_listener(held.into_tokio_listener());
-    residuum::util::spawn_in_span(listener.start());
+    residuum_core::util::spawn_in_span(listener.start());
     (keys, shutdown_tx, port)
 }
 
-/// Build the `SessionRuntime` a harness drives its scripted sessions
-/// through — split out of `spawn_harness` purely to keep that function's
-/// line count down.
 fn build_harness_runtime(
     session_registry: &Arc<SessionRegistry>,
     session_store: &Arc<SessionStore>,
     messenger: &Arc<AgentMessenger>,
-    checkpoints: &Arc<residuum::checkpoints::CheckpointEngine>,
-    background_config: &residuum::config::BackgroundConfig,
+    checkpoints: &Arc<residuum_checkpoints::CheckpointEngine>,
+    background_config: &residuum_config::BackgroundConfig,
     bus_handle: &BusHandle,
     workspace_dir: &std::path::Path,
 ) -> Arc<SessionRuntime> {
@@ -424,7 +373,7 @@ fn build_harness_runtime(
         Arc::clone(session_store),
         Arc::new(tokio::sync::Semaphore::new(8)),
         background_config,
-        residuum::background::SessionRuntimeHandles {
+        residuum_background::SessionRuntimeHandles {
             publisher: bus_handle.publisher(),
             tz: chrono_tz::UTC,
             messenger: Arc::clone(messenger),
@@ -437,10 +386,10 @@ fn build_harness_runtime(
 
 async fn load_harness_tracker(
     layout: &WorkspaceLayout,
-    a2a_hub: &Arc<residuum::a2a::A2aClientHub>,
+    a2a_hub: &Arc<residuum_a2a::A2aClientHub>,
     messenger: &Arc<AgentMessenger>,
-) -> Arc<residuum::a2a::RemoteTaskTracker> {
-    residuum::a2a::RemoteTaskTracker::load(
+) -> Arc<residuum_a2a::RemoteTaskTracker> {
+    residuum_a2a::RemoteTaskTracker::load(
         layout.a2a_outbound_json(),
         Arc::clone(a2a_hub),
         Arc::clone(messenger),
@@ -467,7 +416,7 @@ async fn spawn_harness(opts: HarnessOptions) -> Harness {
     );
     let card_state = CardState::load(&layout.agent_card_json(), &card_runtime).unwrap();
 
-    let bus_handle = residuum::bus::spawn_broker();
+    let bus_handle = residuum_bus::spawn_broker();
     let session_registry = Arc::new(SessionRegistry::new());
     let session_store = Arc::new(SessionStore::new(layout.sessions_dir()));
     let messenger = Arc::new(AgentMessenger::new(
@@ -476,15 +425,15 @@ async fn spawn_harness(opts: HarnessOptions) -> Harness {
         Arc::clone(&session_store),
         HopLimits { soft: 8, hard: 32 },
     ));
-    let background_config = residuum::config::BackgroundConfig {
+    let background_config = residuum_config::BackgroundConfig {
         idle_timeout_external: opts.idle_timeout,
-        ..residuum::config::BackgroundConfig::default()
+        ..residuum_config::BackgroundConfig::default()
     };
     let checkpoints = Arc::new(
-        residuum::checkpoints::CheckpointEngine::new(
+        residuum_checkpoints::CheckpointEngine::new(
             "test-agent",
             layout.root().to_path_buf(),
-            &residuum::config::paths::TeamPaths::new(workspace_dir.clone().join("team")),
+            &residuum_config::paths::TeamPaths::new(workspace_dir.clone().join("team")),
             workspace_dir.join("config"),
             workspace_dir.clone(),
             &workspace_dir.join("checkpoints"),
@@ -502,7 +451,7 @@ async fn spawn_harness(opts: HarnessOptions) -> Harness {
         &workspace_dir,
     );
 
-    let a2a_hub = residuum::a2a::A2aClientHub::new_shared();
+    let a2a_hub = residuum_a2a::A2aClientHub::new_shared();
     let a2a_tracker = load_harness_tracker(&layout, &a2a_hub, &messenger).await;
 
     let (queue, seen, model_gate) = start_scripted_sessions(
@@ -551,17 +500,11 @@ async fn spawn_harness(opts: HarnessOptions) -> Harness {
     }
 }
 
-/// Everything [`spawn_mini_background_listener`] needs to turn a
-/// [`SpawnRequestEvent`] into a real session run, standing in for the
-/// production `background::spawn_listener` +
-/// `spawn_context::build_spawn_resources` pipeline: this test drives
-/// `SessionRuntime::spawn` directly with a scripted provider instead of a
-/// real LLM, exactly as `crates/background/src/runtime.rs`'s own tests do.
 struct MiniListenerDeps {
     runtime: Arc<SessionRuntime>,
     session_registry: Arc<SessionRegistry>,
     messenger: Arc<AgentMessenger>,
-    skill_state: residuum::skills::SharedSkillState,
+    skill_state: residuum_skills::SharedSkillState,
     publisher: Publisher,
     queue: SharedResponseQueue,
     seen: SharedSeenMessages,
@@ -569,21 +512,21 @@ struct MiniListenerDeps {
     action_store: Arc<tokio::sync::Mutex<ActionStore>>,
     action_notify: Arc<tokio::sync::Notify>,
     endpoint_registry: EndpointRegistry,
-    tools_path: residuum::config::SharedToolsPath,
-    path_policy: residuum::tools::SharedPathPolicy,
-    agent_keys: residuum::agent_keys::SharedAgentKeys,
-    hybrid_searcher: Arc<residuum::memory::search::HybridSearcher>,
-    tracing_service: Arc<residuum::tracing_service::TracingService>,
-    tracing_client_context: Arc<residuum::tracing_service::ClientContext>,
-    a2a_hub: Arc<residuum::a2a::A2aClientHub>,
-    a2a_tracker: Arc<residuum::a2a::RemoteTaskTracker>,
-    checkpoints: Arc<residuum::checkpoints::CheckpointEngine>,
+    tools_path: residuum_config::SharedToolsPath,
+    path_policy: residuum_tools::SharedPathPolicy,
+    agent_keys: residuum_config::agent_keys::SharedAgentKeys,
+    hybrid_searcher: Arc<residuum_memory::search::HybridSearcher>,
+    tracing_service: Arc<residuum_tracing_service::TracingService>,
+    tracing_client_context: Arc<residuum_tracing_service::ClientContext>,
+    a2a_hub: Arc<residuum_a2a::A2aClientHub>,
+    a2a_tracker: Arc<residuum_a2a::RemoteTaskTracker>,
+    checkpoints: Arc<residuum_checkpoints::CheckpointEngine>,
     gate: GateEntry,
 }
 
 fn spawn_mini_background_listener(bus_handle: BusHandle, deps: MiniListenerDeps) {
-    residuum::util::spawn_in_span(async move {
-        let mut sub: residuum::bus::Subscriber<SpawnRequestEvent> =
+    residuum_core::util::spawn_in_span(async move {
+        let mut sub: residuum_bus::Subscriber<SpawnRequestEvent> =
             bus_handle.subscribe(topics::Background).await.unwrap();
         loop {
             let Ok(Some(event)) = sub.recv().await else {
@@ -619,10 +562,6 @@ fn spawn_mini_background_listener(bus_handle: BusHandle, deps: MiniListenerDeps)
     });
 }
 
-/// Build `SubAgentResources` for one session run: a real `ToolRegistry`
-/// (gated exactly as production gates it, so `a2a_task_update` only appears
-/// for an `a2a` conversation target) and a [`ScriptedProvider`] sharing this
-/// harness's response queue and call log.
 fn build_test_resources(deps: &MiniListenerDeps, event: &SpawnRequestEvent) -> SubAgentResources {
     let (layout, observer, merge_writer) = test_memory_extras();
     let hop_counter = HopCounter::new(event.hop_count);
@@ -641,12 +580,12 @@ fn build_test_resources(deps: &MiniListenerDeps, event: &SpawnRequestEvent) -> S
         tracing_client_context: Arc::clone(&deps.tracing_client_context),
         build: residuum_core::testing::HARNESS_BUILD,
         web_search_backend: None,
-        model_catalog: residuum::config::ModelCatalog::default().into_shared(),
+        model_catalog: residuum_config::ModelCatalog::default().into_shared(),
         mailboxes: None,
         a2a_hub: Arc::clone(&deps.a2a_hub),
         a2a_tracker: Arc::clone(&deps.a2a_tracker),
-        lifecycle: residuum::tools::LifecycleAccess::new(
-            residuum::background::team::DirectoryHandle::unbound(),
+        lifecycle: residuum_tools::LifecycleAccess::new(
+            residuum_background::team::DirectoryHandle::unbound(),
             "test",
         ),
         messenger: Arc::clone(&deps.messenger),
@@ -660,7 +599,7 @@ fn build_test_resources(deps: &MiniListenerDeps, event: &SpawnRequestEvent) -> S
     let tools = session_tools.build(SessionToolScope {
         own_address: event.address.clone(),
         own_depth: event.depth,
-        category: residuum::bus::session::SessionCategory::from_trigger(&event.source),
+        category: residuum_bus::session::SessionCategory::from_trigger(&event.source),
         trigger: event.source.clone(),
         conversation_target: event.conversation.clone(),
         hop_counter: hop_counter.clone(),
@@ -669,8 +608,8 @@ fn build_test_resources(deps: &MiniListenerDeps, event: &SpawnRequestEvent) -> S
 
     SubAgentResources {
         max_tool_iterations: None,
-        repeat_call_guard: residuum::config::RepeatCallGuardConfig::default(),
-        intermediate_delivery: residuum::agent::context::IntermediateDelivery::default(),
+        repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
+        intermediate_delivery: residuum_agent::context::IntermediateDelivery::default(),
         provider: Box::new(ScriptedProvider {
             queue: Arc::clone(&deps.queue),
             seen: Arc::clone(&deps.seen),
@@ -692,7 +631,6 @@ fn build_test_resources(deps: &MiniListenerDeps, event: &SpawnRequestEvent) -> S
     }
 }
 
-/// Resolve the harness's card and build an authenticated client for `token`.
 async fn client_for(
     harness: &Harness,
     token: &str,
@@ -727,7 +665,6 @@ fn send_request(
     }
 }
 
-/// An `a2a_task_update` tool call, as the model would produce it.
 fn task_update_call(id: &str, state: &str, message: &str) -> ToolCall {
     ToolCall {
         id: id.to_string(),
@@ -751,7 +688,6 @@ fn task_update_call_with_artifacts(
     }
 }
 
-/// Drain a streaming response until it ends, returning every event seen.
 async fn drain_until_terminal(
     mut stream: futures_util::stream::BoxStream<'static, Result<a2a::StreamResponse, A2AError>>,
 ) -> Vec<a2a::StreamResponse> {
@@ -789,7 +725,6 @@ fn context_id_of(events: &[a2a::StreamResponse]) -> String {
         .expect("a stream must carry a context id somewhere")
 }
 
-/// Poll `task_store` for `task_id` until it reaches `state`, or time out.
 async fn wait_for_task_state(
     task_store: &SharedTaskStore,
     task_id: &str,
@@ -920,8 +855,6 @@ async fn input_required_then_followup_resumes_across_an_idle_session_and_complet
     });
     assert!(saw_input_required, "must reach INPUT_REQUIRED: {events:?}");
 
-    // Let the session's own run idle out and complete, recording a resume
-    // point — the same mechanism a follow-up after a long silence relies on.
     let address = SessionExecutor::address_for("key:bob", &context_id_of(&events));
     wait::until_true("the session to idle out and record a resume point", || {
         harness.session_registry.resume_point(&address).is_some()
@@ -1145,8 +1078,6 @@ async fn restart_continuation_resumes_a_task_left_in_progress() {
         queue.push_back(InferenceResponse::new("turn wrap-up".to_string(), vec![]));
     }
 
-    // Rebuild the executor and handler from the same on-disk task store,
-    // simulating a fresh process picking up where the last one left off.
     let executor = SessionExecutor::new(
         Arc::clone(&harness.messenger),
         Arc::clone(&harness.session_registry),
@@ -1158,7 +1089,7 @@ async fn restart_continuation_resumes_a_task_left_in_progress() {
     );
     let inner = DefaultRequestHandler::new(
         executor,
-        residuum::a2a::task_store::DelegatingTaskStore(Arc::clone(&harness.task_store)),
+        residuum_a2a::task_store::DelegatingTaskStore(Arc::clone(&harness.task_store)),
     )
     .with_capabilities(a2a::AgentCapabilities {
         streaming: Some(true),
@@ -1223,17 +1154,15 @@ async fn run_completes_with_last_final_text_when_no_signal_is_sent() {
     harness.shutdown_tx.send(true).ok();
 }
 
-/// Register a running spawned child of `spawner` that never finishes on its
-/// own, returning its address.
 fn register_fake_live_child(harness: &Harness, spawner: &SessionAddress) -> SessionAddress {
     let child_address = SessionAddress::from("spawned-fake-child-0001");
-    let child_info = residuum::bus::session::SessionInfo {
+    let child_info = residuum_bus::session::SessionInfo {
         address: child_address.clone(),
         run_id: "run-fake-child".to_string(),
-        category: residuum::bus::session::SessionCategory::Spawned,
-        trigger: residuum::bus::EventTrigger::Agent,
+        category: residuum_bus::session::SessionCategory::Spawned,
+        trigger: residuum_bus::EventTrigger::Agent,
         source_label: "agent:fake-child".to_string(),
-        state: residuum::bus::session::SessionState::Running,
+        state: residuum_bus::session::SessionState::Running,
         spawner: Some(spawner.clone()),
         depth: 2,
         purpose: "pretending to work".to_string(),
@@ -1242,7 +1171,7 @@ fn register_fake_live_child(harness: &Harness, spawner: &SessionAddress) -> Sess
         resolved_model: None,
         conversation_target: None,
         started_at: chrono::Utc::now(),
-        usage: residuum::bus::usage::SessionUsageTotals::default(),
+        usage: residuum_bus::usage::SessionUsageTotals::default(),
         overlap: None,
     };
     harness
@@ -1252,12 +1181,8 @@ fn register_fake_live_child(harness: &Harness, spawner: &SessionAddress) -> Sess
     child_address
 }
 
-/// Wait for the parent run at `address` to complete, then push a marker
-/// through the session-event stream the executor reads. The marker surfaces on
-/// the A2A stream only after the executor has handled that completion, so
-/// what the test changes afterwards cannot race the executor's decision.
 async fn wait_for_first_run_completion_handled(
-    session_events: &mut residuum::bus::Subscriber<residuum::bus::SessionEvent>,
+    session_events: &mut residuum_bus::Subscriber<residuum_bus::SessionEvent>,
     bus_handle: &BusHandle,
     address: &SessionAddress,
 ) {
@@ -1268,12 +1193,9 @@ async fn wait_for_first_run_completion_handled(
             if event.address != *address {
                 continue;
             }
-            if let residuum::bus::SessionEventKind::TurnStarted { turn_id } = event.kind {
+            if let residuum_bus::SessionEventKind::TurnStarted { turn_id } = event.kind {
                 first_turn.get_or_insert(turn_id);
-            } else if matches!(
-                event.kind,
-                residuum::bus::SessionEventKind::Completed { .. }
-            ) {
+            } else if matches!(event.kind, residuum_bus::SessionEventKind::Completed { .. }) {
                 return;
             }
         }
@@ -1284,10 +1206,10 @@ async fn wait_for_first_run_completion_handled(
         .publisher()
         .publish(
             topics::Sessions,
-            residuum::bus::SessionEvent {
+            residuum_bus::SessionEvent {
                 address: address.clone(),
                 run_id: "run-marker".to_string(),
-                kind: residuum::bus::SessionEventKind::Response {
+                kind: residuum_bus::SessionEventKind::Response {
                     turn_id: first_turn,
                     content: "completion handled".to_string(),
                 },
@@ -1304,16 +1226,11 @@ async fn run_stays_working_while_a_live_spawned_child_exists() {
     let token = harness.keys.create("ivy", None).await.unwrap();
     {
         let mut queue = harness.queue.lock().await;
-        // First run: completes with no explicit signal, but a live spawned
-        // child is registered before it does.
         queue.push_back(InferenceResponse::new("done for now".to_string(), vec![]));
-        // Second run (resumed once the child's relay wakes the parent):
-        // completes for real.
         queue.push_back(InferenceResponse::new("actually done".to_string(), vec![]));
     }
 
-    // Opened before the request so the parent run's own events are all seen.
-    let mut session_events: residuum::bus::Subscriber<residuum::bus::SessionEvent> = harness
+    let mut session_events: residuum_bus::Subscriber<residuum_bus::SessionEvent> = harness
         .bus_handle
         .subscribe(topics::Sessions)
         .await
@@ -1335,27 +1252,13 @@ async fn run_stays_working_while_a_live_spawned_child_exists() {
     let context_id = context_id_of(std::slice::from_ref(&first));
     let address = SessionExecutor::address_for("key:ivy", &context_id);
 
-    // Register a fake live child while the parent's turn is held at the model
-    // gate, so the child is in place before that turn can resolve.
     harness.model_gate.until_held(1).await;
     let child_address = register_fake_live_child(&harness, &address);
     harness.model_gate.open_all();
 
-    // The executor only keeps the task working if the child is still
-    // registered when it handles the parent's first-run completion, so the
-    // child must stay registered until that has happened.
     wait_for_first_run_completion_handled(&mut session_events, &harness.bus_handle, &address).await;
 
-    // The session's own turn still reports its final text as a `WORKING`
-    // status update (per docs/systems-usage/a2a.md) even though the run
-    // beneath it is about to complete — `stream_until_terminal`'s
-    // "keep streaming" branch only refuses to turn *that* completion into a
-    // terminal A2A status while a live spawned child exists. Collect
-    // whatever arrives for a bounded window and confirm none of it is
-    // terminal.
     let mut events = vec![first];
-    // Reads until the marker arrives, which means the executor has already
-    // handled the first run's completion.
     loop {
         let item = wait::guarded("the next streamed event", stream.next())
             .await
@@ -1385,8 +1288,6 @@ async fn run_stays_working_while_a_live_spawned_child_exists() {
     let still_working = harness.task_store.get(&task_id).await.unwrap().unwrap();
     assert_eq!(still_working.status.state, TaskState::Working);
 
-    // Now let the child finish and relay to its spawner (the parent), which
-    // resumes the parent session at the same address.
     harness
         .session_registry
         .remove(&child_address, "run-fake-child");
@@ -1394,7 +1295,7 @@ async fn run_stays_working_while_a_live_spawned_child_exists() {
         .messenger
         .send(
             address.as_ref(),
-            residuum::bus::AgentMessageEvent::new(child_address, "spawned", "child finished", 0),
+            residuum_bus::AgentMessageEvent::new(child_address, "spawned", "child finished", 0),
         )
         .await
         .unwrap();
@@ -1412,7 +1313,7 @@ async fn run_stays_working_while_a_live_spawned_child_exists() {
 #[tokio::test]
 async fn skill_metadata_maps_to_a_matching_workspace_skill() {
     let harness = spawn_harness(HarnessOptions {
-        card_skills: vec![residuum::a2a::card::AgentCardSkillFile {
+        card_skills: vec![residuum_a2a::card::AgentCardSkillFile {
             id: "reporter".to_string(),
             name: "Reporter".to_string(),
             description: "writes reports".to_string(),
@@ -1502,8 +1403,6 @@ async fn closing_text_of_the_signaling_turn_never_reaches_the_next_execution() {
                 "which season?",
             )],
         ));
-        // The signaling turn's own wrap-up, still being produced when the
-        // caller's follow-up arrives.
         queue.push_back(InferenceResponse::new(
             "stale narration about asking them".to_string(),
             vec![],
@@ -1522,15 +1421,12 @@ async fn closing_text_of_the_signaling_turn_never_reaches_the_next_execution() {
     )
     .await
     .unwrap();
-    // The signaling turn's tool call goes through; its closing call is then
-    // held, so the turn is still producing its text when the follow-up arrives.
     harness.model_gate.until_held(1).await;
     harness.model_gate.release(1);
     let first_events = drain_until_terminal(first).await;
     let task_id = task_id_of(&first_events);
     harness.model_gate.until_held(1).await;
 
-    // Follow up at once, while the first turn's closing text is still pending.
     let second = wait::guarded(
         "the streaming reply to the follow-up",
         client.send_streaming_message(&send_request("autumn", Some(&task_id), None)),

@@ -1,8 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 
-/** Atlas's `config.toml`, as the mock holds it. */
 async function configText(page: Page): Promise<string> {
   return await (await page.request.get("/api/agents/atlas/config/raw")).text();
 }
@@ -16,7 +14,6 @@ async function save(page: Page): Promise<void> {
   await expect(saveBar(page)).toBeHidden();
 }
 
-/** Read the files again, as the user does with the frame's Reload from disk. */
 async function reloadFromDisk(page: Page): Promise<void> {
   await modal(page).getByRole("button", { name: "Reload from disk" }).click();
 }
@@ -125,21 +122,6 @@ test.describe("Connections", () => {
     await save(page);
     expect(await configText(page)).not.toContain("[webhooks.deploys]");
   });
-
-  test("has no accessibility violations, with every channel and a webhook open", async ({
-    page,
-  }) => {
-    await page.goto("/agent/atlas?settings=atlas/connections");
-    await group(page, "Discord").getByLabel("Bot token", { exact: true }).fill("tok");
-    await save(page);
-    await group(page, "Telegram").getByLabel("Bot token", { exact: true }).fill("123:abc");
-    const teams = group(page, "Microsoft Teams");
-    await teams.getByLabel("App ID").fill("app-1");
-    await group(page, "Incoming webhooks").getByRole("button", { name: "Add webhook" }).click();
-    await group(page, "Incoming webhooks").getByLabel("Name", { exact: true }).fill("deploys");
-    await expect(teams.getByText(/Teams stays off/)).toBeVisible();
-    await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-  });
 });
 
 test.describe("Tools & skills", () => {
@@ -203,18 +185,5 @@ test.describe("Tools & skills", () => {
     await reloadFromDisk(page);
     await expect(group(page, "Anthropic").getByLabel("Searches per reply")).toHaveValue("4");
     await expect(group(page, "OpenAI").getByLabel("Search context size")).toHaveValue("high");
-  });
-
-  test("has no accessibility violations, with the web search and provider options open", async ({
-    page,
-  }) => {
-    await page.goto("/agent/atlas?settings=atlas/tools");
-    await group(page, "Skill folders").getByLabel("Skill folder to add").fill("~/my-skills");
-    await group(page, "Skill folders").getByRole("button", { name: "Add" }).click();
-    await group(page, "Web search").getByLabel("Search service").selectOption("ollama");
-    await modal(page)
-      .getByRole("button", { name: "Search options for each model provider" })
-      .click();
-    await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
   });
 });

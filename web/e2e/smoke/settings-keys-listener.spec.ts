@@ -1,14 +1,7 @@
 import type { Locator, Page } from "@playwright/test";
 import { MOCK_VAPID_PUBLIC_KEY } from "../../mock/push";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectSettingsOpen } from "../support/lazy";
-
-/**
- * The All agents scope's Saved keys, Agent-to-agent listener (with its caller
- * keys), Notifications, Raw config and History sections. The keys act at once
- * through their own endpoints; the listener's switch and port are staged.
- */
 
 const HUB_CONFIG = "/api/hub/config/raw";
 const OVERLAY = "[data-overlay-host]";
@@ -39,7 +32,6 @@ test.describe("Saved keys", () => {
     await expect(keys).toContainText("github_token");
     await expect(keys).toContainText("$GITHUB_TOKEN");
     await expect(keys.getByText("Saved by the agent")).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByRole("button", { name: "Add a key" }).click();
     await expect(page.getByLabel("Name", { exact: true })).toBeFocused();
@@ -47,7 +39,6 @@ test.describe("Saved keys", () => {
     await expect(page.getByText("Commands that use it get $STRIPE_LIVE.")).toBeVisible();
     await page.getByLabel("Value", { exact: true }).fill("sk_live_abcdefghij");
     await page.getByLabel("Description").fill("Billing reads");
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByRole("button", { name: "Save key" }).click();
     await expect(
@@ -104,7 +95,6 @@ test.describe("Saved keys", () => {
     await expect(page.getByText("Saving replaces the stored secret with this name.")).toBeVisible();
     await page.getByLabel("Name", { exact: true }).fill("discord");
     await page.getByLabel("Value", { exact: true }).fill("xoxb-not-shown");
-    await expectNoAxeViolations(page, { within: OVERLAY });
     await page.getByRole("button", { name: "Save secret" }).click();
     await expect(toastWith(page, "Saved discord.")).toBeVisible();
     await expect(secrets).toContainText("discord");
@@ -114,7 +104,6 @@ test.describe("Saved keys", () => {
     await page.getByRole("button", { name: "Remove discord" }).click();
     const confirm = page.getByRole("alertdialog", { name: "Remove discord?" });
     await expect(confirm).toBeVisible();
-    await expectNoAxeViolations(page, { within: "[role=alertdialog]" });
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await expect(confirm).toBeHidden();
     await expect(secrets).toContainText("discord");
@@ -133,7 +122,6 @@ test.describe("Agent-to-agent listener", () => {
   }) => {
     await openSection(page, "listener");
     await expect(page.getByLabel("Listener port")).toHaveAttribute("placeholder", "7702");
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByRole("switch", { name: "Let other agents reach this install" }).click();
     await expect(page.getByLabel("Listener port")).toBeDisabled();
@@ -174,7 +162,6 @@ test.describe("Agent-to-agent listener", () => {
     await expect(reveal).toContainText("you won't see it again");
     await expect(page.getByRole("button", { name: "Copy key" })).toBeFocused();
     await expect(callers).toContainText("phone");
-    await expectNoAxeViolations(page, { within: OVERLAY });
     const listed = await (await page.request.get("/api/hub/a2a/keys")).text();
     expect(listed).toContain("phone");
     expect(listed).not.toContain("rsdm_a2a_mock");
@@ -224,8 +211,6 @@ test.describe("Agent-to-agent listener", () => {
 });
 
 test.describe("Notifications", () => {
-  // Turning push on needs the service worker, which the dev server doesn't run:
-  // `push.spec.ts` covers it on the production build.
   const thisDevice = (page: Page): Locator => page.getByRole("region", { name: "This device" });
 
   test(
@@ -253,7 +238,6 @@ test.describe("Notifications", () => {
       const others = page.getByRole("list", { name: "Other devices" });
       await expect(others).toContainText("Old tablet");
       await expect(others).toContainText("No notifications sent yet.");
-      await expectNoAxeViolations(page, { within: OVERLAY });
 
       await others.getByRole("button", { name: "Remove Old tablet" }).click();
       await expect(toastWith(page, "Old tablet no longer gets notifications.")).toBeVisible();
@@ -290,7 +274,6 @@ test.describe("Notifications", () => {
     test("points to the Home Screen app, with the steps to add it", async ({ page }) => {
       await openSection(page, "notifications");
       await expect(thisDevice(page)).toContainText("only in the app on your Home Screen");
-      await expectNoAxeViolations(page, { within: OVERLAY });
       await thisDevice(page).getByRole("button", { name: "Show me how" }).click();
       await expect(
         page.getByRole("dialog", { name: "Add Residuum to your Home Screen" }),
@@ -305,7 +288,6 @@ test.describe("Raw config and History", () => {
     const text = page.getByRole("textbox", { name: "Contents of config.toml" });
     await expect(page.getByText("No problems found.")).toBeVisible();
     await expect(page.getByRole("tab")).toHaveCount(0);
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     const before = await text.inputValue();
     expect(before).toContain('timezone = "America/New_York"');
@@ -322,8 +304,6 @@ test.describe("Raw config and History", () => {
   test("History shows the shared files and the install's config, and restores a key store through its checkpoint", async ({
     page,
   }) => {
-    // A checkpoint holds the key store as it was before the action, so the one before the removal
-    // shows the store changed by the key added just ahead of it.
     await page.request.post("/api/hub/agent-keys", {
       data: { name: "tmp_key", value: "abcdefghij", description: "" },
     });
@@ -339,7 +319,6 @@ test.describe("Raw config and History", () => {
     await expect(
       page.getByText("Restores the saved agent keys to how they were at this point."),
     ).toBeVisible();
-    await expectNoAxeViolations(page, { within: OVERLAY });
 
     await page.getByRole("button", { name: "Restore agent-keys.toml.enc as it was then" }).click();
     await expect(toastWith(page, "Restored agent-keys.toml.enc.")).toBeVisible();

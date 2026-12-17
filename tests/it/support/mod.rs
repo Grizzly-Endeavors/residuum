@@ -1,4 +1,1 @@
-//! Helpers the integration-test modules share.
-
-#[path = "../../../crates/core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();

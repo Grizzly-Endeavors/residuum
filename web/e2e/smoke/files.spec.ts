@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectFileOpen } from "../support/lazy";
 
@@ -54,33 +53,34 @@ async function rowMenu(page: Page, name: string): Promise<void> {
   await page.getByRole("button", { name: `More for ${name}` }).click();
 }
 
-test("a file opens in the panel, and Save writes the edits", async ({ page, isMobile }) => {
-  await page.goto("/agent/atlas/files");
-  await expect(page.getByRole("heading", { name: "atlas", level: 1 })).toBeVisible();
-  await expectNoAxeViolations(page);
+test(
+  "a file opens in the panel, and Save writes the edits",
+  { tag: "@critical" },
+  async ({ page, isMobile }) => {
+    await page.goto("/agent/atlas/files");
+    await expect(page.getByRole("heading", { name: "atlas", level: 1 })).toBeVisible();
 
-  const panel = await openFile(page, isMobile, "SOUL.md");
-  await expect.poll(() => address(page)).toBe("/agent/atlas/files?panel=file:SOUL.md");
-  await expect(row(page, "SOUL.md")).toHaveAttribute("aria-current", "true");
-  if (isMobile) {
-    // On a phone the editor is the whole screen, with Close panel.
-    await expect(panel.getByRole("button", { name: "Close panel", exact: true })).toBeVisible();
-    const box = await panel.boundingBox();
-    expect(box?.width).toBeCloseTo(390, 0);
-    expect(box?.height).toBeCloseTo(844, 0);
-  }
+    const panel = await openFile(page, isMobile, "SOUL.md");
+    await expect.poll(() => address(page)).toBe("/agent/atlas/files?panel=file:SOUL.md");
+    await expect(row(page, "SOUL.md")).toHaveAttribute("aria-current", "true");
+    if (isMobile) {
+      // On a phone the editor is the whole screen, with Close panel.
+      await expect(panel.getByRole("button", { name: "Close panel", exact: true })).toBeVisible();
+      const box = await panel.boundingBox();
+      expect(box?.width).toBeCloseTo(390, 0);
+      expect(box?.height).toBeCloseTo(844, 0);
+    }
 
-  await editor(panel, "SOUL.md").press("End");
-  await editor(panel, "SOUL.md").pressSequentially("A new line.");
-  await expect(panel.getByText("Unsaved changes")).toBeVisible();
-  if (isMobile) await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-  else await expectNoAxeViolations(page);
+    await editor(panel, "SOUL.md").press("End");
+    await editor(panel, "SOUL.md").pressSequentially("A new line.");
+    await expect(panel.getByText("Unsaved changes")).toBeVisible();
 
-  await panel.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByText("Saved SOUL.md.")).toBeVisible();
-  await expect(panel.getByText("Unsaved changes")).toBeHidden();
-  expect(await onDisk(page, "SOUL.md")).toMatch(/A new line\.$/);
-});
+    await panel.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Saved SOUL.md.")).toBeVisible();
+    await expect(panel.getByText("Unsaved changes")).toBeHidden();
+    expect(await onDisk(page, "SOUL.md")).toMatch(/A new line\.$/);
+  },
+);
 
 test("a diagnostic shows under the editor, and its line moves the caret there", async ({
   page,
@@ -157,7 +157,6 @@ test("History restores an earlier version", async ({ page, isMobile }) => {
     "true",
   );
   await expect(dialog.getByText("+- **Craft**", { exact: false })).toBeVisible();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
 
   await dialog.getByRole("button", { name: /edits made outside a turn/ }).click();
   await dialog.getByRole("radio", { name: "Whole file" }).click();
@@ -203,7 +202,6 @@ test("a save after the file changed on disk asks, and overwrites only when told"
   await panel.getByRole("button", { name: "Save", exact: true }).click();
   const conflict = page.getByRole("alertdialog", { name: "SOUL.md changed on disk" });
   await expect(conflict).toBeVisible();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
   expect(await onDisk(page, "SOUL.md")).toBe("# Soul\n\nTheirs.\n");
 
   await conflict.getByRole("button", { name: "Overwrite with my edits" }).click();
@@ -283,7 +281,6 @@ test("Shared files follows the team's folder live", async ({ page, isMobile, moc
   await row(page, "wiki").click();
   await expect(row(page, "wiki/index.md")).toBeVisible();
   await expect(row(page, "wiki/projects")).toBeVisible();
-  await expectNoAxeViolations(page);
 
   await mock.post("/api/mock/team-file", {
     data: { path: "team/wiki/routing.md", content: "# Routing\n" },

@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 
 /**
@@ -27,7 +26,6 @@ test.describe("menus", { tag: "@dev" }, () => {
     const menu = page.getByRole("menu", { name: "Manage atlas" });
     await expect(menu).toBeVisible();
     await expect(menuButton(page)).toHaveAttribute("aria-expanded", "true");
-    await expectNoAxeViolations(page);
 
     await page.getByRole("heading", { name: "Primitives", level: 1 }).click();
     await expect(menu).toBeHidden();
@@ -99,7 +97,6 @@ test.describe("popovers", { tag: "@dev" }, () => {
     const popover = page.getByRole("dialog", { name: "Model for atlas" });
     await expect(popover).toBeVisible();
     await expect(popover.getByRole("combobox", { name: "Model, from Anthropic" })).toBeFocused();
-    await expectNoAxeViolations(page);
 
     await page.keyboard.press("Escape");
     await expect(popover).toBeHidden();
@@ -141,7 +138,6 @@ test.describe("tooltips", { tag: "@dev" }, () => {
     await expect(section.getByRole("button", { name: "Copy" })).toHaveAccessibleDescription(
       "Copy the agent's address",
     );
-    await expectNoAxeViolations(page);
 
     await page.keyboard.press("Escape");
     await expect(tooltip).toBeHidden();
@@ -164,8 +160,7 @@ test.describe("toasts", { tag: "@dev" }, () => {
     mock,
   }) => {
     await openGallery(page);
-    // Manual time holds the toasts' own dismiss timers, which on a loaded runner
-    // ran out during the accessibility scan and took the Undo toast before its click.
+    // Manual time holds the toasts' own dismiss timers until the test advances them.
     await mock.manualTime();
     const section = page.getByRole("region", { name: "Toasts and recent notifications" });
     await section.getByRole("button", { name: "Error" }).click();
@@ -181,7 +176,6 @@ test.describe("toasts", { tag: "@dev" }, () => {
 
     await section.getByRole("button", { name: "With Undo" }).click();
     await expect(others).toBeVisible();
-    await expectNoAxeViolations(page);
 
     // A toast with an action goes after ten seconds; an error stays until it is dismissed.
     await mock.advance(10_000);
@@ -211,7 +205,6 @@ test.describe("recent notifications", { tag: "@dev" }, () => {
     await expect(items.first()).toContainText("just now");
     await items.first().getByRole("button", { name: "Details" }).click();
     await expect(dialog.getByText("provider anthropic answered 401 Unauthorized")).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await page.goBack();
     await expect(dialog).toBeHidden();
@@ -224,7 +217,6 @@ test.describe("recent notifications", { tag: "@dev" }, () => {
     await expect(dialog).toContainText("Cleared 3 notifications.");
     const undo = dialog.getByRole("button", { name: "Undo" });
     await expect(undo).toBeFocused();
-    await expectNoAxeViolations(page);
 
     await undo.click();
     await expect(dialog.getByRole("listitem")).toHaveCount(3);

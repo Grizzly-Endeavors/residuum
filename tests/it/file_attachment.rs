@@ -12,15 +12,15 @@
 )]
 #[cfg(test)]
 mod tests {
-    use residuum::agent::Tool;
-    use residuum::bus::{
+    use residuum_agent::Tool;
+    use residuum_bus::{
         EndpointCapabilities, EndpointEntry, EndpointId, EndpointName, EndpointRegistry,
         ResponseEvent, TopicId, topics,
     };
-    use residuum::gateway::websocket::subscriber::WsSubscribers;
-    use residuum::hub::file_server::FileRegistry;
-    use residuum::protocol::ServerMessage;
-    use residuum::tools::send_message::SendMessageTool;
+    use residuum_gateway::websocket::subscriber::WsSubscribers;
+    use residuum_hub::file_server::FileRegistry;
+    use residuum_protocol::ServerMessage;
+    use residuum_tools::send_message::SendMessageTool;
 
     fn make_registry() -> EndpointRegistry {
         EndpointRegistry::from_entries([EndpointEntry {
@@ -39,7 +39,7 @@ mod tests {
             .await
             .unwrap();
 
-        let bus = residuum::bus::spawn_broker();
+        let bus = residuum_bus::spawn_broker();
         let publisher = bus.publisher();
         let mut subscriber = bus
             .subscribe(topics::Endpoint(EndpointName::from("ws")))
@@ -81,13 +81,13 @@ mod tests {
             .await
             .unwrap();
 
-        let bus = residuum::bus::spawn_broker();
+        let bus = residuum_bus::spawn_broker();
         let publisher = bus.publisher();
         let ep = EndpointName::from("ws");
         let file_registry = FileRegistry::new("scout");
         let (_watch_tx, watch_set) =
-            tokio::sync::watch::channel(residuum::workspace::watch::WatchSet::default());
-        let journal = residuum::gateway::turn_journal::TurnJournal::spawn(&bus)
+            tokio::sync::watch::channel(residuum_workspace::watch::WatchSet::default());
+        let journal = residuum_gateway::turn_journal::TurnJournal::spawn(&bus)
             .await
             .unwrap();
         let mut subs =
@@ -95,7 +95,7 @@ mod tests {
                 .await
                 .unwrap();
 
-        let att = residuum::bus::attachment::FileAttachment {
+        let att = residuum_bus::attachment::FileAttachment {
             path: file_path.clone(),
             filename: "photo.jpg".to_string(),
             mime_type: "image/jpeg".to_string(),
@@ -142,7 +142,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_message_text_only_still_works() {
-        let bus = residuum::bus::spawn_broker();
+        let bus = residuum_bus::spawn_broker();
         let publisher = bus.publisher();
         let mut subscriber = bus
             .subscribe(topics::Endpoint(EndpointName::from("ws")))

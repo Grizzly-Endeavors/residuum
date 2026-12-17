@@ -1,13 +1,8 @@
-//! Agent sessions: the session registry, runtime, and store that run temporary
-//! forks of the main agent. See `docs/systems-usage/background-tasks.md` for the
-//! behavior and `README.md` for how the pieces fit together.
-
 // The tokio async block in `runtime.rs` that runs a session exceeds the default query depth.
 #![recursion_limit = "256"]
 
 #[cfg(test)]
-#[path = "../../core/src/testing/crypto.rs"]
-mod crypto;
+residuum_core::install_test_crypto!();
 
 pub mod conversation_router;
 pub mod fire_stops;
@@ -32,8 +27,10 @@ pub use conversation_router::ConversationRouter;
 pub use listener::{SpawnContextWatch, spawn_listener};
 pub use messaging::{AgentMessenger, DeliveryOutcome, SendError};
 pub use owner_session::{OwnerSessionStart, load_main_conversation};
-pub use registry::{DeliverOutcome, SessionRegistry};
-pub use runtime::{SessionRuntime, SessionRuntimeHandles, SessionSpawnRequest};
+pub use registry::{DeliverOutcome, SessionCloseFlush, SessionRegistry};
+pub use runtime::{
+    ConversationCloseFlush, SessionRuntime, SessionRuntimeHandles, SessionSpawnRequest,
+};
 pub use session_memory::SessionMemoryEnv;
 pub use spawn_context::{
     ActionOutcomeSink, ActionSpawnOutcome, BackgroundTierActiveIndex, SpawnContext,
