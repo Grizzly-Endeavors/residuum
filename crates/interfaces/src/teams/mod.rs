@@ -19,6 +19,7 @@ pub mod atk_runner;
 mod auth;
 mod connector;
 mod handler;
+mod image;
 pub mod setup_job;
 pub mod setup_types;
 mod store;

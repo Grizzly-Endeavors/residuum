@@ -16,6 +16,7 @@ residuum-core = { workspace = true }
 residuum-config = { workspace = true }
 residuum-inference = { workspace = true }
 anyhow = { workspace = true }
+base64 = { workspace = true }
 http = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }

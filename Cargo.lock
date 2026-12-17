@@ -5208,6 +5208,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "residuum-bus",
@@ -5494,6 +5495,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hex",
+ "image",
  "jsonschema",
  "reqwest 0.13.3",
  "residuum-background",
@@ -5527,6 +5529,7 @@ name = "residuum-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "http",
  "reqwest 0.13.3",
  "residuum-config",

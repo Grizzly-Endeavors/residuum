@@ -71,7 +71,9 @@ Long replies are split into chunks of about 20 KB (Teams rejects larger activiti
 
 Files shared in a DM or in a message that @mentions the bot are downloaded into the attachments directory of an agent inbox item (`inbox/agent/attachments/<item id>/`) and noted in the message, with that item in the agent inbox alongside; supported images under the inline limit are also shown to the model. Inline images pasted into a chat are fetched with the bot's token.
 
-The agent cannot send files over Teams: bots can only deliver files through a consent-card upload flow, which this interface does not implement. When the agent sends a file to Teams, the text goes through with a note giving the file's path, and the file stays available in the web UI.
+The agent can send pictures over Teams, in DMs, group chats and channels. A PNG, JPEG, GIF or WebP that `send_message` (or a reply) carries is posted inline in the message, as a base64 `data:` URI attachment, with the message text as its caption. This needs no Microsoft Graph permission. Teams shows an inline picture only up to 1024 × 1024 pixels and 1 MB, as PNG, JPEG or a still GIF. A picture outside those limits (a browser screenshot is usually wider than 1024 pixels) is scaled down to fit and encoded again: as a PNG, or as a JPEG when the PNG would still be over 1 MB. GIFs and WebPs are always sent as PNGs. A long caption goes first as text, and its last part goes with the picture.
+
+Other files can't go over Teams: bots can only deliver them through a consent-card upload flow, which this interface does not implement. The text goes through with a note naming the file, why it isn't there, and its path, and the file stays available in the web UI. The same note is sent when a picture can't be read, is still over 1 MB as a JPEG, or Teams turns the message down as too large (HTTP 413).
 
 ## Configuration
 
