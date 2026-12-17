@@ -182,7 +182,36 @@ impl McpClientHandle {
 
         let is_error = result.is_error.unwrap_or(false);
         let mut output = extract_text_content(&result.content);
-        let images = extract_images(&result.content, &mut output);
+        let images = if result.content.iter().any(|c| c.as_image().is_some()) {
+            let content = result.content;
+            match residuum_core::util::spawn_blocking_in_span(move || {
+                let mut notes = String::new();
+                let imgs = extract_images(&content, &mut notes);
+                (imgs, notes)
+            })
+            .await
+            {
+                Ok((imgs, notes)) => {
+                    if !notes.is_empty() {
+                        if !output.is_empty() {
+                            output.push('\n');
+                        }
+                        output.push_str(&notes);
+                    }
+                    imgs
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "preparing mcp tool images did not finish");
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    output.push_str("[The tool returned an image that couldn't be prepared.]");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
 
         if is_error {
             tracing::warn!(output = %output, "mcp tool returned error response");

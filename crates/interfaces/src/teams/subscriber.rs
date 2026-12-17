@@ -131,6 +131,8 @@ enum ImageNotSent {
     Failed(ConnectorError),
 }
 
+const MAX_SOURCE_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
 /// Post `attachment` inline as a picture, with `content` as its caption.
 /// A caption too long for one message goes first as text, and its last part
 /// rides with the picture.
@@ -147,6 +149,18 @@ async fn send_with_image(
     if !attachment.mime_type.starts_with("image/") {
         return Err(not_shown(
             "Teams only takes pictures from me, not other kinds of file",
+        ));
+    }
+    let file_len = tokio::fs::metadata(&attachment.path)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, file = %attachment.path.display(), "failed to stat a teams attachment");
+            not_shown("I couldn't read the file")
+        })?
+        .len();
+    if file_len > MAX_SOURCE_IMAGE_BYTES {
+        return Err(not_shown(
+            "the image file is too large to process for Teams",
         ));
     }
     let bytes = tokio::fs::read(&attachment.path).await.map_err(|e| {
