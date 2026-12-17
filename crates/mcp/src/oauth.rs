@@ -28,7 +28,14 @@ struct OAuthServiceInner {
     hub_dir: PathBuf,
     store_dir: PathBuf,
     agent_keys: SharedAgentKeys,
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes every load-modify-write of the store file, which every agent
+    /// and server shares. It is taken inside the blocking task, so it covers
+    /// disk I/O only and is never held across an await or a network call.
+    store_io_lock: Arc<Mutex<()>>,
+    /// One lock per credential key, held across a code exchange or a token
+    /// refresh and its save. A slow token endpoint then holds up only the
+    /// server it belongs to.
+    credential_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pending: Arc<Mutex<HashMap<String, PendingAuthorization>>>,
     cache: Mutex<Option<StoreCache>>,
     #[cfg(test)]
@@ -65,7 +72,8 @@ impl McpOAuthService {
                 hub_dir,
                 store_dir,
                 agent_keys,
-                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                store_io_lock: Arc::new(Mutex::new(())),
+                credential_locks: Mutex::new(HashMap::new()),
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 cache: Mutex::new(None),
                 #[cfg(test)]
@@ -84,10 +92,13 @@ impl McpOAuthService {
             service: self.clone(),
             key: credential_key(agent, &entry.name),
             resource: entry.command.clone(),
+            // Trimmed like the client ID the sign-in sends, or stray
+            // whitespace in mcp.json would never match the stored record.
             configured_client_id: entry
                 .oauth
                 .as_ref()
-                .and_then(|oauth| oauth.client_id.clone()),
+                .and_then(|oauth| nonempty(oauth.client_id.as_deref()))
+                .map(str::to_string),
             redirect_uri,
         }
     }
@@ -124,7 +135,7 @@ impl McpOAuthService {
         if !entry.supports_oauth() {
             anyhow::bail!("MCP server '{}' is not eligible for OAuth", entry.name);
         }
-        validate_redirect_uri(redirect_uri)?;
+        validate_oauth_redirect_uri(redirect_uri)?;
         let oauth = self.resolve_client_secret(entry).await?;
         let store = self.credential_store(agent, entry, Some(redirect_uri.to_string()));
         let mut manager = AuthorizationManager::new(entry.command.as_str()).await?;
@@ -148,6 +159,7 @@ impl McpOAuthService {
         }
         state.start_authorization(request).await?;
         let authorization_url = state.get_authorization_url().await?;
+        validate_authorization_url(&authorization_url)?;
         let csrf = query_value(&authorization_url, "state")
             .ok_or_else(|| anyhow::anyhow!("OAuth authorization URL has no state"))?;
 
@@ -186,7 +198,10 @@ impl McpOAuthService {
             );
         };
         let callback_url = format!("{}?{query}", pending.redirect_uri);
-        let _guard = self.inner.write_lock.lock().await;
+        let _guard = self
+            .inner
+            .lock_credentials(&credential_key(agent, &pending.server))
+            .await;
         pending.state.handle_callback_url(&callback_url).await?;
         Ok(pending.server)
     }
@@ -212,7 +227,7 @@ impl McpOAuthService {
     ) -> Result<(), AuthError> {
         self.cancel_authorization(agent, &entry.name);
         let store = self.credential_store(agent, entry, None);
-        let _guard = self.inner.write_lock.lock().await;
+        let _guard = self.inner.lock_credentials(&store.key).await;
         store.clear().await
     }
 
@@ -293,9 +308,53 @@ impl OAuthServiceInner {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The lock that serializes sign-in, refresh and sign-out of the
+    /// credentials under `key`.
+    async fn lock_credentials(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .credential_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Holding or waiting for a lock keeps a clone of its Arc, so one
+            // that only the map holds is idle and can go.
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(locks.entry(key.to_string()).or_default())
+        };
+        lock.lock_owned().await
+    }
+
+    /// Load the store, apply `change`, and save, all under `store_io_lock`, so
+    /// a concurrent write for another agent or server can't be lost. Writes
+    /// don't fill the cache: the next read decrypts once and caches what is
+    /// then on disk.
+    async fn modify_store(
+        &self,
+        change: impl FnOnce(&mut residuum_config::secrets::SecretStore, &Path) -> Result<(), String>
+        + Send
+        + 'static,
+    ) -> Result<(), AuthError> {
+        let dir = self.store_dir.clone();
+        let io_lock = Arc::clone(&self.store_io_lock);
+        let changed = residuum_core::util::spawn_blocking_in_span(move || {
+            let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut store = residuum_config::secrets::SecretStore::load(&dir)
+                .map_err(|error| error.to_string())?;
+            change(&mut store, &dir)
+        })
+        .await
+        .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?
+        .map_err(AuthError::CredentialStoreError);
+        // The cache is keyed by the file's bytes, so it could never serve the
+        // old contents; dropping it just stops holding decrypted tokens that
+        // are no longer current.
+        *self.lock_cache() = None;
+        changed
+    }
+
     /// `key`'s cached value if the cache was filled from exactly the encrypted
     /// file currently on disk. The lock is never held across an await or a
-    /// blocking decrypt, so it cannot deadlock against `write_lock`.
+    /// blocking decrypt.
     fn cached_value(&self, key: &str, fingerprint: Option<&StoreFingerprint>) -> CacheLookup {
         let Some(fingerprint) = fingerprint else {
             return CacheLookup::Miss;
@@ -308,9 +367,10 @@ impl OAuthServiceInner {
         }
     }
 
-    /// Replace the cache. A late reader may store older contents than a
-    /// concurrent writer, but under the older file's fingerprint, which the
-    /// next lookup rejects because every write re-encrypts with a fresh nonce.
+    /// Replace the cache with what a read decrypted. A late reader may store
+    /// older contents than a concurrent writer, but under the older file's
+    /// fingerprint, which the next lookup rejects because every write
+    /// re-encrypts with a fresh nonce.
     fn remember_secrets(
         &self,
         fingerprint: Option<StoreFingerprint>,
@@ -384,34 +444,46 @@ impl OAuthCredentialStore {
     }
 
     async fn write_record(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
-        let dir = self.service.inner.store_dir.clone();
         let key = self.key.clone();
         let resource = self.resource.clone();
         let redirect_uri = self.redirect_uri.clone();
-        let (fingerprint, secrets) = residuum_core::util::spawn_blocking_in_span(move || {
-            let mut store = residuum_config::secrets::SecretStore::load(&dir)
-                .map_err(|error| error.to_string())?;
-            let previous_redirect = store
-                .get(&key)
-                .and_then(|stored| serde_json::from_str::<StoredOAuthRecord>(stored).ok())
-                .and_then(|record| record.redirect_uri);
-            let record = StoredOAuthRecord {
-                resource,
-                redirect_uri: redirect_uri.or(previous_redirect),
-                credentials,
-            };
-            let json = serde_json::to_string(&record)
-                .map_err(|error| format!("couldn't serialize MCP OAuth credentials: {error}"))?;
-            store
-                .set(&key, &json, &dir)
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>((store_fingerprint(&dir), decrypted_secrets(&store)))
-        })
-        .await
-        .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?
-        .map_err(AuthError::CredentialStoreError)?;
-        self.service.inner.remember_secrets(fingerprint, secrets);
-        Ok(())
+        self.service
+            .inner
+            .modify_store(move |store, dir| {
+                let previous_redirect = store
+                    .get(&key)
+                    .and_then(|stored| serde_json::from_str::<StoredOAuthRecord>(stored).ok())
+                    .and_then(|record| record.redirect_uri);
+                let record = StoredOAuthRecord {
+                    resource,
+                    redirect_uri: redirect_uri.or(previous_redirect),
+                    credentials,
+                };
+                let json = serde_json::to_string(&record).map_err(|error| {
+                    format!("couldn't serialize MCP OAuth credentials: {error}")
+                })?;
+                store
+                    .set(&key, &json, dir)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+    }
+
+    /// Delete this key's record, if `still_current` accepts what is stored.
+    async fn delete_record_if(
+        &self,
+        still_current: impl FnOnce(&str) -> bool + Send + 'static,
+    ) -> Result<(), AuthError> {
+        let key = self.key.clone();
+        self.service
+            .inner
+            .modify_store(move |store, dir| {
+                if !store.get(&key).is_some_and(still_current) {
+                    return Ok(());
+                }
+                store.delete(&key, dir).map_err(|error| error.to_string())
+            })
+            .await
     }
 }
 
@@ -430,36 +502,29 @@ impl CredentialStore for OAuthCredentialStore {
     }
 
     async fn clear(&self) -> Result<(), AuthError> {
-        let dir = self.service.inner.store_dir.clone();
-        let key = self.key.clone();
-        let (fingerprint, secrets) = residuum_core::util::spawn_blocking_in_span(move || {
-            let mut store = residuum_config::secrets::SecretStore::load(&dir)
-                .map_err(|error| error.to_string())?;
-            if store.get(&key).is_some() {
-                store
-                    .delete(&key, &dir)
-                    .map_err(|error| error.to_string())?;
-            }
-            Ok::<_, String>((store_fingerprint(&dir), decrypted_secrets(&store)))
-        })
-        .await
-        .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?
-        .map_err(AuthError::CredentialStoreError)?;
-        self.service.inner.remember_secrets(fingerprint, secrets);
-        Ok(())
+        self.delete_record_if(|_| true).await
     }
 
+    /// rmcp calls this while the refresh guard is held, so it must not take
+    /// the guard again, and it must leave alone credentials that something
+    /// replaced since the refresh read them.
     async fn on_refresh_token_rejected(
         &self,
-        _credentials: &StoredCredentials,
+        credentials: &StoredCredentials,
     ) -> Result<(), AuthError> {
-        self.clear().await
+        let rejected = serde_json::to_value(&credentials.token_response)
+            .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
+        self.delete_record_if(move |stored| {
+            serde_json::from_str::<StoredOAuthRecord>(stored)
+                .ok()
+                .and_then(|record| serde_json::to_value(&record.credentials.token_response).ok())
+                .is_some_and(|current| current == rejected)
+        })
+        .await
     }
 
     async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
-        let guard = Arc::clone(&self.service.inner.write_lock)
-            .lock_owned()
-            .await;
+        let guard = self.service.inner.lock_credentials(&self.key).await;
         Ok(Some(CredentialRefreshGuard::new(guard)))
     }
 }
@@ -537,7 +602,12 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn validate_redirect_uri(redirect_uri: &str) -> anyhow::Result<()> {
+/// Check an OAuth callback address: HTTP(S) with a host, and no credentials,
+/// query or fragment.
+///
+/// # Errors
+/// Returns why the address can't be used as a callback.
+pub fn validate_oauth_redirect_uri(redirect_uri: &str) -> anyhow::Result<()> {
     let url = url::Url::parse(redirect_uri)?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
@@ -551,6 +621,40 @@ fn validate_redirect_uri(redirect_uri: &str) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The authorization endpoint comes from metadata the MCP server (or its
+/// authorization server) publishes, and the browser opens it from Residuum's
+/// own origin, so a `javascript:` or other non-web address must never get
+/// through. Only HTTPS is allowed, or plain HTTP to a loopback host, with a
+/// host and no embedded credentials.
+fn validate_authorization_url(authorization_url: &str) -> anyhow::Result<()> {
+    let url = url::Url::parse(authorization_url)?;
+    let web_address = match url.scheme() {
+        "https" => true,
+        "http" => is_loopback(&url),
+        _ => false,
+    };
+    if !web_address
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        anyhow::bail!(
+            "the OAuth server's authorization address must be an HTTPS URL (or HTTP to this \
+             computer) without credentials"
+        );
+    }
+    Ok(())
+}
+
+fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 fn query_value(url: &str, key: &str) -> Option<String> {
@@ -638,10 +742,46 @@ mod tests {
             "https://example.com/callback#fragment",
             "file:///tmp/callback",
         ] {
-            assert!(validate_redirect_uri(url).is_err(), "should reject {url}");
+            assert!(
+                validate_oauth_redirect_uri(url).is_err(),
+                "should reject {url}"
+            );
         }
-        assert!(validate_redirect_uri("http://127.0.0.1:8080/callback").is_ok());
-        assert!(validate_redirect_uri("https://example.com/callback").is_ok());
+        assert!(validate_oauth_redirect_uri("http://127.0.0.1:8080/callback").is_ok());
+        assert!(validate_oauth_redirect_uri("https://example.com/callback").is_ok());
+    }
+
+    #[test]
+    fn authorization_url_must_be_https_or_loopback_http() {
+        for url in [
+            "javascript:alert(document.cookie)//",
+            "javascript://auth.example.com/%0aalert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "ftp://auth.example.com/authorize",
+            "http://auth.example.com/authorize",
+            "http://10.0.0.5/authorize",
+            "https://user:pass@auth.example.com/authorize",
+            "https://user@auth.example.com/authorize",
+            "not a url",
+        ] {
+            assert!(
+                validate_authorization_url(url).is_err(),
+                "should reject {url}"
+            );
+        }
+        for url in [
+            "https://auth.example.com/authorize?state=abc",
+            "http://localhost:8080/authorize",
+            "http://127.0.0.1:8080/authorize",
+            "http://[::1]:8080/authorize",
+        ] {
+            assert!(
+                validate_authorization_url(url).is_ok(),
+                "should accept {url}"
+            );
+        }
     }
 
     #[test]
@@ -967,6 +1107,10 @@ mod tests {
             crate::client::McpClient::connect(&server_entry, None, None, Some((&service, "agent")))
                 .await
                 .unwrap();
+        assert!(
+            client.connected_with_oauth(),
+            "a connection made with the stored tokens must say it uses OAuth"
+        );
         assert!(client.list_tools().await.unwrap().is_empty());
         client.shutdown().await;
 
@@ -1059,8 +1203,8 @@ mod tests {
         assert_eq!(stored.client_id, "client-a");
         let decrypts = service.inner.decrypt_count.load(Ordering::Relaxed);
         assert_eq!(
-            decrypts, 0,
-            "a save publishes the decrypted map, so the next load must not decrypt again"
+            decrypts, 1,
+            "a save drops the cache, so the first load after it decrypts once"
         );
         for _ in 0..3 {
             assert_eq!(store.load().await.unwrap().unwrap().client_id, "client-a");
@@ -1151,6 +1295,208 @@ mod tests {
         assert_eq!(
             reloaded.client_id, "client-b",
             "a store changed behind the cache must be re-read from disk"
+        );
+    }
+
+    fn credentials_with_refresh_token(client_id: &str, refresh_token: &str) -> StoredCredentials {
+        let token_response = serde_json::from_value(serde_json::json!({
+            "access_token": format!("access-for-{refresh_token}"),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": refresh_token
+        }))
+        .unwrap();
+        StoredCredentials::new(
+            client_id.to_string(),
+            Some(token_response),
+            vec!["mcp:read".to_string()],
+            Some(1_700_000_000),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_javascript_authorization_endpoint_is_refused_before_any_flow_starts() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(&dir.path().join("hub"));
+        let resource = format!("{}/mcp", server.uri());
+        let issuer = format!("{}/", server.uri());
+        let resource_metadata_path = "/.well-known/oauth-protected-resource/mcp";
+        Mock::given(method("GET"))
+            .and(path(resource_metadata_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "resource": resource,
+                "authorization_servers": [issuer],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": "javascript:alert(document.cookie)//",
+                "token_endpoint": format!("{}/token", server.uri()),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"]
+            })))
+            .mount(&server)
+            .await;
+
+        let server_entry = entry("remote", &resource, Some("preregistered-client"));
+        let error = service
+            .begin_authorization(
+                "agent",
+                &server_entry,
+                "http://127.0.0.1:8765/callback",
+                Some(format!(
+                    r#"Bearer resource_metadata="{}{resource_metadata_path}""#,
+                    server.uri()
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("authorization address"),
+            "the hub must refuse the endpoint itself, not fail for another reason: {error:#}"
+        );
+        assert!(
+            !service
+                .status("agent", &server_entry)
+                .await
+                .unwrap()
+                .pending,
+            "a refused endpoint must not leave a sign-in waiting for its callback"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_saves_for_different_servers_keep_every_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_dir = dir.path().join("hub");
+        let service = test_service(&hub_dir);
+        let names: Vec<String> = (0..16).map(|n| format!("server-{n}")).collect();
+        let saves: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let store = service.credential_store(
+                    "agent",
+                    &entry(name, "https://mcp.example.com/mcp", Some("client-a")),
+                    None,
+                );
+                tokio::spawn(async move { store.save(credentials("client-a")).await })
+            })
+            .collect();
+        for save in saves {
+            save.await.unwrap().unwrap();
+        }
+
+        let reloaded = test_service(&hub_dir);
+        for name in &names {
+            assert!(
+                reloaded
+                    .credential_store(
+                        "agent",
+                        &entry(name, "https://mcp.example.com/mcp", Some("client-a")),
+                        None,
+                    )
+                    .load()
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{name}'s record was lost to a concurrent write"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_holds_up_only_its_own_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(&dir.path().join("hub"));
+        let first = entry("first", "https://first.example.com/mcp", Some("client-a"));
+        let second = entry("second", "https://second.example.com/mcp", Some("client-a"));
+        let first_store = service.credential_store("agent", &first, None);
+        let first_again = service.credential_store("agent", &first, None);
+        let second_store = service.credential_store("agent", &second, None);
+        let refreshing = first_store.acquire_refresh_guard().await.unwrap();
+
+        tokio::select! {
+            biased;
+            _ = first_again.acquire_refresh_guard() => {
+                panic!("a second refresh of the same credentials must wait");
+            }
+            () = std::future::ready(()) => {}
+        }
+        tokio::select! {
+            biased;
+            guard = second_store.acquire_refresh_guard() => {
+                drop(guard.unwrap());
+            }
+            () = std::future::ready(()) => {
+                panic!("another server's refresh must not wait on this one");
+            }
+        }
+
+        // rmcp saves (and may clear) while holding the guard, so neither may
+        // take it again.
+        first_store.save(credentials("client-a")).await.unwrap();
+        second_store.save(credentials("client-a")).await.unwrap();
+        first_store.clear().await.unwrap();
+        drop(refreshing);
+        service.clear_credentials("agent", &first).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_refresh_token_clears_only_the_credentials_it_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(&dir.path().join("hub"));
+        let server_entry = entry("remote", "https://mcp.example.com/mcp", Some("client-a"));
+        let store = service.credential_store("agent", &server_entry, None);
+        store
+            .save(credentials_with_refresh_token("client-a", "newer"))
+            .await
+            .unwrap();
+
+        store
+            .on_refresh_token_rejected(&credentials_with_refresh_token("client-a", "older"))
+            .await
+            .unwrap();
+        assert!(
+            store.load().await.unwrap().is_some(),
+            "credentials replaced since the refresh read them must survive its rejection"
+        );
+
+        store
+            .on_refresh_token_rejected(&credentials_with_refresh_token("client-a", "newer"))
+            .await
+            .unwrap();
+        assert!(
+            store.load().await.unwrap().is_none(),
+            "the rejected credentials themselves must be cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_padded_client_id_still_matches_its_stored_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(&dir.path().join("hub"));
+        let padded = entry(
+            "remote",
+            "https://mcp.example.com/mcp",
+            Some("  client-a\n"),
+        );
+        service
+            .credential_store("agent", &padded, None)
+            .save(credentials("client-a"))
+            .await
+            .unwrap();
+        assert!(
+            service
+                .credential_store("agent", &padded, None)
+                .load()
+                .await
+                .unwrap()
+                .is_some(),
+            "the configured client ID is trimmed the same way the sign-in sends it"
         );
     }
 }

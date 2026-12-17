@@ -86,12 +86,13 @@ impl SecretStore {
             ".{ENCRYPTED_FILE}.{:08x}.residuum-tmp",
             rand::random::<u32>()
         ));
-        std::fs::write(&tmp_path, &ciphertext).map_err(|e| {
+        write_new_owner_only(&tmp_path, &ciphertext).map_err(|e| {
             FatalError::Config(format!(
                 "failed to write secrets file at {}: {e}",
                 tmp_path.display()
             ))
         })?;
+        // Unix already created it 0600; Windows needs its ACL set here.
         if let Err(error) = residuum_core::util::fs::set_file_mode_600(&tmp_path) {
             drop(std::fs::remove_file(&tmp_path));
             return Err(error);
@@ -105,6 +106,26 @@ impl SecretStore {
         }
         Ok(())
     }
+}
+
+/// Create `path`, which must not exist yet, readable only by its owner from
+/// the start, so the ciphertext is never briefly readable under the umask.
+/// A file this call created but couldn't fill is removed; one that already
+/// existed is left alone.
+fn write_new_owner_only(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        drop(std::fs::remove_file(path));
+    }
+    written
 }
 
 pub(crate) fn load_key(key_path: &Path) -> Result<[u8; 32], FatalError> {
@@ -238,6 +259,36 @@ mod tests {
         assert!(
             store.secrets.is_empty(),
             "missing file should yield empty store"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_are_owner_only_and_leave_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SecretStore::load(dir.path()).unwrap();
+        store.set("my_key", "first", dir.path()).unwrap();
+        store.set("my_key", "second", dir.path()).unwrap();
+
+        let mode = std::fs::metadata(dir.path().join(ENCRYPTED_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the secrets file must be owner-only");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".residuum-tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files were left behind: {leftovers:?}"
+        );
+        assert_eq!(
+            SecretStore::load(dir.path()).unwrap().get("my_key"),
+            Some("second")
         );
     }
 

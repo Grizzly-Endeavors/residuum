@@ -50,6 +50,7 @@ let count = 0;
 let catalogFails = 0;
 let oauthStatuses: McpOAuthServerStatus[] = [];
 let oauthRequests: string[] = [];
+let oauthProviderUrl = OAUTH_PROVIDER_URL;
 
 function oauthStatus(overrides: Partial<McpOAuthServerStatus> = {}): McpOAuthServerStatus {
   return {
@@ -57,6 +58,7 @@ function oauthStatus(overrides: Partial<McpOAuthServerStatus> = {}): McpOAuthSer
     runtime: "needs_authorization",
     authorized: false,
     pending: false,
+    connected_with_oauth: false,
     error: null,
     callback_url: "http://localhost:7700/api/agents/agent/mcp/oauth/callback",
     ...overrides,
@@ -105,6 +107,7 @@ beforeEach(() => {
   catalogFails = 0;
   oauthStatuses = [];
   oauthRequests = [];
+  oauthProviderUrl = OAUTH_PROVIDER_URL;
   agent = `servers-${String(++count)}`;
   server = fakeAgentConfig(agent, {
     mcp: JSON.stringify({ mcpServers: { files: { command: "fs-server", args: ["/data"] } } }),
@@ -125,7 +128,7 @@ beforeEach(() => {
     }
     if (url === `${oauthBase}/linear/authorize` && method === "POST") {
       oauthRequests.push(`${method} ${url}`);
-      return jsonResponse({ url: OAUTH_PROVIDER_URL, redirect_uri: oauthStatus().callback_url });
+      return jsonResponse({ url: oauthProviderUrl, redirect_uri: oauthStatus().callback_url });
     }
     if (url === `${oauthBase}/linear/cancel` && method === "POST") {
       oauthRequests.push(`${method} ${url}`);
@@ -362,6 +365,114 @@ describe("the Tool servers section", () => {
       expect(openSpy).toHaveBeenCalledWith("about:blank", "_blank");
       expect(tab.opener).toBeNull();
       expect(oauthRequests).toContain(`POST /api/agents/${agent}/mcp/oauth/linear/authorize`);
+    });
+
+    it("never sends the sign-in tab to an address that isn't a web address", async () => {
+      oauthProviderUrl = "javascript:alert(document.cookie)//";
+      const { tab } = stubPopup();
+      await open();
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+      });
+
+      await press("Sign in");
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Couldn't start signing in to linear. Its sign-in address isn't a web address, so Residuum didn't open it.",
+        );
+      });
+      expect(tab.location.replace).not.toHaveBeenCalled();
+      expect(tab.close).toHaveBeenCalled();
+      expect(oauthRequests).toContain(`POST /api/agents/${agent}/mcp/oauth/linear/cancel`);
+    });
+
+    it("keeps Sign in for a running server whose OAuth credentials were rejected", async () => {
+      configureLinear(false);
+      oauthStatuses = [
+        oauthStatus({ runtime: "running", authorized: false, connected_with_oauth: true }),
+      ];
+      await open();
+
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+      });
+      expect(screen.getByText("Sign in required")).toBeInTheDocument();
+    });
+
+    it("keeps Sign in for a server without an OAuth config whose connection failed", async () => {
+      configureLinear(false);
+      oauthStatuses = [oauthStatus({ runtime: "failed", error: "token refresh failed" })];
+      await open();
+
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+      });
+      expect(screen.getByText("Connection failed")).toBeInTheDocument();
+      expect(screen.getByText("token refresh failed")).toBeInTheDocument();
+    });
+
+    it("reads the sign-in status again when a save makes a server eligible", async () => {
+      server.files.mcp = JSON.stringify({
+        mcpServers: {
+          linear: {
+            type: "http",
+            url: "https://linear.example/mcp",
+            headers: { Authorization: "Bearer token" },
+          },
+        },
+      });
+      await open();
+      expect(oauthRequests).not.toContain(`GET /api/agents/${agent}/mcp/oauth/status`);
+      expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+
+      await press("Edit linear");
+      await type(screen.getByLabelText("Headers"), "");
+      await press("Save changes");
+
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+      });
+      expect(oauthRequests).toContain(`GET /api/agents/${agent}/mcp/oauth/status`);
+    });
+
+    it("keeps a sign-in problem on screen after the status is read again", async () => {
+      oauthProviderUrl = "javascript:alert(1)";
+      stubPopup();
+      await open();
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+      });
+      await press("Sign in");
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent("isn't a web address");
+      });
+      const reads = oauthRequests.length;
+
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => {
+        expect(oauthRequests.length).toBeGreaterThan(reads);
+      });
+      await settle();
+
+      expect(screen.getByRole("alert")).toHaveTextContent("isn't a web address");
+    });
+
+    it("accepts several scopes typed one per line", async () => {
+      await open();
+      await press("Edit linear");
+      const scopes = screen.getByLabelText("Scopes");
+
+      await type(scopes, "mcp:read\n");
+      expect(scopes).toHaveValue("mcp:read\n");
+      await type(scopes, "mcp:read\nmcp:write");
+      await press("Save changes");
+
+      await waitFor(() => {
+        expect(mcpPatches()).toEqual([
+          { mcpServers: { linear: { oauth: { scopes: ["mcp:read", "mcp:write"] } } } },
+        ]);
+      });
     });
 
     it("explains how to recover from a blocked popup without requesting authorization", async () => {

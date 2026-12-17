@@ -40,10 +40,12 @@
     args: argsText(server.args),
     env: pairsText(server.env),
     headers: pairsText(server.headers ?? {}),
+    scopes: (server.oauth?.scopes ?? []).join("\n"),
   }));
   let args = $state(typed.args);
   let env = $state(typed.env);
   let headers = $state(typed.headers);
+  let scopes = $state(typed.scopes);
   let envSkipped = $state<number[]>([]);
   let headersSkipped = $state<number[]>([]);
 
@@ -67,12 +69,12 @@
   }
 
   function setOAuthScopes(value: string): void {
-    const scopes = value
+    const list = value
       .split("\n")
       .map((scope) => scope.trim())
       .filter(Boolean);
     const oauth = { ...server.oauth };
-    if (scopes.length > 0) oauth.scopes = scopes;
+    if (list.length > 0) oauth.scopes = list;
     else delete oauth.scopes;
     updateOAuth(oauth);
   }
@@ -104,7 +106,7 @@
     error={errorFor("headers", skippedLinesProblem(headersSkipped))}
   />
   {@const oauthError = errorFor("oauth", oauthConflict)}
-  {#if oauthError}<p class="oauth-error">{oauthError}</p>{/if}
+  {#if oauthError}<p class="oauth-error" role="alert">{oauthError}</p>{/if}
   {#if !staticAuthorization || server.oauth !== undefined}
     <fieldset class="oauth">
       <legend>OAuth (optional)</legend>
@@ -134,7 +136,7 @@
         multiline
         rows={3}
         code
-        value={(server.oauth?.scopes ?? []).join("\n")}
+        bind:value={scopes}
         oninput={(event) => setOAuthScopes(event.currentTarget.value)}
         hint="One per line."
         spellcheck="false"

@@ -22,6 +22,9 @@ pub struct McpOAuthServerStatus {
     pub runtime: String,
     pub authorized: bool,
     pub pending: bool,
+    /// The running connection signed in with OAuth. With `authorized` false,
+    /// its credentials were rejected and cleared, and it needs signing in.
+    pub connected_with_oauth: bool,
     pub error: Option<String>,
     pub callback_url: String,
 }
@@ -78,6 +81,7 @@ async fn api_mcp_oauth_status(State(state): State<McpOAuthApiState>, parts: Part
             }
         };
         let snapshot = snapshots.iter().find(|server| server.name == entry.name);
+        let connected_with_oauth = snapshot.is_some_and(|server| server.connected_with_oauth);
         let (mut runtime, snapshot_error) = snapshot.map_or_else(
             || ("stopped".to_string(), None),
             |server| match &server.status {
@@ -97,6 +101,7 @@ async fn api_mcp_oauth_status(State(state): State<McpOAuthApiState>, parts: Part
             runtime,
             authorized,
             pending,
+            connected_with_oauth,
             error,
             callback_url,
         });
@@ -255,6 +260,8 @@ fn callback_url(
         .and_then(|oauth| oauth.redirect_uri.as_deref())
         .filter(|redirect| !redirect.trim().is_empty())
     {
+        residuum_mcp::validate_oauth_redirect_uri(redirect)
+            .map_err(|error| format!("The configured OAuth callback can't be used: {error}"))?;
         let parsed = url::Url::parse(redirect)
             .map_err(|error| format!("The configured OAuth callback isn't a valid URL: {error}"))?;
         let expected_path = format!("/api/agents/{}/mcp/oauth/callback", state.agent_name);
@@ -410,6 +417,7 @@ mod tests {
         assert_eq!(server.get("name").unwrap(), "remote");
         assert_eq!(server.get("runtime").unwrap(), "stopped");
         assert_eq!(server.get("authorized").unwrap(), false);
+        assert_eq!(server.get("connected_with_oauth").unwrap(), false);
         assert_eq!(
             server.get("callback_url").unwrap(),
             "http://127.0.0.1:8080/api/agents/agent/mcp/oauth/callback"
@@ -470,6 +478,57 @@ mod tests {
             .unwrap();
         assert_eq!(remote.get("error").unwrap(), &serde_json::Value::Null);
         assert_eq!(remote.get("runtime").unwrap(), "stopped");
+    }
+
+    #[tokio::test]
+    async fn status_rejects_a_configured_callback_that_authorize_would_reject() {
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let path = state.workspace_dir.join("config/mcp.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            raw.replace(
+                "\"oauth\": { \"client_id\": \"client-a\" }",
+                "\"oauth\": { \"client_id\": \"client-a\", \"redirect_uri\": \"https://hub.example/api/agents/agent/mcp/oauth/callback?leak=1\" }",
+            ),
+        )
+        .unwrap();
+        let response = mcp_oauth_api_router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/mcp/oauth/status")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let remote = status
+            .get("servers")
+            .and_then(|servers| servers.as_array())
+            .and_then(|servers| servers.first())
+            .unwrap();
+        assert_eq!(
+            remote.get("callback_url").unwrap(),
+            "",
+            "a callback with a query must not be offered"
+        );
+        assert!(
+            remote
+                .get("error")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("query"),
+            "the status must explain the same problem authorize would: {remote}"
+        );
     }
 
     #[tokio::test]

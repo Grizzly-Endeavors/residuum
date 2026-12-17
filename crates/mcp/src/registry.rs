@@ -31,6 +31,10 @@ pub struct McpServerState {
     pub args: Vec<String>,
     pub status: McpStatus,
     pub tools: Vec<ToolDefinition>,
+    /// The live connection authenticates with stored OAuth credentials. It
+    /// stays `Running` if those credentials are later rejected and cleared,
+    /// so this is what tells a signed-out OAuth server from a public one.
+    pub connected_with_oauth: bool,
 }
 
 struct TrackedServer {
@@ -52,6 +56,10 @@ impl TrackedServer {
             args: self.args.clone(),
             status: self.status.clone(),
             tools: self.tools.clone(),
+            connected_with_oauth: self
+                .client
+                .as_ref()
+                .is_some_and(McpClient::connected_with_oauth),
         }
     }
 }

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
-  import { SvelteMap, SvelteSet } from "svelte/reactivity";
+  import { onMount, tick, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import {
     cancelMcpOAuthSignIn,
     disconnectMcpOAuth,
@@ -42,9 +42,22 @@
 
   const open = new SvelteSet<string>();
   const oauthBusy = new SvelteSet<string>();
-  const oauthTabs = new SvelteMap<string, Window>();
+  // The sign-in tab of each server whose flow is still pending, so Cancel can
+  // close it.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- nothing renders from it
+  const oauthTabs = new Map<string, Window>();
+  // A save reaches the running agent a moment later, so the status is re-read
+  // for a little while after one.
+  const SETTLE_MS = 10_000;
+  let settleUntil = 0;
+  let statusRequest = 0;
+  let statusAgent: string | undefined;
+  let statusRaw: string | null = null;
   let oauthStatus = $state<Record<string, McpOAuthServerStatus>>({});
   let oauthProblem = $state("");
+  // Kept apart from oauthProblem so a later successful read clears only its
+  // own failure, never a sign-in error the user hasn't read yet.
+  let statusProblem = $state("");
   let oauthNotice = $state("");
   const oauthDirty = $derived(scope.mcpFile.dirty);
 
@@ -121,6 +134,8 @@
     return oauthStatus[server.name];
   }
 
+  // Only a server connected without OAuth (a public one) or still connecting
+  // hides the row; one that failed or lost its sign-in keeps Sign in.
   function showOAuth(server: McpServerEntry): boolean {
     if (server.transport !== "http") return false;
     if (server.oauth !== undefined) return true;
@@ -129,15 +144,21 @@
     return (
       status.runtime === "needs_authorization" ||
       status.runtime === "stopped" ||
+      status.runtime === "failed" ||
+      status.connected_with_oauth ||
       status.authorized ||
       status.pending
     );
   }
 
+  function signedOut(status: McpOAuthServerStatus | undefined): boolean {
+    return status?.runtime === "running" && status.connected_with_oauth && !status.authorized;
+  }
+
   function oauthLabel(server: McpServerEntry): string {
     const status = oauthFor(server);
     if (status?.pending) return "Signing in…";
-    if (status?.runtime === "needs_authorization") return "Sign in required";
+    if (status?.runtime === "needs_authorization" || signedOut(status)) return "Sign in required";
     if (status?.runtime === "failed") return "Connection failed";
     if (status?.runtime === "running" && status.authorized) return "Signed in · Connected";
     if (status?.runtime === "running") return "Connected";
@@ -146,20 +167,40 @@
   }
 
   async function refreshOAuth(): Promise<void> {
+    // Only the newest read applies, so a slow answer, or one for the agent
+    // shown before, never overwrites a newer status.
+    const request = ++statusRequest;
     if (
       !scope.mcpServers.some(
         (server) => server.transport === "http" && !hasStaticAuthorization(server),
       )
     ) {
       oauthStatus = {};
+      statusProblem = "";
       return;
     }
     try {
       const response = await fetchMcpOAuthStatus(scope.agent);
+      if (request !== statusRequest) return;
       oauthStatus = Object.fromEntries(response.servers.map((server) => [server.name, server]));
-      oauthProblem = "";
+      statusProblem = "";
+      for (const name of [...oauthTabs.keys()]) {
+        if (!oauthStatus[name]?.pending && !oauthBusy.has(name)) oauthTabs.delete(name);
+      }
     } catch (error) {
-      oauthProblem = userErrorMessage(error, { action: "Couldn't read MCP sign-in status." });
+      if (request !== statusRequest) return;
+      statusProblem = userErrorMessage(error, { action: "Couldn't read MCP sign-in status." });
+    }
+  }
+
+  // Only a web address may replace the blank tab: it runs with this page's
+  // origin, so a javascript: URL there would run as Residuum.
+  function isWebAddress(url: string): boolean {
+    try {
+      const { protocol } = new URL(url);
+      return protocol === "https:" || protocol === "http:";
+    } catch {
+      return false;
     }
   }
 
@@ -180,6 +221,14 @@
     oauthTabs.set(server.name, tab);
     try {
       const { url } = await startMcpOAuthSignIn(scope.agent, server.name);
+      if (!isWebAddress(url)) {
+        tab.close();
+        oauthTabs.delete(server.name);
+        oauthProblem = `Couldn't start signing in to ${server.name}. Its sign-in address isn't a web address, so Residuum didn't open it.`;
+        await cancelMcpOAuthSignIn(scope.agent, server.name);
+        await refreshOAuth();
+        return;
+      }
       tab.opener = null;
       tab.location.replace(url);
       await refreshOAuth();
@@ -231,16 +280,37 @@
     if (handoff === "connected") oauthNotice = "Signed in and connected to the MCP server.";
     if (handoff === "authorized")
       oauthNotice = "Signed in. The server will connect when its agent starts.";
-    void refreshOAuth();
     const onFocus = (): void => void refreshOAuth();
     window.addEventListener("focus", onFocus);
     const timer = window.setInterval(() => {
-      if (Object.values(oauthStatus).some((status) => status.pending)) void refreshOAuth();
+      const changing = Object.values(oauthStatus).some(
+        (status) => status.pending || status.runtime === "pending",
+      );
+      if (changing || Date.now() < settleUntil) void refreshOAuth();
     }, 2000);
     return () => {
       window.removeEventListener("focus", onFocus);
       window.clearInterval(timer);
     };
+  });
+
+  // Read the status when the section opens, when it switches to another
+  // agent, and whenever the saved server list changes (a save, or a change on
+  // disk), not just on focus.
+  $effect(() => {
+    const agent = scope.agent;
+    const raw = scope.mcpFile.raw;
+    untrack(() => {
+      if (agent !== statusAgent) {
+        oauthStatus = {};
+        oauthTabs.clear();
+      } else if (statusRaw !== null && raw !== statusRaw) {
+        settleUntil = Date.now() + SETTLE_MS;
+      }
+      statusAgent = agent;
+      statusRaw = raw;
+      void refreshOAuth();
+    });
   });
 
   function addDraft(): void {
@@ -277,6 +347,7 @@
 >
   <SettingsGroup title="Servers">
     {#if oauthProblem}<p class="oauth-message error" role="alert">{oauthProblem}</p>{/if}
+    {#if statusProblem}<p class="oauth-message error" role="alert">{statusProblem}</p>{/if}
     {#if oauthNotice}<p class="oauth-message" role="status">{oauthNotice}</p>{/if}
     {#if scope.mcpServers.length === 0}
       <EmptyState>No tool servers yet. Add one, or pick one from the catalog.</EmptyState>

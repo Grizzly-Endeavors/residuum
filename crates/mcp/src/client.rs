@@ -30,6 +30,7 @@ pub(crate) struct McpClient {
     service: RunningService<RoleClient, ClientConfig>,
     server_name: String,
     timeout: Option<Duration>,
+    connected_with_oauth: bool,
 }
 
 impl McpClient {
@@ -75,6 +76,7 @@ impl McpClient {
             service,
             server_name: entry.name.clone(),
             timeout: entry.timeout_secs.map(Duration::from_secs),
+            connected_with_oauth: false,
         })
     }
 
@@ -134,6 +136,7 @@ impl McpClient {
                 service,
                 server_name: entry.name.clone(),
                 timeout: entry.timeout_secs.map(Duration::from_secs),
+                connected_with_oauth: restored,
             });
         }
 
@@ -147,6 +150,7 @@ impl McpClient {
             service,
             server_name: entry.name.clone(),
             timeout: entry.timeout_secs.map(Duration::from_secs),
+            connected_with_oauth: false,
         })
     }
 
@@ -167,6 +171,13 @@ impl McpClient {
                 parameters: Value::Object(t.input_schema.as_ref().clone()),
             })
             .collect())
+    }
+
+    /// Whether this connection authenticates with stored OAuth credentials,
+    /// so losing them later leaves a server that needs signing in again.
+    #[must_use]
+    pub(crate) fn connected_with_oauth(&self) -> bool {
+        self.connected_with_oauth
     }
 
     #[must_use]
@@ -795,6 +806,10 @@ mod tests {
         let client = McpClient::connect(&entry, None, None, Some((&service, "agent")))
             .await
             .unwrap();
+        assert!(
+            !client.connected_with_oauth(),
+            "a public server reached without credentials doesn't use OAuth"
+        );
         assert!(client.list_tools().await.unwrap().is_empty());
         client.shutdown().await;
     }

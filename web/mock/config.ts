@@ -260,6 +260,7 @@ const mcpRoutes: readonly Route[] = [
           runtime: "stopped",
           authorized: false,
           pending: false,
+          connected_with_oauth: false,
           error: null,
           callback_url: `http://localhost:5173/api/agents/mock/mcp/oauth/callback`,
         }));
