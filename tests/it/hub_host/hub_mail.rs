@@ -1,14 +1,7 @@
-//! Mail against a real host: real agents, one running and one stopped, read,
-//! changed and written through the hub's HTTP wiring.
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
 
 use super::*;
 
-/// The thread ids of a `GET /api/hub/mail/threads` body, in order.
 fn listed(body: &str) -> Vec<String> {
     let page: Value = serde_json::from_str(body).unwrap();
     array_at(&page, "threads")
@@ -125,7 +118,7 @@ async fn mail_reads_message_times_in_the_hubs_current_timezone() {
 
 #[tokio::test]
 async fn an_active_items_text_is_read_for_a_push_and_a_moved_item_has_none() {
-    use residuum::hub::mail::active_text;
+    use residuum_hub::mail::active_text;
 
     let hub = Fixture::new(&["quiet"], "").await;
     hub.add_inbox_item("quiet", "20260930_heron");

@@ -5,11 +5,6 @@
 //!
 //! covers: residuum
 
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
-
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -23,7 +18,6 @@ fn binary_starts_without_panic() {
         .spawn()
         .expect("failed to spawn binary");
 
-    // Let the process run long enough to initialize and potentially panic
     std::thread::sleep(Duration::from_secs(2));
 
     child.kill().expect("failed to kill child process");

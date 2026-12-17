@@ -6,21 +6,18 @@
 //! covers: residuum-agent
 
 #![expect(clippy::unwrap_used, reason = "test code uses unwrap for clarity")]
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "integration tests live in tests/ directory, not inside #[cfg(test)] modules"
-)]
 
 use async_trait::async_trait;
 
-use residuum::config::{Config, HubConfig, WorkspaceLayout};
-use residuum::inference::{
+use residuum_agent::subconscious::{
+    EvalPhase, FindingKind, Severity, Subconscious, SubconsciousConfig,
+};
+use residuum_config::{Config, HubConfig, WorkspaceLayout};
+use residuum_inference::{
     CompletionOptions, HttpClientConfig, InferenceError, InferenceProvider, InferenceResponse,
     Message, SharedHttpClient, ToolDefinition,
 };
-use residuum::subconscious::{EvalPhase, FindingKind, Severity, Subconscious, SubconsciousConfig};
 
-/// Mock provider returning a fixed response; records whether it was called.
 struct CountingProvider {
     response: String,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -47,9 +44,6 @@ fn http() -> SharedHttpClient {
     SharedHttpClient::new(&HttpClientConfig::default()).unwrap()
 }
 
-/// Write an agent's `config/config.toml` and `config/providers.toml`
-/// under `dir` (the agent directory), plus a hub config beside it, and
-/// load the resulting agent `Config`.
 fn load_agent(dir: &std::path::Path, config_toml: &str) -> Config {
     let hub_dir = dir.join("hub");
     std::fs::create_dir_all(&hub_dir).unwrap();
@@ -78,7 +72,7 @@ fn build_enabled_from_config() {
     let cfg = load_agent(dir.path(), "[subconscious]\nenabled = true\n");
 
     let layout = WorkspaceLayout::new(dir.path().join("scout"));
-    let sub = Subconscious::build(&cfg, &layout, http(), residuum::bus::Publisher::noop());
+    let sub = Subconscious::build(&cfg, &layout, http(), residuum_bus::Publisher::noop());
 
     assert!(
         sub.enabled(),
@@ -98,7 +92,7 @@ fn build_disabled_when_section_absent() {
     let cfg = load_agent(dir.path(), "");
 
     let layout = WorkspaceLayout::new(dir.path().join("scout"));
-    let sub = Subconscious::build(&cfg, &layout, http(), residuum::bus::Publisher::noop());
+    let sub = Subconscious::build(&cfg, &layout, http(), residuum_bus::Publisher::noop());
 
     assert!(
         !sub.enabled(),
@@ -156,9 +150,6 @@ async fn disabled_instance_never_calls_provider() {
     let dir = tempfile::tempdir().unwrap();
     let layout = WorkspaceLayout::new(dir.path());
 
-    // A disabled instance uses a NullProvider that errors if called; the
-    // empty-transcript short-circuit and the caller's enabled() gate keep it
-    // from ever running. Here we assert the disabled state directly.
     let sub = Subconscious::disabled(layout);
     assert!(
         !sub.enabled(),

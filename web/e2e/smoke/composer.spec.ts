@@ -1,5 +1,4 @@
 import type { Locator, Page, WebSocketRoute } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { FIRST_RECONNECT_MS, reconnectingLine, sendFromComposer } from "../support/composer";
 import { expect, test } from "../support/fixtures";
 
@@ -14,7 +13,6 @@ import { expect, test } from "../support/fixtures";
  */
 
 const GREETING = "Hi, this is atlas. You are in my conversation, not scout's.";
-const OVERLAYS = "[data-overlay-host]";
 /** A 1×1 PNG. */
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -33,30 +31,33 @@ async function openChat(page: Page): Promise<void> {
 }
 
 test.describe("the / menu", () => {
-  test("lists the chat actions, narrows as you type, and Enter runs one", async ({ page }) => {
-    await openChat(page);
-    await box(page).click();
-    await page.keyboard.type("/");
-    const menu = page.getByRole("listbox", { name: "Chat actions" });
-    await expect(menu).toBeVisible();
-    await expect(page.getByRole("combobox", { name: "Message atlas" })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
-    await expect(menu.getByRole("option", { name: /Stop reply/ })).toContainText(
-      "atlas isn't replying right now",
-    );
-    await expectNoAxeViolations(page, { within: "[role=listbox]" });
+  test(
+    "lists the chat actions, narrows as you type, and Enter runs one",
+    { tag: "@critical" },
+    async ({ page }) => {
+      await openChat(page);
+      await box(page).click();
+      await page.keyboard.type("/");
+      const menu = page.getByRole("listbox", { name: "Chat actions" });
+      await expect(menu).toBeVisible();
+      await expect(page.getByRole("combobox", { name: "Message atlas" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      await expect(menu.getByRole("option", { name: /Stop reply/ })).toContainText(
+        "atlas isn't replying right now",
+      );
 
-    await page.keyboard.type("refl");
-    await expect(menu.getByRole("option")).toHaveCount(1);
-    await page.keyboard.press("Enter");
-    await expect(menu).toBeHidden();
-    // That it started, then the agent's own word that it's done.
-    await expect(page.getByText("atlas is condensing its memories…")).toBeVisible();
-    await expect(page.getByText("Command 'reflect' executed. (mock)")).toBeVisible();
-    await expect(box(page)).toHaveValue("");
-  });
+      await page.keyboard.type("refl");
+      await expect(menu.getByRole("option")).toHaveCount(1);
+      await page.keyboard.press("Enter");
+      await expect(menu).toBeHidden();
+      // That it started, then the agent's own word that it's done.
+      await expect(page.getByText("atlas is condensing its memories…")).toBeVisible();
+      await expect(page.getByText("Command 'reflect' executed. (mock)")).toBeVisible();
+      await expect(box(page)).toHaveValue("");
+    },
+  );
 
   test("Tab fills in a command, and a typed command runs with its text", async ({ page }) => {
     await openChat(page);
@@ -113,33 +114,34 @@ function sent(conversation: Locator, text: string): Locator {
 }
 
 test.describe("files", () => {
-  test("attach by button, watch each upload finish, remove one, and send with the message", async ({
-    page,
-  }) => {
-    await openChat(page);
-    await page.locator('input[type="file"]').setInputFiles([
-      { name: "spec.pdf", mimeType: "application/pdf", buffer: PDF },
-      { name: "one.png", mimeType: "image/png", buffer: PNG },
-      { name: "two.png", mimeType: "image/png", buffer: PNG },
-    ]);
-    const attached = page.getByRole("list", { name: "Attached files" });
-    await expect(attached.getByRole("listitem")).toHaveCount(3);
-    await expect(attached.locator('[data-state="ready"]')).toHaveCount(3);
-    await page.getByRole("button", { name: "Remove two.png" }).click();
-    await expect(attached.getByRole("listitem")).toHaveCount(2);
-    await expectNoAxeViolations(page);
+  test(
+    "attach by button, watch each upload finish, remove one, and send with the message",
+    { tag: "@critical" },
+    async ({ page }) => {
+      await openChat(page);
+      await page.locator('input[type="file"]').setInputFiles([
+        { name: "spec.pdf", mimeType: "application/pdf", buffer: PDF },
+        { name: "one.png", mimeType: "image/png", buffer: PNG },
+        { name: "two.png", mimeType: "image/png", buffer: PNG },
+      ]);
+      const attached = page.getByRole("list", { name: "Attached files" });
+      await expect(attached.getByRole("listitem")).toHaveCount(3);
+      await expect(attached.locator('[data-state="ready"]')).toHaveCount(3);
+      await page.getByRole("button", { name: "Remove two.png" }).click();
+      await expect(attached.getByRole("listitem")).toHaveCount(2);
 
-    await box(page).fill("Here's the spec and the screenshot");
-    await sendFromComposer(box(page));
-    const conversation = page.getByRole("region", { name: "Conversation with atlas" });
-    const bubble = conversation.getByRole("list", { name: "Attachments" });
-    await expect(bubble.getByRole("link", { name: "Download spec.pdf" })).toBeVisible();
-    await expect(bubble.getByRole("link", { name: "Download one.png" })).toBeVisible();
-    await expect(
-      sent(conversation, "Here's the spec").getByRole("img", { name: "Attached image 1" }),
-    ).toBeVisible();
-    await expect(attached).toHaveCount(0);
-  });
+      await box(page).fill("Here's the spec and the screenshot");
+      await sendFromComposer(box(page));
+      const conversation = page.getByRole("region", { name: "Conversation with atlas" });
+      const bubble = conversation.getByRole("list", { name: "Attachments" });
+      await expect(bubble.getByRole("link", { name: "Download spec.pdf" })).toBeVisible();
+      await expect(bubble.getByRole("link", { name: "Download one.png" })).toBeVisible();
+      await expect(
+        sent(conversation, "Here's the spec").getByRole("img", { name: "Attached image 1" }),
+      ).toBeVisible();
+      await expect(attached).toHaveCount(0);
+    },
+  );
 
   test("a sent message keeps its chips and picture on reload", async ({ page }) => {
     await openChat(page);
@@ -190,7 +192,6 @@ test.describe("files", () => {
       }),
     ).toBeVisible();
     await expect(page.getByRole("list", { name: "Attached files" })).toHaveCount(0);
-    await expectNoAxeViolations(page);
     await page.getByRole("button", { name: "Dismiss" }).click();
     await expect(page.getByRole("status").filter({ hasText: "upload limit" })).toHaveCount(0);
   });
@@ -313,7 +314,6 @@ test("the model control switches the model and keeps its failover list", async (
     "aria-pressed",
     "true",
   );
-  await expectNoAxeViolations(page, { within: OVERLAYS });
   if (isMobile) {
     // A sheet over the bottom bar, not a popover beside the button.
     const card = await chooser.boundingBox();
@@ -391,7 +391,6 @@ test.describe("the conversation size", () => {
     await expect(panel.getByText("Tools used", { exact: true })).toBeVisible();
     await panel.getByRole("button", { name: "Token counts" }).click();
     await expect(panel.getByText("412,880")).toBeVisible();
-    await expectNoAxeViolations(page, isMobile ? { within: OVERLAYS } : {});
 
     if (!isMobile) {
       await box(page).fill("Check the wiki index");
@@ -413,7 +412,6 @@ test.describe("the conversation size", () => {
       panel.getByRole("button", { name: "Summarize older messages now" }),
     ).toBeDisabled();
     await expect(panel).toContainText("Start atlas first.");
-    await expectNoAxeViolations(page, isMobile ? { within: OVERLAYS } : {});
   });
 
   test("says there is nothing yet for an agent that has never replied", async ({

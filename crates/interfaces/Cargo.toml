@@ -52,14 +52,6 @@ residuum-workspace = { workspace = true, features = ["test-support"] }
 residuum-memory = { workspace = true, features = ["test-support"] }
 residuum-background = { workspace = true, features = ["test-support"] }
 residuum-checkpoints = { workspace = true, features = ["test-support"] }
-ctor = { workspace = true }
 jsonschema = { workspace = true }
-rustls = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
-
-[package.metadata.cargo-shear]
-# crates/core/src/testing/crypto.rs, which lib.rs includes by #[path], uses ctor and
-# rustls. cargo-shear reads a source file only for the package whose src/ directory
-# holds it, so it never sees the use here.
-ignored = ["ctor", "rustls"]

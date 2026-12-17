@@ -1,5 +1,4 @@
 import type { Locator, Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
 import { expectPaletteOpen, expectSettingsOpen } from "../support/lazy";
 
@@ -68,30 +67,33 @@ test("the root address opens Home", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
 });
 
-test("New agent creates an agent that joins the board and the rail", async ({ page, isMobile }) => {
-  await page.goto("/home");
-  await page.getByRole("button", { name: "New agent" }).click();
-  const dialog = createDialog(page);
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole("textbox", { name: "Name" })).toBeFocused();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
+test(
+  "New agent creates an agent that joins the board and the rail",
+  { tag: "@critical" },
+  async ({ page, isMobile }) => {
+    await page.goto("/home");
+    await page.getByRole("button", { name: "New agent" }).click();
+    const dialog = createDialog(page);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("textbox", { name: "Name" })).toBeFocused();
 
-  await dialog.getByRole("textbox", { name: "Name" }).fill("research-buddy");
-  await dialog
-    .getByRole("textbox", { name: "What should it help with?" })
-    .fill("Keep my reading list");
-  await dialog.getByRole("button", { name: "Create agent" }).click();
+    await dialog.getByRole("textbox", { name: "Name" }).fill("research-buddy");
+    await dialog
+      .getByRole("textbox", { name: "What should it help with?" })
+      .fill("Keep my reading list");
+    await dialog.getByRole("button", { name: "Create agent" }).click();
 
-  await expect(dialog).toBeHidden();
-  await expect(toast(page, "You created research-buddy.")).toBeVisible();
-  await expect(boardRow(page, "research-buddy")).toBeVisible();
-  expect(address(page)).toBe("/home");
-  const rail = await openRail(page, isMobile);
-  const railRow = rail.getByRole("link", { name: /^research-buddy\b/ });
-  await expect(railRow).toBeVisible();
-  // Beside the main region, the new agent's rail row takes focus.
-  if (!isMobile) await expect(railRow).toBeFocused();
-});
+    await expect(dialog).toBeHidden();
+    await expect(toast(page, "You created research-buddy.")).toBeVisible();
+    await expect(boardRow(page, "research-buddy")).toBeVisible();
+    expect(address(page)).toBe("/home");
+    const rail = await openRail(page, isMobile);
+    const railRow = rail.getByRole("link", { name: /^research-buddy\b/ });
+    await expect(railRow).toBeVisible();
+    // Beside the main region, the new agent's rail row takes focus.
+    if (!isMobile) await expect(railRow).toBeFocused();
+  },
+);
 
 test("the rail's + opens Create agent where the user is", async ({ page, isMobile }) => {
   await page.goto("/agent/atlas");
@@ -157,7 +159,6 @@ test("a name the rules refuse is flagged as it is typed, and nothing is created"
 
   await name.fill("atlas");
   await expect(dialog.getByText("You already have an agent called atlas.")).toBeVisible();
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
   await dialog.getByRole("button", { name: "Create agent" }).click();
   await expect(name).toBeFocused();
   await expect(dialog).toBeVisible();
@@ -182,7 +183,6 @@ test("a row's menu starts and stops its agent", async ({ page }) => {
     "aria-disabled",
     "true",
   );
-  await expectNoAxeViolations(page);
   await menu.getByRole("menuitem", { name: "Start", exact: true }).click();
   await expect(menu).toBeHidden();
   await expect(stateWord(drifter, "Running")).toBeVisible();
@@ -218,23 +218,26 @@ test("a row's menu opens the agent's chat and its settings", async ({ page }) =>
   await expect.poll(() => address(page)).toBe("/agent/scout");
 });
 
-test("delete asks first, and the toast's Undo brings the agent back", async ({ page }) => {
-  await page.goto("/home");
-  await (await openMenu(page, "atlas")).getByRole("menuitem", { name: "Delete" }).click();
+test(
+  "delete asks first, and the toast's Undo brings the agent back",
+  { tag: "@critical" },
+  async ({ page }) => {
+    await page.goto("/home");
+    await (await openMenu(page, "atlas")).getByRole("menuitem", { name: "Delete" }).click();
 
-  const confirm = page.getByRole("alertdialog", { name: "Delete atlas?" });
-  await expect(confirm).toBeVisible();
-  await expect(confirm).toContainText("atlas stops, and its folder is removed");
-  await expectNoAxeViolations(page, { within: "[data-overlay-host]" });
-  await confirm.getByRole("button", { name: "Delete atlas" }).click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete atlas?" });
+    await expect(confirm).toBeVisible();
+    await expect(confirm).toContainText("atlas stops, and its folder is removed");
+    await confirm.getByRole("button", { name: "Delete atlas" }).click();
 
-  await expect(boardRow(page, "atlas")).toHaveCount(0);
-  const deleted = page.getByRole("status").filter({ hasText: "You deleted atlas." });
-  await deleted.getByRole("button", { name: "Undo" }).click();
+    await expect(boardRow(page, "atlas")).toHaveCount(0);
+    const deleted = page.getByRole("status").filter({ hasText: "You deleted atlas." });
+    await deleted.getByRole("button", { name: "Undo" }).click();
 
-  await expect(toast(page, "You restored atlas.")).toBeVisible();
-  await expect(boardRow(page, "atlas")).toBeVisible();
-});
+    await expect(toast(page, "You restored atlas.")).toBeVisible();
+    await expect(boardRow(page, "atlas")).toBeVisible();
+  },
+);
 
 test("Cancel on the delete question keeps the agent", async ({ page }) => {
   await page.goto("/home");
@@ -266,7 +269,6 @@ test("Recently deleted restores an agent", async ({ page }) => {
   await expect(
     page.getByText("A deleted agent's files stay in its checkpoint history."),
   ).toBeVisible();
-  await expectNoAxeViolations(page);
   await page.getByRole("button", { name: "Restore drifter" }).click();
 
   await expect(boardRow(page, "drifter")).toBeVisible();

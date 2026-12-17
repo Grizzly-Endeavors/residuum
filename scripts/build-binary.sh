@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Builds the residuum binary for one profile, debug or release, and leaves it at
-# target/<profile>/residuum in this checkout, wherever cargo built it. The just
-# recipes run this under `scripts/target-pool run`, so cargo builds in a pool
-# dir another build can lease once this one ends; copying the binary out before
-# the lease ends keeps it where people and scripts look for it, and lets a hub
-# started from it run without holding a pool dir.
+# target/<profile>/residuum in this checkout, wherever cargo built it. When
+# running under `target-pool run`, cargo builds in a leased pool dir; copying
+# the binary out before the lease ends keeps it where people and scripts look
+# for it, and lets a hub started from it run without holding a pool dir.
 #
 # Usage: scripts/build-binary.sh debug|release
 set -euo pipefail

@@ -6,7 +6,7 @@ FROM node:24-bookworm-slim AS web-builder
 WORKDIR /app/web
 
 COPY web/ .
-RUN npm install && npm run build
+RUN npm ci && npm run build
 
 #----- Build Stage -----
 
@@ -24,8 +24,10 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # install rust
-RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
+COPY rust-toolchain.toml .
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain none
 ENV PATH="/root/.cargo/bin:${PATH}"
+RUN rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
 
 COPY . .
 COPY --from=web-builder /app/web/dist /app/web/dist

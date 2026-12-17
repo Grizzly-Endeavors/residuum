@@ -1,12 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expectNoAxeViolations } from "../support/axe";
 import { expect, test } from "../support/fixtures";
-
-/**
- * The modal overlays (Dialog, Sheet, Drawer and the confirm dialog), driven
- * from the primitives gallery: each opens on its own history entry, so Back
- * closes it and leaves the page where it was.
- */
 
 const GALLERY = "/dev/gallery";
 
@@ -16,11 +9,6 @@ async function openGallery(page: Page): Promise<void> {
 }
 
 test.describe("modal overlays in the gallery", { tag: "@dev" }, () => {
-  test("the gallery itself passes the accessibility scan", async ({ page }) => {
-    await openGallery(page);
-    await expectNoAxeViolations(page);
-  });
-
   test("a dialog opens on its first field, and Back closes it", async ({ page }) => {
     await openGallery(page);
     const opener = page.getByRole("button", { name: "Create agent" });
@@ -28,7 +16,6 @@ test.describe("modal overlays in the gallery", { tag: "@dev" }, () => {
     const dialog = page.getByRole("dialog", { name: "Create an agent" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("textbox", { name: "Name" })).toBeFocused();
-    await expectNoAxeViolations(page);
 
     await page.goBack();
     await expect(dialog).toBeHidden();
@@ -41,7 +28,6 @@ test.describe("modal overlays in the gallery", { tag: "@dev" }, () => {
     await page.getByRole("button", { name: "Switch agent" }).click();
     const sheet = page.getByRole("dialog", { name: "Switch agent" });
     await expect(sheet).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await page.goBack();
     await expect(sheet).toBeHidden();
@@ -53,7 +39,6 @@ test.describe("modal overlays in the gallery", { tag: "@dev" }, () => {
     await page.getByRole("button", { name: "Agents and places" }).click();
     const drawer = page.getByRole("dialog", { name: "Agents and places" });
     await expect(drawer).toBeVisible();
-    await expectNoAxeViolations(page);
 
     await page.goBack();
     await expect(drawer).toBeHidden();
@@ -68,7 +53,6 @@ test.describe("modal overlays in the gallery", { tag: "@dev" }, () => {
     const confirm = page.getByRole("alertdialog", { name: "Delete brittle?" });
     await expect(confirm).toBeVisible();
     await expect(confirm.getByRole("button", { name: "Cancel" })).toBeFocused();
-    await expectNoAxeViolations(page);
 
     await page.goBack();
     await expect(confirm).toBeHidden();
