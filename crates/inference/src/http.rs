@@ -174,6 +174,30 @@ pub(crate) fn log_api_error(
 
 const INLINE_MEDIA_MIN_LEN: usize = 256;
 
+/// Prefix of an `OpenShell` credential placeholder. Inside an `OpenShell`
+/// sandbox a secret reads as `openshell:resolve:env:<NAME>`; the gateway swaps
+/// it for the real value only in request headers, and refuses (403) any
+/// request whose body carries one.
+const OPENSHELL_PLACEHOLDER: &str = "openshell:resolve:";
+
+const OPENSHELL_PLACEHOLDER_INERT: &str = "openshell-placeholder:";
+
+pub(crate) fn without_credential_placeholders(request_json: String) -> String {
+    if request_json.contains(OPENSHELL_PLACEHOLDER) {
+        request_json.replace(OPENSHELL_PLACEHOLDER, OPENSHELL_PLACEHOLDER_INERT)
+    } else {
+        request_json
+    }
+}
+
+pub(crate) fn serialize_json_body<T: serde::Serialize>(
+    request: &T,
+) -> Result<String, InferenceError> {
+    serde_json::to_string(request)
+        .map(without_credential_placeholders)
+        .map_err(|e| InferenceError::Parse(format!("failed to serialize request: {e}")))
+}
+
 pub(crate) fn without_inline_media(request_json: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(request_json) else {
         return request_json.to_string();
@@ -216,6 +240,29 @@ fn is_inline_media(text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::{ScriptedServer, Step};
+
+    #[test]
+    fn credential_placeholders_in_a_body_are_made_inert() {
+        let body = serde_json::json!({
+            "messages": [{"role": "tool", "content": "FIREWORKS_API_KEY=openshell:resolve:env:FIREWORKS_API_KEY"}]
+        })
+        .to_string();
+        let scrubbed = without_credential_placeholders(body);
+        assert!(!scrubbed.contains("openshell:resolve:"), "{scrubbed}");
+        let value: serde_json::Value = serde_json::from_str(&scrubbed).expect("still JSON");
+        assert_eq!(
+            value.pointer("/messages/0/content"),
+            Some(&serde_json::json!(
+                "FIREWORKS_API_KEY=openshell-placeholder:env:FIREWORKS_API_KEY"
+            ))
+        );
+    }
+
+    #[test]
+    fn bodies_without_placeholders_pass_through_unchanged() {
+        let body = r#"{"messages":[{"content":"openshell is fine; resolve: too"}]}"#.to_string();
+        assert_eq!(without_credential_placeholders(body.clone()), body);
+    }
 
     #[test]
     fn logged_requests_leave_out_inline_media() {
