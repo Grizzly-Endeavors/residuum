@@ -34,6 +34,7 @@ pub struct Agent {
     recent_messages: RecentMessages,
     options: CompletionOptions,
     max_tool_iterations: Option<usize>,
+    context_limit_tokens: Option<usize>,
     repeat_call_guard: residuum_config::RepeatCallGuardConfig,
     observations: Option<String>,
     recent_context: Option<String>,
@@ -99,6 +100,7 @@ impl Agent {
             recent_messages: RecentMessages::new(),
             options: config.options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             observations: None,
             recent_context: None,
@@ -184,6 +186,10 @@ impl Agent {
         self.max_tool_iterations = limit;
     }
 
+    pub fn set_context_limit_tokens(&mut self, limit: Option<usize>) {
+        self.context_limit_tokens = limit;
+    }
+
     pub fn set_repeat_call_guard(&mut self, config: residuum_config::RepeatCallGuardConfig) {
         self.repeat_call_guard = config;
     }
@@ -211,6 +217,17 @@ impl Agent {
         self.recent_messages.extend(messages);
     }
 
+    pub fn shed_seen_images(&mut self) -> usize {
+        let shed = self.recent_messages.shed_images();
+        if shed > 0 {
+            tracing::debug!(
+                images = shed,
+                "replaced images the model has seen with a text note in history"
+            );
+        }
+        shed
+    }
+
     pub fn set_last_user_message_at(&mut self, at: Option<chrono::NaiveDateTime>) {
         self.status_clock.set_last_message_at(at);
     }
@@ -225,6 +242,11 @@ impl Agent {
         let retained = self.recent_messages.last_exchanges(3);
         self.recent_messages.clear();
         self.recent_messages.prepend(retained);
+    }
+
+    pub fn drop_observed_messages(&mut self, observed: usize) {
+        self.forget_failed_turn("history trimmed after a partial observation");
+        self.recent_messages.drop_observed(observed);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -389,6 +411,7 @@ impl Agent {
             identity: &self.identity,
             options: &options,
             max_tool_iterations: self.max_tool_iterations,
+            context_limit_tokens: self.context_limit_tokens,
             repeat_call_guard: self.repeat_call_guard,
             stop_token,
             transcript_sink: None,
@@ -416,6 +439,9 @@ impl Agent {
             subconscious,
         )
         .await;
+        if result.is_ok() && !stop_token.is_cancelled() {
+            self.shed_seen_images();
+        }
         self.save_latest_breakdown(prompt_ctx).await;
         result
     }
@@ -1268,6 +1294,252 @@ mod tests {
             attachments: Vec::new(),
             context: None,
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_history_is_trimmed_before_the_provider_call() {
+        const LIMIT: usize = 20_000;
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(
+            vec![InferenceResponse::new("ok".to_string(), vec![])],
+            interrupt_tx,
+        );
+        let captured = Arc::clone(&provider.captured);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        agent.set_context_limit_tokens(Some(LIMIT));
+        agent.restore_messages(
+            (0..40)
+                .flat_map(|i| {
+                    [
+                        Message::user(format!("old question {i} {}", "x".repeat(4_000))),
+                        Message::assistant(format!("old answer {i}"), None),
+                    ]
+                })
+                .collect(),
+        );
+        let stored = agent.message_count();
+
+        let (publisher, ep) = test_bus();
+        agent
+            .process_message(
+                "the newest question",
+                &publisher,
+                Some(&ep),
+                "",
+                None,
+                &PromptContext::default(),
+                &mut interrupt_rx,
+                &[],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let calls = captured.lock().await;
+        let sent = calls.first().expect("the provider was called");
+        let sent_tokens = residuum_memory::tokens::estimate_message_tokens(sent);
+        assert!(
+            sent_tokens <= LIMIT,
+            "the request must fit the limit, was about {sent_tokens} tokens"
+        );
+        assert!(
+            !sent.iter().any(|m| m.content.contains("old question 0 ")),
+            "the oldest messages are left out"
+        );
+        assert!(
+            sent.iter().any(|m| m.content.contains("old question 39 ")),
+            "the newest history is kept"
+        );
+        assert!(
+            sent.iter()
+                .any(|m| m.content.contains("the newest question")),
+            "the turn's own message is always sent"
+        );
+        assert_eq!(
+            agent.message_count(),
+            stored + 2,
+            "leaving messages out of a request deletes none of them"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_under_the_limit_is_sent_whole() {
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(
+            vec![InferenceResponse::new("ok".to_string(), vec![])],
+            interrupt_tx,
+        );
+        let captured = Arc::clone(&provider.captured);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        agent.set_context_limit_tokens(Some(1_000_000));
+        agent.restore_messages(vec![
+            Message::user("an old question"),
+            Message::assistant("an old answer", None),
+        ]);
+
+        let (publisher, ep) = test_bus();
+        agent
+            .process_message(
+                "hello",
+                &publisher,
+                Some(&ep),
+                "",
+                None,
+                &PromptContext::default(),
+                &mut interrupt_rx,
+                &[],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let calls = captured.lock().await;
+        let sent = calls.first().expect("the provider was called");
+        assert!(
+            sent.iter().any(|m| m.content.contains("an old question")),
+            "a request inside the limit keeps its whole history"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_is_sent_once_then_history_keeps_a_note_of_it() {
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(
+            vec![
+                InferenceResponse::new("a cat".to_string(), vec![]),
+                InferenceResponse::new("ok".to_string(), vec![]),
+            ],
+            interrupt_tx,
+        );
+        let captured = Arc::clone(&provider.captured);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        let picture = residuum_inference::ImageData {
+            media_type: "image/png".to_string(),
+            data: "A".repeat(40_000),
+        };
+        let (publisher, ep) = test_bus();
+
+        for (text, images) in [
+            ("what is this?", std::slice::from_ref(&picture)),
+            ("thanks", &[][..]),
+        ] {
+            agent
+                .process_message(
+                    text,
+                    &publisher,
+                    Some(&ep),
+                    "",
+                    None,
+                    &PromptContext::default(),
+                    &mut interrupt_rx,
+                    images,
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let calls = captured.lock().await;
+        assert_eq!(
+            calls[0].iter().map(|m| m.images.len()).sum::<usize>(),
+            1,
+            "the model is sent the image in the turn that brought it"
+        );
+        assert!(
+            calls[1].iter().all(|m| m.images.is_empty()),
+            "a later turn does not carry the image again"
+        );
+        assert!(
+            calls[1]
+                .iter()
+                .any(|m| m.content.contains("[Image: image/png, 30 KB]")),
+            "a later turn still sees that there was an image"
+        );
+        assert!(
+            agent.messages_since(0).iter().all(|m| m.images.is_empty()),
+            "the history handed on for saving holds no base64"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_keeps_its_images_for_the_rerun() {
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CapturingProvider::new(vec![], interrupt_tx);
+        let mut agent = Agent::new(
+            Box::new(provider),
+            echo_registry(),
+            empty_mcp(),
+            IdentityFiles::default(),
+            AgentConfig {
+                options: CompletionOptions::default(),
+                tz: chrono_tz::UTC,
+                layout: None,
+            },
+            crate::HopCounter::new(0),
+        );
+        let picture = residuum_inference::ImageData {
+            media_type: "image/png".to_string(),
+            data: "A".repeat(40_000),
+        };
+        let (publisher, ep) = test_bus();
+
+        let result = agent
+            .process_message(
+                "what is this?",
+                &publisher,
+                Some(&ep),
+                "",
+                None,
+                &PromptContext::default(),
+                &mut interrupt_rx,
+                &[picture],
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(result.is_err(), "the provider has no answer to give");
+        assert_eq!(
+            agent.messages_since(0)[0].images.len(),
+            1,
+            "a turn that failed is run again with its image"
+        );
     }
 
     #[tokio::test]

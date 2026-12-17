@@ -11,7 +11,7 @@ use residuum_memory::merge_writer::MemoryMergeWriter;
 
 use crate::store::TranscriptLine;
 use residuum_memory::observer::{
-    ExtractedObservation, Extraction, ObserveAction, Observer, extraction_tokens,
+    ExtractedObservation, Extraction, ObserveAction, Observer, chunk_within, extraction_tokens,
 };
 use residuum_memory::recent_messages::RecentMessage;
 use residuum_memory::types::{SourceTag, Visibility};
@@ -74,70 +74,35 @@ impl SessionMemory {
         let chunks = chunk_within(tail, env.observer.force_threshold_tokens());
         let chunk_count = chunks.len();
         for (index, chunk) in chunks.into_iter().enumerate() {
-            match env.observer.extract(chunk, env.layout, conversation).await {
-                Ok(extraction) => {
-                    tracing::info!(
-                        observations = extraction.observations.len(),
-                        chunk = index + 1,
-                        chunks = chunk_count,
-                        messages = chunk.len(),
-                        "session run extracted observations"
-                    );
-                    self.extracted.extend(extraction.observations);
-                    if extraction.narrative.is_some() {
-                        self.narrative = extraction.narrative;
-                    }
-                    self.covered_through += chunk.len();
+            let shrunk = env
+                .observer
+                .extract_shrinking(chunk, env.layout, conversation)
+                .await;
+            for extraction in shrunk.extractions {
+                tracing::info!(
+                    observations = extraction.observations.len(),
+                    chunk = index + 1,
+                    chunks = chunk_count,
+                    messages = extraction.messages.len(),
+                    "session run extracted observations"
+                );
+                self.covered_through += extraction.messages.len();
+                self.extracted.extend(extraction.observations);
+                if extraction.narrative.is_some() {
+                    self.narrative = extraction.narrative;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        chunk = index + 1,
-                        chunks = chunk_count,
-                        "session observation extraction failed, leaving the rest of the transcript unstaged"
-                    );
-                    return;
-                }
+            }
+            if let Some(e) = shrunk.error {
+                tracing::warn!(
+                    error = %e,
+                    chunk = index + 1,
+                    chunks = chunk_count,
+                    "session observation extraction failed, leaving the rest of the transcript unstaged"
+                );
+                return;
             }
         }
     }
-}
-
-fn chunk_within(messages: &[RecentMessage], budget: usize) -> Vec<&[RecentMessage]> {
-    let mut chunks = Vec::new();
-    let mut rest = messages;
-    while !rest.is_empty() {
-        let mut len = fitting_len(rest, budget);
-        if within(rest.get(len..).unwrap_or_default(), budget / 4) {
-            len = rest.len();
-        }
-        let (chunk, remainder) = rest.split_at(len);
-        chunks.push(chunk);
-        rest = remainder;
-    }
-    chunks
-}
-
-fn fitting_len(messages: &[RecentMessage], budget: usize) -> usize {
-    let mut tokens = 0_usize;
-    for (i, rm) in messages.iter().enumerate() {
-        tokens = tokens.saturating_add(extraction_tokens(rm));
-        if i > 0 && tokens > budget {
-            return i;
-        }
-    }
-    messages.len()
-}
-
-fn within(messages: &[RecentMessage], limit: usize) -> bool {
-    let mut tokens = 0_usize;
-    for rm in messages {
-        tokens = tokens.saturating_add(extraction_tokens(rm));
-        if tokens > limit {
-            return false;
-        }
-    }
-    true
 }
 
 fn wrap(messages: &[TimedMessage<'_>], tz: Tz) -> Vec<RecentMessage> {

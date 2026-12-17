@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use residuum_inference::Message;
+use residuum_inference::{ImageData, Message};
 
 use crate::prefix_watch::PrefixWatch;
 use crate::turn::ModelRequest;
@@ -8,6 +8,19 @@ pub struct RecentMessages {
     messages: Vec<Message>,
     recorded_at: Vec<DateTime<Utc>>,
     prefix_watch: PrefixWatch,
+}
+
+/// The text that stands in for an image once it has been seen: its media type
+/// and approximate size, as the model and the reader of the history would
+/// otherwise have no trace of it.
+fn image_note(image: &ImageData) -> String {
+    let bytes = image.data.len() / 4 * 3;
+    let size = if bytes >= 1_000_000 {
+        format!("{}.{} MB", bytes / 1_000_000, bytes % 1_000_000 / 100_000)
+    } else {
+        format!("{} KB", bytes.div_ceil(1_000).max(1))
+    };
+    format!("[Image: {}, {size}]", image.request_media_type())
 }
 
 impl Default for RecentMessages {
@@ -47,6 +60,36 @@ impl RecentMessages {
     }
 
     #[must_use]
+    pub(crate) fn suffix_from(&self, start: usize) -> Self {
+        Self {
+            messages: self.messages.get(start..).unwrap_or_default().to_vec(),
+            recorded_at: self.recorded_at.get(start..).unwrap_or_default().to_vec(),
+            prefix_watch: PrefixWatch::default(),
+        }
+    }
+
+    pub(crate) fn shed_images(&mut self) -> usize {
+        let mut shed = 0;
+        for message in &mut self.messages {
+            if message.images.is_empty() {
+                continue;
+            }
+            let notes: Vec<String> = message.images.drain(..).map(|i| image_note(&i)).collect();
+            shed += notes.len();
+            for note in notes {
+                if !message.content.is_empty() {
+                    message.content.push('\n');
+                }
+                message.content.push_str(&note);
+            }
+        }
+        if shed > 0 {
+            self.prefix_watch.history_rewritten();
+        }
+        shed
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.messages.len()
     }
@@ -62,6 +105,33 @@ impl RecentMessages {
         self.messages.clear();
         self.recorded_at.clear();
         self.prefix_watch.history_rewritten();
+    }
+
+    pub(crate) fn note_history_rewritten(&mut self) {
+        self.prefix_watch.history_rewritten();
+    }
+
+    pub(crate) fn drop_observed(&mut self, observed: usize) {
+        if observed == 0 || self.messages.is_empty() {
+            return;
+        }
+        let retained_len = self.last_exchanges(3).len();
+        let max_drop = self.messages.len().saturating_sub(retained_len);
+        let target = observed.min(max_drop);
+        let cut = (1..=target)
+            .rev()
+            .find(|&idx| {
+                self.messages
+                    .get(idx)
+                    .is_some_and(|m| m.role == residuum_inference::Role::User)
+            })
+            .unwrap_or(0);
+        if cut > 0 {
+            self.messages.drain(..cut);
+            let ts_cut = cut.min(self.recorded_at.len());
+            self.recorded_at.drain(..ts_cut);
+            self.prefix_watch.history_rewritten();
+        }
     }
 
     pub(crate) fn watch_request(&mut self, request: &ModelRequest, within_turn: bool) {
@@ -457,6 +527,56 @@ mod tests {
         );
     }
 
+    fn png(base64_chars: usize) -> ImageData {
+        ImageData {
+            media_type: "image/png".to_string(),
+            data: "A".repeat(base64_chars),
+        }
+    }
+
+    #[test]
+    fn shedding_swaps_each_image_for_a_note_with_its_type_and_size() {
+        let mut recent = RecentMessages::new();
+        recent.push(Message::user_with_images(
+            "look at this",
+            vec![png(400_000), png(4_000_000)],
+        ));
+        recent.push(Message::tool_with_images("read", "call-1", vec![png(8)]));
+        recent.push(Message::user("no picture here"));
+
+        assert_eq!(recent.shed_images(), 3);
+
+        let messages = recent.messages();
+        assert!(messages.iter().all(|m| m.images.is_empty()));
+        assert_eq!(
+            messages[0].content,
+            "look at this\n[Image: image/png, 300 KB]\n[Image: image/png, 3.0 MB]"
+        );
+        assert_eq!(messages[1].content, "read\n[Image: image/png, 1 KB]");
+        assert_eq!(messages[2].content, "no picture here");
+        assert_eq!(recent.shed_images(), 0, "nothing is left to shed");
+    }
+
+    #[test]
+    fn an_image_with_no_caption_becomes_just_the_note() {
+        let mut recent = RecentMessages::new();
+        recent.push(Message::user_with_images("", vec![png(40)]));
+        recent.shed_images();
+        assert_eq!(recent.messages()[0].content, "[Image: image/png, 1 KB]");
+    }
+
+    #[test]
+    fn shedding_images_makes_the_next_request_s_change_expected() {
+        use crate::prefix_watch::Cause;
+
+        let mut recent = RecentMessages::new();
+        recent.push(Message::user_with_images("look", vec![png(40)]));
+        assert!(watched_causes(&mut recent).is_empty(), "the first request");
+
+        recent.shed_images();
+        assert_eq!(watched_causes(&mut recent), vec![Cause::HistoryRewritten]);
+    }
+
     #[test]
     fn a_history_changed_in_place_is_not_a_rewrite() {
         use crate::prefix_watch::Cause;
@@ -474,6 +594,28 @@ mod tests {
             watched_causes(&mut edited),
             vec![Cause::HistoryChanged],
             "a changed message nothing rewrote is a cache break"
+        );
+    }
+
+    #[test]
+    fn drop_observed_drops_leading_chunk_and_keeps_unobserved_tail() {
+        let mut recent = RecentMessages::new();
+        for i in 1..=6 {
+            push_user_msg(&mut recent, &format!("u{i}"));
+            push_assistant_msg(&mut recent, &format!("a{i}"));
+        }
+
+        recent.drop_observed(4);
+
+        let contents: Vec<&str> = recent
+            .messages()
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["u3", "a3", "u4", "a4", "u5", "a5", "u6", "a6"],
+            "chunk 1 (u1..a2) is dropped while unobserved chunks stay intact"
         );
     }
 }

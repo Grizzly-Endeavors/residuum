@@ -39,6 +39,7 @@ observer_threshold_tokens = 30000       # soft threshold: starts cooldown timer
 reflector_threshold_tokens = 22000      # measured on the observation log as the main prompt displays it
 observer_cooldown_secs = 120            # seconds to wait after soft threshold before observing
 observer_force_threshold_tokens = 60000 # hard threshold: observe immediately, bypass cooldown
+observer_failure_alert_after = 3        # consecutive observer failures before the owner and the agent are alerted
 
 # Hybrid search tuning (BM25 + vector merge).
 # [memory.search]
@@ -211,6 +212,10 @@ enabled = true
 #                             # A runaway turn is still stoppable at any time via the
 #                             # web UI's Stop button, /stop, or stop_agent — this only
 #                             # sets an automatic cutoff. Must be at least 1 when set.
+# context_limit_tokens = 200000  # the main model's context window (default: unset). A request
+#                                # estimated past 90% of it is sent without its oldest messages
+#                                # (history on disk is untouched) and you get a notice.
+#                                # Must be at least 1 when set.
 #
 # Guards against a model repeating the exact same tool call (name + byte-identical
 # arguments) over and over without the result ever changing.

@@ -36,6 +36,12 @@ If the process exits mid-run, the run's transcript is not lost: it is appended t
 - Soft threshold (`threshold_tokens`): starts a cooldown timer, fires when cooldown expires
 - Force threshold (`force_threshold_tokens`): fires immediately, bypassing cooldown
 
+The main agent's automatic and forced (`/observe`) observations split the unobserved messages into the same threshold-sized chunks a session run's extraction uses, one observer call and one episode per chunk, oldest first. Each chunk leaves `recent_messages.json` as soon as its episode is saved, so a later chunk failing leaves that chunk and the ones after it in the buffer for the next attempt (the automatic trigger backs off; `/observe` retries at once) and keeps the earlier chunks' episodes. A forced observation that stops partway reports how many messages it did summarize.
+
+When the observer model's answer comes back empty or cut off in the middle of its JSON (the model ran out of output room), the observer halves that request and retries each half, repeatedly, until the answers parse. Halving stops at a single message or at about 500 estimated tokens of extraction text, and a request still cut off at that size counts as a failure. The halves are saved in order as separate episodes, and a failure partway through keeps the halves already saved. Main-agent observation and session-run staging both do this; other failures are not retried smaller.
+
+The automatic observer backs off after a failure (one minute, doubling up to an hour) and tells the user once when a failure streak starts and once when it clears. After `observer_failure_alert_after` failures in a row (default 3), or as soon as the unobserved buffer is past the force threshold while the observer is backing off, it also raises an alarm to the owner and to the agent, once per streak (see [Notifications](notifications.md#error-and-degradation-notices)). While the observer is behind, `[agent] context_limit_tokens` (see [Turn Control](turn-control.md#context-window-limit)) keeps the main conversation's requests inside the model's window by leaving the oldest messages out of them.
+
 The thresholds compare an estimate of the unobserved messages' size, at about four characters per token. The estimate counts each message's text as the agent reads it, including its `[From: …]` sender line, its status line (see [Status Lines](#status-lines)), its reasoning text and its tool call metadata, and it counts each image as a fixed 1,600 tokens (stored images don't record their dimensions, so the provider's width-by-height estimate isn't available).
 
 **What it produces per episode (under `memory/episodes/YYYY-MM/DD/`):**
@@ -140,6 +146,10 @@ The agent's Memory settings in the web UI hold the observer and reflector thresh
 
 - `memory/recent_messages.json` persists unobserved messages across restarts (no watermark system)
 - Last-run timestamps for the observer are in-memory only; they reset on restart
+
+## Images in the Buffer
+
+An image in a message (an upload, a chat interface's attachment, or a `read_file` result) is sent to the model in the turn that brings it in. When that turn ends without failing, every image in the main conversation's history is replaced, in the message that held it, by a line of text: `[Image: image/png, 245 KB]`, the media type and the approximate size of the file. Later requests carry the line instead of the base64, and `memory/recent_messages.json` is written with the line, so a restart or the web history shows the note, not the picture. A turn that fails keeps its images, so running it again sends them. The line stays in the message for good; switching to a model that takes images does not bring the picture back, and the agent can look at the file again with `read_file` when it is still in the workspace. Replacing the images rewrites a part of the history already sent, so the next request after an image turn misses the provider's prompt cache and leaves out the reasoning written before it for providers that bind reasoning to the messages ahead of it (see [Config](config.md#model-calls-thinking-timeouts-and-streaming)); the prefix watch treats it as an expected rewrite. A `debug` log line counts the images replaced. Messages already in `recent_messages.json` with an image stay as written until the first turn after a restart, which replaces them in memory, and until the observer clears them from the file. Session turns (pulses, scheduled actions, sub-agents) keep their images in their own transcripts.
 
 ## Context Assembly
 

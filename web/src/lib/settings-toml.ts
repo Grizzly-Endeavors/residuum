@@ -66,6 +66,7 @@ export interface ConfigFields {
   agent_modify_mcp: boolean;
   agent_modify_channels: boolean;
   agent_max_tool_iterations: string;
+  agent_context_limit_tokens: string;
   agent_repeat_call_guard_enabled: boolean;
   agent_repeat_call_steer_after: string;
   agent_repeat_call_stop_after: string;
@@ -75,6 +76,7 @@ export interface ConfigFields {
   reflector_threshold_tokens: string;
   observer_cooldown_secs: string;
   observer_force_threshold_tokens: string;
+  observer_failure_alert_after: string;
   search_vector_weight: string;
   search_text_weight: string;
   search_min_score: string;
@@ -165,6 +167,7 @@ export function defaultConfigFields(): ConfigFields {
     agent_modify_mcp: true,
     agent_modify_channels: true,
     agent_max_tool_iterations: "",
+    agent_context_limit_tokens: "",
     agent_repeat_call_guard_enabled: true,
     agent_repeat_call_steer_after: "",
     agent_repeat_call_stop_after: "",
@@ -174,6 +177,7 @@ export function defaultConfigFields(): ConfigFields {
     reflector_threshold_tokens: "",
     observer_cooldown_secs: "",
     observer_force_threshold_tokens: "",
+    observer_failure_alert_after: "",
     search_vector_weight: "",
     search_text_weight: "",
     search_min_score: "",
@@ -342,6 +346,7 @@ export function parseConfigToml(raw: string, hubRaw = ""): ConfigFields {
     fields.agent_modify_mcp = bool(agent.modify_mcp, true);
     fields.agent_modify_channels = bool(agent.modify_channels, true);
     fields.agent_max_tool_iterations = str(agent.max_tool_iterations);
+    fields.agent_context_limit_tokens = str(agent.context_limit_tokens);
     fields.agent_repeat_call_guard_enabled = bool(agent.repeat_call_guard_enabled, true);
     fields.agent_repeat_call_steer_after = str(agent.repeat_call_steer_after);
     fields.agent_repeat_call_stop_after = str(agent.repeat_call_stop_after);
@@ -359,6 +364,7 @@ export function parseConfigToml(raw: string, hubRaw = ""): ConfigFields {
     fields.reflector_threshold_tokens = str(mem.reflector_threshold_tokens);
     fields.observer_cooldown_secs = str(mem.observer_cooldown_secs);
     fields.observer_force_threshold_tokens = str(mem.observer_force_threshold_tokens);
+    fields.observer_failure_alert_after = str(mem.observer_failure_alert_after);
     const search = mem.search as Record<string, unknown> | undefined;
     if (search) {
       fields.search_vector_weight = str(search.vector_weight);
@@ -830,6 +836,7 @@ export const CONFIG_FIELD_MAP: readonly FieldSpec[] = [
   { key: "agent_modify_mcp", path: ["agent", "modify_mcp"], kind: "bool", default: true },
   { key: "agent_modify_channels", path: ["agent", "modify_channels"], kind: "bool", default: true },
   { key: "agent_max_tool_iterations", path: ["agent", "max_tool_iterations"], kind: "number" },
+  { key: "agent_context_limit_tokens", path: ["agent", "context_limit_tokens"], kind: "number" },
   {
     key: "agent_repeat_call_guard_enabled",
     path: ["agent", "repeat_call_guard_enabled"],
@@ -864,6 +871,11 @@ export const CONFIG_FIELD_MAP: readonly FieldSpec[] = [
   {
     key: "observer_force_threshold_tokens",
     path: ["memory", "observer_force_threshold_tokens"],
+    kind: "number",
+  },
+  {
+    key: "observer_failure_alert_after",
+    path: ["memory", "observer_failure_alert_after"],
     kind: "number",
   },
   { key: "search_vector_weight", path: ["memory", "search", "vector_weight"], kind: "number" },
