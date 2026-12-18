@@ -409,6 +409,7 @@ impl GeminiClient {
     ) -> Result<InferenceResponse, FailedRequest> {
         let timeout_secs = self.http.timeout_secs();
         let request_json = serde_json::to_string(request)
+            .map(crate::http::without_credential_placeholders)
             .map_err(|e| InferenceError::Parse(format!("failed to serialize request: {e}")))?;
 
         debug!(
@@ -959,11 +960,13 @@ impl GeminiEmbeddingClient {
             async move {
                 debug!(model = %model, "sending gemini embed request");
 
+                let request_json = crate::http::serialize_json_body(&request_body)?;
                 let response = http
                     .client()
                     .post(&url)
                     .header(API_KEY_HEADER, &api_key)
-                    .json(&request_body)
+                    .body(request_json)
+                    .header("content-type", "application/json")
                     .send()
                     .await
                     .map_err(|e| map_request_error(e, timeout_secs))?;
@@ -1020,11 +1023,13 @@ impl GeminiEmbeddingClient {
             async move {
                 debug!(model = %model, count = batch_count, "sending gemini batch embed request");
 
+                let request_json = crate::http::serialize_json_body(&request_body)?;
                 let response = http
                     .client()
                     .post(&url)
                     .header(API_KEY_HEADER, &api_key)
-                    .json(&request_body)
+                    .body(request_json)
+                    .header("content-type", "application/json")
                     .send()
                     .await
                     .map_err(|e| map_request_error(e, timeout_secs))?;

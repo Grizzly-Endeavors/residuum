@@ -289,8 +289,9 @@ mod tests {
 
     use super::super::constants::{
         DEFAULT_DISCORD_CONTEXT_MESSAGES, DEFAULT_OBSERVER_COOLDOWN_SECS,
-        DEFAULT_OBSERVER_FORCE_THRESHOLD, DEFAULT_OBSERVER_THRESHOLD, DEFAULT_REFLECTOR_THRESHOLD,
-        DEFAULT_TEAMS_CONTEXT_MESSAGES, DEFAULT_TEAMS_PORT, DEFAULT_TELEGRAM_CONTEXT_MESSAGES,
+        DEFAULT_OBSERVER_FAILURE_ALERT_AFTER, DEFAULT_OBSERVER_FORCE_THRESHOLD,
+        DEFAULT_OBSERVER_THRESHOLD, DEFAULT_REFLECTOR_THRESHOLD, DEFAULT_TEAMS_CONTEXT_MESSAGES,
+        DEFAULT_TEAMS_PORT, DEFAULT_TELEGRAM_CONTEXT_MESSAGES,
     };
     use super::super::deserialize::{SearchConfigFile, ToolsConfigFile};
     use super::super::types::A2aVisibility;
@@ -839,6 +840,23 @@ observer_force_threshold_tokens = 50000
     }
 
     #[test]
+    fn observer_failure_alert_defaults_to_three_and_rejects_zero() {
+        let main = "[models]\nmain = \"anthropic/claude-sonnet-4-6\"\n";
+        let default_cfg = resolve_test("", main).unwrap();
+        assert_eq!(default_cfg.memory.observer_failure_alert_after, 3);
+
+        let custom_cfg =
+            resolve_test("[memory]\nobserver_failure_alert_after = 5\n", main).unwrap();
+        assert_eq!(custom_cfg.memory.observer_failure_alert_after, 5);
+
+        let zero_cfg = resolve_test("[memory]\nobserver_failure_alert_after = 0\n", main).unwrap();
+        assert_eq!(
+            zero_cfg.memory.observer_failure_alert_after, DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
+            "zero would alert on no failure at all, so it falls back to the default"
+        );
+    }
+
+    #[test]
     fn pulse_can_be_disabled() {
         let cfg = resolve_test(
             "[pulse]\nenabled = false\n",
@@ -901,6 +919,28 @@ observer_force_threshold_tokens = 50000
         .expect_err("a zero limit should be rejected at load");
         assert!(
             err.to_string().contains("max_tool_iterations"),
+            "error should name the offending setting: {err}"
+        );
+    }
+
+    #[test]
+    fn context_limit_tokens_is_unset_by_default_and_round_trips() {
+        let models = "[models]\nmain = \"anthropic/claude-sonnet-4-6\"\n";
+        let default_cfg = resolve_test("", models).unwrap();
+        assert_eq!(default_cfg.agent.context_limit_tokens, None);
+        let custom_cfg = resolve_test("[agent]\ncontext_limit_tokens = 1000000\n", models).unwrap();
+        assert_eq!(custom_cfg.agent.context_limit_tokens, Some(1_000_000));
+    }
+
+    #[test]
+    fn context_limit_tokens_of_zero_is_rejected() {
+        let err = resolve_test(
+            "[agent]\ncontext_limit_tokens = 0\n",
+            "[models]\nmain = \"anthropic/claude-sonnet-4-6\"\n",
+        )
+        .expect_err("a zero limit should be rejected at load");
+        assert!(
+            err.to_string().contains("context_limit_tokens"),
             "error should name the offending setting: {err}"
         );
     }

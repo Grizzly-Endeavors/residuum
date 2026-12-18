@@ -907,7 +907,20 @@ async fn apply_post_turn_result(
     use crate::post_turn::PostTurnResult;
     match result {
         PostTurnResult::ObservationReady => {
-            crate::memory::apply_observation_reload(agent, layout).await;
+            crate::memory::apply_observation_reload(
+                agent,
+                layout,
+                crate::memory::ObservationOutcome::Complete,
+            )
+            .await;
+        }
+        PostTurnResult::PartialObservationReady { observed } => {
+            crate::memory::apply_observation_reload(
+                agent,
+                layout,
+                crate::memory::ObservationOutcome::Partial { observed },
+            )
+            .await;
         }
         PostTurnResult::ReflectionReady => {
             if let Err(e) = agent.reload_observations(layout).await {
@@ -915,11 +928,12 @@ async fn apply_post_turn_result(
             }
         }
         PostTurnResult::IdleObservationReady {
-            reload_needed,
+            observation,
+            reflected,
             continuation,
         } => {
-            if reload_needed {
-                crate::memory::apply_observation_reload(agent, layout).await;
+            if observation.any_observed() || reflected {
+                crate::memory::apply_observation_reload(agent, layout, observation).await;
             }
             idle::apply_idle_continuation(agent, &continuation);
         }

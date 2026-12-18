@@ -21,9 +21,13 @@ pub(crate) struct IdleContinuation {
 
 pub(crate) enum PostTurnResult {
     ObservationReady,
+    PartialObservationReady {
+        observed: usize,
+    },
     ReflectionReady,
     IdleObservationReady {
-        reload_needed: bool,
+        observation: memory::ObservationOutcome,
+        reflected: bool,
         continuation: IdleContinuation,
     },
     SubconsciousNotes(Vec<String>),
@@ -199,24 +203,28 @@ impl MemoryWorker {
             )
         };
         let shutdown = &self.coalescer.shutdown;
-        let observed = match observe {
+        let observation = match observe {
             Some(ObserveMode::Automatic) => memory::execute_observation(&mem, shutdown).await,
             Some(ObserveMode::Forced) => memory::execute_forced_observation(&mem, shutdown).await,
-            None => false,
+            None => memory::ObservationOutcome::None,
         };
         let reflected = reflect && memory::execute_forced_reflection(&mem, shutdown).await;
         let continuation = lock(&self.idle_continuation).take();
         let result = if let Some(continuation) = continuation {
             PostTurnResult::IdleObservationReady {
-                reload_needed: observed || reflected,
+                observation,
+                reflected,
                 continuation,
             }
-        } else if observed {
-            PostTurnResult::ObservationReady
-        } else if reflected {
-            PostTurnResult::ReflectionReady
         } else {
-            return;
+            match observation {
+                memory::ObservationOutcome::Complete => PostTurnResult::ObservationReady,
+                memory::ObservationOutcome::Partial { observed } => {
+                    PostTurnResult::PartialObservationReady { observed }
+                }
+                memory::ObservationOutcome::None if reflected => PostTurnResult::ReflectionReady,
+                memory::ObservationOutcome::None => return,
+            }
         };
         if self.result_tx.send(result).is_err() {
             tracing::debug!(

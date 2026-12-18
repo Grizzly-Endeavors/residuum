@@ -3,6 +3,7 @@ residuum_core::install_test_crypto!();
 
 pub mod auto_mode;
 pub mod context;
+mod context_limit;
 mod core;
 pub mod hop;
 mod prefix_watch;

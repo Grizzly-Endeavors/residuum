@@ -10,6 +10,7 @@ pub(super) struct CreateAgentArgs {
     pub provider: Box<dyn residuum_inference::InferenceProvider>,
     pub options: residuum_inference::CompletionOptions,
     pub max_tool_iterations: Option<usize>,
+    pub context_limit_tokens: Option<usize>,
     pub repeat_call_guard: residuum_config::RepeatCallGuardConfig,
     pub tools: ToolRegistry,
     pub identity: IdentityFiles,
@@ -36,6 +37,7 @@ pub(super) async fn create_agent(
         args.hop_counter,
     );
     agent.set_max_tool_iterations(args.max_tool_iterations);
+    agent.set_context_limit_tokens(args.context_limit_tokens);
     agent.set_repeat_call_guard(args.repeat_call_guard);
     if let Err(err) = agent.reload_observations(layout).await {
         tracing::warn!(error = %err, "observation loading degraded");
@@ -147,6 +149,7 @@ mod tests {
                 provider: Box::new(residuum_inference::NullProvider),
                 options: residuum_inference::CompletionOptions::default(),
                 max_tool_iterations: None,
+                context_limit_tokens: None,
                 repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
                 tools: residuum_agent::ToolRegistry::new(),
                 identity: IdentityFiles::default(),

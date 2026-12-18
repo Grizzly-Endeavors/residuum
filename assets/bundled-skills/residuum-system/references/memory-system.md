@@ -15,6 +15,10 @@ Fires after agent turns when accumulated unobserved message tokens exceed a thre
 - **Soft threshold** (`threshold_tokens`): starts a cooldown timer; fires when cooldown expires.
 - **Force threshold** (`force_threshold_tokens`): fires immediately, bypassing cooldown.
 
+Observation splits the unobserved messages into chunks that each fit the force threshold, oldest first: one observer call and one episode per chunk. Each chunk leaves `recent_messages.json` once its episode is saved, so a later chunk failing leaves that chunk and the ones after it for the next attempt. When the observer's answer comes back empty or cut off mid-JSON, it halves that request and retries each half (down to one message or about 500 tokens) before the attempt counts as a failure.
+
+After `[memory] observer_failure_alert_after` failures in a row (default 3), or once the unobserved buffer is past the force threshold while the observer is backing off, the owner gets an error and you get a `[Memory Alert]` message, once per failure streak. The owner can fix the observer's model in Settings or send `/observe` to retry. While the observer is behind, `[agent] context_limit_tokens` (the main model's context window in tokens; unset by default) keeps your requests inside the model's window: a request estimated past 90% of it is sent without its oldest messages, which stay in your history and still go to the observer. The owner gets a notice once per turn that does this.
+
 The thresholds compare an estimate of the unobserved messages' size, at about four characters per token. The estimate counts each message's text as the agent reads it, including its `[From: …]` sender line, its status line, its reasoning text and its tool call metadata, and it counts each image as a fixed 1,600 tokens (stored images don't record their dimensions, so the provider's width-by-height estimate isn't available).
 
 The main agent's own cycle runs off the event loop in a background worker, so it never delays the next message, a stop, or a shutdown — at most one cycle runs at a time, and a trigger arriving mid-cycle coalesces into one follow-up rather than stacking. The `/observe` and `/reflect` chat commands run through the same worker and answer with a notice when they finish. Memory can be "one step stale" as a result: a turn that starts before a still-running cycle finishes sees the pre-cycle context. The observer calls an LLM to extract a structured `Episode` from recent messages. Each episode produces three files under `memory/episodes/YYYY-MM/DD/`:
@@ -74,6 +78,10 @@ A workbench artifact runs the same search via `GET /api/agents/<agent>/memory/se
 ## Thinking
 
 An assistant message may carry the model's reasoning as `thinking` blocks (readable `text`, plus an opaque `signature` or encrypted block some providers need replayed). `recent_messages.json` and session transcripts keep the blocks whole; episode transcripts keep the readable text only. The observer, reflector, search index and `memory_get` never include it. The token estimates behind the observer thresholds count its readable text. If you read `recent_messages.json` directly, ignore the `signature`, `redacted`, `part` and `origin` fields (`origin` names the provider and model that produced a block, so a provider replays only its own).
+
+## Images in the Buffer
+
+An image in a message (an upload, a chat attachment, or a `read_file` result) is sent to the model in the turn that brings it in. When that turn ends without failing, every image in your main conversation's history is replaced, in the message that held it, by a line like `[Image: image/png, 245 KB]` (media type and approximate size). Later requests and `recent_messages.json` carry the line, not the base64. A failed turn keeps its images so it can run again. The picture does not come back when the model changes; use `read_file` on the file again if it is still in the workspace. Replacing images rewrites history already sent, so the next request after an image turn misses the provider's prompt cache. Session turns keep their images in their own transcripts.
 
 ## Status Lines
 

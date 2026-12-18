@@ -186,6 +186,32 @@ pub(super) fn message_activity(text: &str) -> serde_json::Value {
     })
 }
 
+/// A message carrying one picture inline, as a base64 data URI, with `text`
+/// as its caption when there is any. Teams shows this in personal chats,
+/// group chats and channels without any Graph permission.
+pub(super) fn image_activity(
+    text: &str,
+    name: &str,
+    media_type: &str,
+    data_uri: &str,
+) -> serde_json::Value {
+    let mut activity = serde_json::json!({
+        "type": "message",
+        "attachments": [{
+            "contentType": media_type,
+            "contentUrl": data_uri,
+            "name": name,
+        }],
+    });
+    if !text.is_empty()
+        && let Some(fields) = activity.as_object_mut()
+    {
+        fields.insert("textFormat".to_string(), "markdown".into());
+        fields.insert("text".to_string(), text.into());
+    }
+    activity
+}
+
 pub(super) fn typing_activity() -> serde_json::Value {
     serde_json::json!({ "type": "typing" })
 }
@@ -203,5 +229,42 @@ mod tests {
             ),
             "https://smba.trafficmanager.net/amer/v3/conversations/19%3Aabc%40thread.tacv2%3Bmessageid%3D17/activities"
         );
+    }
+
+    #[test]
+    fn image_activity_attaches_the_picture_with_its_caption() {
+        let activity = image_activity(
+            "Here's the page.",
+            "page.png",
+            "image/png",
+            "data:image/png;base64,cG5nIQ==",
+        );
+
+        assert_eq!(
+            activity,
+            serde_json::json!({
+                "type": "message",
+                "textFormat": "markdown",
+                "text": "Here's the page.",
+                "attachments": [{
+                    "contentType": "image/png",
+                    "contentUrl": "data:image/png;base64,cG5nIQ==",
+                    "name": "page.png",
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn image_activity_without_a_caption_has_no_text() {
+        let activity = image_activity(
+            "",
+            "page.png",
+            "image/png",
+            "data:image/png;base64,cG5nIQ==",
+        );
+
+        assert!(activity.get("text").is_none(), "{activity}");
+        assert!(activity.get("textFormat").is_none(), "{activity}");
     }
 }

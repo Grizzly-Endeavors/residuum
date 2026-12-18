@@ -30,12 +30,42 @@ pub(super) struct ObserverParseResult {
     pub(super) narrative: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct ObserverTruncated {
+    detail: String,
+}
+
+impl std::fmt::Display for ObserverTruncated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "observer response was cut off before its JSON was complete: {}",
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for ObserverTruncated {}
+
+fn strip_observer_code_fences(content: &str) -> &str {
+    let stripped = residuum_inference::strip_code_fences(content);
+    // An unclosed opening fence (e.g. "```json\n{\"observations\":...") means the
+    // model was cut off before the closing fence; strip the opening line so
+    // serde_json reaches EOF instead of failing on the leading backtick.
+    if let Some(rest) = stripped.strip_prefix("```")
+        && let Some((_, after_line)) = rest.split_once('\n')
+    {
+        return after_line.trim();
+    }
+    stripped
+}
+
 pub(super) fn parse_observer_response(
     response: &InferenceResponse,
     tz: Tz,
 ) -> anyhow::Result<ObserverParseResult> {
     let content = response.content.trim();
-    let json_str = residuum_inference::strip_code_fences(content);
+    let json_str = strip_observer_code_fences(content);
 
     if let Ok(typed) = serde_json::from_str::<ObserverJsonResponse>(json_str) {
         let extractions = typed_items_to_extractions(&typed.observations, tz);
@@ -58,7 +88,13 @@ pub(super) fn parse_observer_response(
 
     tracing::debug!("observer structured output failed, falling back to value-based parsing");
     let value: serde_json::Value = serde_json::from_str(json_str).map_err(|e| {
-        anyhow::anyhow!("failed to parse observer response as JSON: {e}\nresponse: {content}")
+        if e.is_eof() || response.was_truncated() {
+            anyhow::Error::new(ObserverTruncated {
+                detail: format!("{e}\nresponse: {content}"),
+            })
+        } else {
+            anyhow::anyhow!("failed to parse observer response as JSON: {e}\nresponse: {content}")
+        }
     })?;
 
     let (items, narrative) = if let Some(arr) = value.as_array() {
@@ -166,4 +202,47 @@ pub(super) fn parse_extraction_items(
     }
 
     extractions
+}
+
+#[cfg(test)]
+mod tests {
+    use residuum_inference::{InferenceResponse, StopReason};
+
+    use super::*;
+
+    fn response(content: &str, stop_reason: Option<StopReason>) -> InferenceResponse {
+        let mut resp = InferenceResponse::new(content.to_string(), Vec::new());
+        resp.stop_reason = stop_reason;
+        resp
+    }
+
+    #[test]
+    fn truncated_fenced_json_reports_observer_truncated() {
+        let resp = response(
+            "```json\n{\"observations\":[{\"timestamp\":\"2026-03-01 12:00\",\"content\":\"cut off mid-string",
+            None,
+        );
+        let err = parse_observer_response(&resp, chrono_tz::UTC)
+            .err()
+            .expect("truncated fenced JSON must fail");
+        assert!(
+            err.downcast_ref::<ObserverTruncated>().is_some(),
+            "expected ObserverTruncated, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn max_tokens_finish_reason_reports_observer_truncated() {
+        let resp = response(
+            "{\"observations\": [not valid json",
+            Some(StopReason::MaxTokens),
+        );
+        let err = parse_observer_response(&resp, chrono_tz::UTC)
+            .err()
+            .expect("max_tokens malformed JSON must fail");
+        assert!(
+            err.downcast_ref::<ObserverTruncated>().is_some(),
+            "expected ObserverTruncated, got: {err:#}"
+        );
+    }
 }

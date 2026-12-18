@@ -191,6 +191,10 @@ impl OllamaClient {
             "sending ollama completion request"
         );
 
+        let request_json = serde_json::to_string(request)
+            .map(crate::http::without_credential_placeholders)
+            .map_err(|e| InferenceError::Parse(format!("failed to serialize request: {e}")))?;
+
         let client = if sink.is_some() {
             self.http.streaming_client()
         } else {
@@ -198,7 +202,8 @@ impl OllamaClient {
         };
         let mut req_builder = client
             .post(format!("{}/api/chat", self.base_url))
-            .json(request);
+            .body(request_json)
+            .header("content-type", "application/json");
         if let Some(key) = &self.api_key {
             req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
         }
@@ -701,7 +706,12 @@ impl EmbeddingProvider for OllamaEmbeddingClient {
 
                 debug!(model = %model, count = texts.len(), "sending ollama embed request");
 
-                let mut req_builder = http.client().post(&url).json(&request);
+                let request_json = crate::http::serialize_json_body(&request)?;
+                let mut req_builder = http
+                    .client()
+                    .post(&url)
+                    .body(request_json)
+                    .header("content-type", "application/json");
 
                 if let Some(ref key) = api_key {
                     req_builder = req_builder.header("Authorization", format!("Bearer {key}"));

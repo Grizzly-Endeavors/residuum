@@ -23,7 +23,9 @@ use residuum_workspace::identity::IdentityFiles;
 
 use super::context::{
     MemoryContext, PromptContext, RequestLayout, StatusClock, assemble_system_prompt,
+    compute_context_breakdown,
 };
+use super::context_limit::{plan_trim, trim_threshold};
 use super::hop::HopCounter;
 use super::recent_messages::RecentMessages;
 use super::stream::{ChannelSink, DeltaCoalescer, DiscardSink, StreamPiece};
@@ -463,6 +465,10 @@ pub struct TurnResources<'a> {
     /// Cancel / `stop_agent` is the intended safety valve for a runaway
     /// turn. See [`residuum_config::AgentAbilitiesConfig::max_tool_iterations`].
     pub max_tool_iterations: Option<usize>,
+    /// The model's context window in tokens. A request estimated past 90% of
+    /// it is sent without its oldest messages. `None` never trims; a session's
+    /// turn passes `None`.
+    pub context_limit_tokens: Option<usize>,
     /// Guards against a model repeating the exact same tool call over and
     /// over. See [`residuum_config::AgentAbilitiesConfig::repeat_call_guard`].
     pub repeat_call_guard: residuum_config::RepeatCallGuardConfig,
@@ -910,7 +916,112 @@ async fn finish_turn_with_notice(
     Ok(vec![notice])
 }
 
+/// What the context-limit guard keeps across one turn's model calls.
+struct ContextGuard {
+    /// Index in history of the message that started the turn; the guard
+    /// never leaves out that message or anything after it.
+    turn_start: usize,
+    /// Whether the turn has already told the user its requests are trimmed.
+    reported: bool,
+}
+
+/// How a request is cut down to fit the model's context window.
+struct ContextTrim {
+    /// Index in history of the first message the request keeps.
+    start: usize,
+    /// The request's estimated tokens before the cut.
+    estimated: usize,
+    /// The model's context window.
+    limit: usize,
+    /// Whether the cut is estimated to bring the request under the threshold.
+    enough: bool,
+}
+
+/// Decide whether `request` is too large for the model's context window and,
+/// if so, where in history a smaller one starts. History itself is never
+/// changed: the older messages stay in the buffer and on disk, and the
+/// observer still takes them.
+fn plan_context_trim(
+    request: &ModelRequest,
+    resources: &TurnResources<'_>,
+    recent_messages: &RecentMessages,
+    guard: &mut ContextGuard,
+) -> Option<ContextTrim> {
+    let limit = resources.context_limit_tokens?;
+    let estimated = compute_context_breakdown(request, resources.provider).total_tokens;
+    let threshold = trim_threshold(limit);
+    if estimated <= threshold {
+        return None;
+    }
+    let plan = plan_trim(
+        recent_messages.messages(),
+        guard.turn_start,
+        estimated - threshold,
+    );
+    let Some(plan) = plan else {
+        if !std::mem::replace(&mut guard.reported, true) {
+            tracing::warn!(
+                estimated_tokens = estimated,
+                context_limit_tokens = limit,
+                "request is estimated past the model's context window and has no older messages to leave out"
+            );
+        }
+        return None;
+    };
+    Some(ContextTrim {
+        start: plan.start,
+        estimated,
+        limit,
+        enough: plan.enough,
+    })
+}
+
+/// Tell the user, once per turn, that this turn's requests leave out the
+/// oldest messages because the conversation has outgrown the model.
+async fn notice_context_trimmed(
+    events: &EventContext<'_>,
+    trim: &ContextTrim,
+    estimated_after: usize,
+    reported: &mut bool,
+) {
+    if std::mem::replace(reported, true) {
+        return;
+    }
+    tracing::warn!(
+        dropped_messages = trim.start,
+        estimated_before = trim.estimated,
+        estimated_after,
+        context_limit_tokens = trim.limit,
+        fits = trim.enough,
+        "request is past the model's context window; left out the oldest messages"
+    );
+    let still_large = if trim.enough {
+        ""
+    } else {
+        " This turn alone is still large enough that the model may turn it away."
+    };
+    let notice = format!(
+        "This conversation has outgrown the model's context window, so the {} oldest messages \
+         were left out of this request. Nothing was deleted. Memory may be behind: check the \
+         memory model in Settings, or send /observe.{still_large}",
+        trim.start
+    );
+    if let Err(e) = events
+        .publisher
+        .publish(
+            topics::Notification(NotifyName::from(SYSTEM_CHANNEL)),
+            NoticeEvent::new(notice),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "failed to publish context-trimmed notice");
+    }
+}
+
 /// Build the request for one loop iteration and make the model call.
+///
+/// A main-agent request estimated past 90% of the configured context window
+/// is built from the history without its oldest messages instead.
 ///
 /// Returns the response and whether it streamed to the main conversation,
 /// or `None` when the user stopped the turn during the call; the stop note
@@ -922,8 +1033,9 @@ async fn request_model_response(
     recent_messages: &mut RecentMessages,
     events: &EventContext<'_>,
     call: u32,
+    guard: &mut ContextGuard,
 ) -> anyhow::Result<Option<(InferenceResponse, bool)>> {
-    let request = build_model_request(
+    let mut request = build_model_request(
         resources.identity,
         recent_messages,
         memory_ctx,
@@ -933,6 +1045,41 @@ async fn request_model_response(
         resources.options,
     )
     .await;
+    if let Some(mut trim) = plan_context_trim(&request, resources, recent_messages, guard) {
+        let threshold = trim_threshold(trim.limit);
+        let mut estimated_after;
+        loop {
+            request = build_model_request(
+                resources.identity,
+                &recent_messages.suffix_from(trim.start),
+                memory_ctx,
+                prompt_ctx,
+                resources.tools,
+                resources.mcp_registry,
+                resources.options,
+            )
+            .await;
+            estimated_after = compute_context_breakdown(&request, resources.provider).total_tokens;
+            if estimated_after <= threshold || trim.start >= guard.turn_start {
+                trim.enough = estimated_after <= threshold;
+                break;
+            }
+            let Some(next) = plan_trim(
+                recent_messages
+                    .messages()
+                    .get(trim.start..)
+                    .unwrap_or_default(),
+                guard.turn_start.saturating_sub(trim.start),
+                estimated_after - threshold,
+            ) else {
+                trim.enough = false;
+                break;
+            };
+            trim.start += next.start;
+        }
+        recent_messages.note_history_rewritten();
+        notice_context_trimmed(events, &trim, estimated_after, &mut guard.reported).await;
+    }
     recent_messages.watch_request(&request, call > 0);
 
     match call_model(resources, events, &request, call).await? {
@@ -1001,6 +1148,10 @@ pub async fn execute_turn(
     let mut repeat_guard = RepeatCallGuard::new();
     let mut images_noticed = false;
     let mut thinking_drop_noticed = false;
+    let mut context_guard = ContextGuard {
+        turn_start,
+        reported: false,
+    };
 
     let mut iteration: usize = 0;
     loop {
@@ -1034,6 +1185,7 @@ pub async fn execute_turn(
             recent_messages,
             events,
             call,
+            &mut context_guard,
         )
         .await?
         else {
@@ -1575,11 +1727,23 @@ async fn execute_mcp_tool(
         .resolve_tool(&tool_call.name);
     let handle = resolved?;
     let call = handle.call_tool(&tool_call.name, tool_call.arguments.clone());
-    tokio::select! {
+    let mut result = tokio::select! {
         biased;
-        () = resources.stop_token.cancelled() => Ok(ToolResult::cancelled(CANCELLED_WHILE_RUNNING)),
-        r = call => r,
+        () = resources.stop_token.cancelled() => return Ok(ToolResult::cancelled(CANCELLED_WHILE_RUNNING)),
+        r = call => r?,
+    };
+    if !result.images.is_empty()
+        && let Some(store) = resources.tools.result_store()
+    {
+        let notes = store
+            .save_images(&result.images, &tool_call.name, &tool_call.id)
+            .await;
+        if !result.output.is_empty() {
+            result.output.push('\n');
+        }
+        result.output.push_str(&notes);
     }
+    Ok(result)
 }
 
 /// Dispatch a tool call and flatten its outcome into the output text,
@@ -2525,6 +2689,7 @@ mod tests {
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -2606,6 +2771,7 @@ mod tests {
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -2651,6 +2817,17 @@ mod tests {
         mcp_registry: &SharedMcpRegistry,
         name: &str,
     ) -> String {
+        record_one_tool_message(tools, mcp_registry, name)
+            .await
+            .content
+    }
+
+    /// Like [`record_one_tool_call`], returning the whole recorded message.
+    async fn record_one_tool_message(
+        tools: &ToolRegistry,
+        mcp_registry: &SharedMcpRegistry,
+        name: &str,
+    ) -> Message {
         let tool_call = ToolCall {
             id: "call-1".to_string(),
             name: name.to_string(),
@@ -2669,6 +2846,7 @@ mod tests {
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -2694,7 +2872,7 @@ mod tests {
             .first()
             .expect("a tool-result message should have been recorded");
         assert_eq!(msg.role, Role::Tool);
-        msg.content.clone()
+        msg.clone()
     }
 
     /// The one file a store holds after a single offloaded result.
@@ -2862,6 +3040,102 @@ done
         mcp_registry.write().await.disconnect_all().await;
     }
 
+    /// A 1×1 PNG, base64-encoded as an MCP image block carries it.
+    #[cfg(unix)]
+    const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    /// A stdio MCP server, as a `sh` script, offering one tool, `screenshot`,
+    /// that answers the way a browser server's screenshot tool does: a line
+    /// of text naming a file on the server's own machine, then the picture
+    /// as an image block (`$1` is the base64 PNG).
+    #[cfg(unix)]
+    const SCREENSHOT_MCP_SERVER: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | grep -o '"id":[0-9]*' | head -n 1 | cut -d: -f2)
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"browser","version":"1.0.0"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"screenshot","description":"screenshot the page","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Took the screenshot and saved it as /remote/page.png"},{"type":"image","data":"%s","mimeType":"image/png"}],"isError":false}}\n' "$id" "$1" ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_tool_saves_an_mcp_image_and_names_its_file() {
+        use base64::Engine as _;
+
+        let entry = residuum_mcp::McpServerEntry {
+            name: "browser".to_string(),
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                SCREENSHOT_MCP_SERVER.to_string(),
+                "sh".to_string(),
+                PIXEL_PNG.to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            transport: residuum_mcp::McpTransport::Stdio,
+            headers: std::collections::BTreeMap::new(),
+            timeout_secs: None,
+            oauth: None,
+        };
+        let mcp_registry = residuum_mcp::McpRegistry::new_shared();
+        let report = Box::pin(wait::guarded("the fake MCP server to connect", async {
+            mcp_registry
+                .write()
+                .await
+                .reconcile_and_connect(&[entry])
+                .await
+        }))
+        .await;
+        assert!(
+            report.failures.is_empty(),
+            "the fake MCP server should connect: {:?}",
+            report.failures
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::ToolResultStore::new(dir.path(), "scout");
+        let mut tools = ToolRegistry::new();
+        tools.set_result_store(store.clone());
+
+        let message = wait::guarded(
+            "the MCP tool call to be recorded",
+            record_one_tool_message(&tools, &mcp_registry, "screenshot"),
+        )
+        .await;
+
+        let saved = only_saved_result(&store);
+        assert_eq!(
+            saved.extension().and_then(|e| e.to_str()),
+            Some("png"),
+            "{}",
+            saved.display()
+        );
+        assert_eq!(
+            std::fs::read(&saved).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(PIXEL_PNG)
+                .unwrap(),
+            "the file holds the picture the server sent"
+        );
+        assert_eq!(
+            message.content,
+            format!(
+                "Took the screenshot and saved it as /remote/page.png\n[Image saved at {}. To \
+                 send it to someone, pass this path as send_message's file_path.]",
+                saved.display()
+            )
+        );
+        assert_eq!(message.images.len(), 1, "the model still sees the picture");
+
+        mcp_registry.write().await.disconnect_all().await;
+    }
+
     /// Run `counting_tool` once through `execute_tool` with an Auto Mode
     /// that denies "Running the counting tool", against a decision model
     /// answering `deny_0` with `probability` (or an unreachable one when
@@ -2935,6 +3209,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3012,6 +3287,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3086,6 +3362,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3179,6 +3456,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3706,6 +3984,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3803,6 +4082,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -3925,6 +4205,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4015,6 +4296,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4100,6 +4382,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig {
                 enabled: true,
                 steer_after: 3,
@@ -4186,6 +4469,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig {
                 enabled: true,
                 steer_after: 3,
@@ -4271,6 +4555,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig {
                 enabled: false,
                 steer_after: 3,
@@ -4366,6 +4651,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4482,6 +4768,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,
@@ -4612,6 +4899,7 @@ done
             identity: &identity,
             options: &options,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: residuum_config::RepeatCallGuardConfig::default(),
             stop_token: &stop_token,
             transcript_sink: None,

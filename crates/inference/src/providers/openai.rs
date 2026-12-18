@@ -431,6 +431,7 @@ impl OpenAiClient {
     ) -> Result<InferenceResponse, FailedRequest> {
         let timeout_secs = self.http.timeout_secs();
         let request_json = serde_json::to_string(request)
+            .map(crate::http::without_credential_placeholders)
             .map_err(|e| InferenceError::Parse(format!("failed to serialize request: {e}")))?;
 
         debug!(model = %request.model, "sending openai completion request");
@@ -1296,7 +1297,12 @@ impl EmbeddingProvider for OpenAiEmbeddingClient {
 
                 debug!(model = %model, count = texts.len(), "sending openai embed request");
 
-                let mut req_builder = http.client().post(&url).json(&request);
+                let request_json = crate::http::serialize_json_body(&request)?;
+                let mut req_builder = http
+                    .client()
+                    .post(&url)
+                    .body(request_json)
+                    .header("content-type", "application/json");
 
                 if let Some(ref key) = api_key {
                     req_builder = req_builder.header("Authorization", format!("Bearer {key}"));

@@ -20,11 +20,11 @@ use super::constants::{
     DEFAULT_IDLE_TIMEOUT_SCHEDULED_MINUTES, DEFAULT_IDLE_TIMEOUT_SPAWNED_MINUTES,
     DEFAULT_LEARNING_COOLDOWN_MINUTES, DEFAULT_LEARNING_NUDGE_AFTER_TURNS,
     DEFAULT_MAX_CONCURRENT_BACKGROUND, DEFAULT_OBSERVER_COOLDOWN_SECS,
-    DEFAULT_OBSERVER_FORCE_THRESHOLD, DEFAULT_OBSERVER_THRESHOLD, DEFAULT_REFLECTOR_THRESHOLD,
-    DEFAULT_REPEAT_CALL_STEER_AFTER, DEFAULT_REPEAT_CALL_STOP_AFTER,
-    DEFAULT_SEARCH_CANDIDATE_MULTIPLIER, DEFAULT_SEARCH_MIN_SCORE, DEFAULT_SEARCH_TEMPORAL_DECAY,
-    DEFAULT_SEARCH_TEMPORAL_DECAY_HALF_LIFE_DAYS, DEFAULT_SEARCH_TEXT_WEIGHT,
-    DEFAULT_SEARCH_VECTOR_WEIGHT, DEFAULT_SUBAGENT_DEPTH_CAP,
+    DEFAULT_OBSERVER_FAILURE_ALERT_AFTER, DEFAULT_OBSERVER_FORCE_THRESHOLD,
+    DEFAULT_OBSERVER_THRESHOLD, DEFAULT_REFLECTOR_THRESHOLD, DEFAULT_REPEAT_CALL_STEER_AFTER,
+    DEFAULT_REPEAT_CALL_STOP_AFTER, DEFAULT_SEARCH_CANDIDATE_MULTIPLIER, DEFAULT_SEARCH_MIN_SCORE,
+    DEFAULT_SEARCH_TEMPORAL_DECAY, DEFAULT_SEARCH_TEMPORAL_DECAY_HALF_LIFE_DAYS,
+    DEFAULT_SEARCH_TEXT_WEIGHT, DEFAULT_SEARCH_VECTOR_WEIGHT, DEFAULT_SUBAGENT_DEPTH_CAP,
     DEFAULT_SUBCONSCIOUS_EVERY_N_ITERATIONS, DEFAULT_SUBCONSCIOUS_MAX_TRANSCRIPT_TOKENS,
     WEB_UI_ENDPOINT,
 };
@@ -69,6 +69,8 @@ pub struct MemoryConfig {
     pub observer_cooldown_secs: u64,
     /// Token threshold that forces immediate observation (bypasses cooldown).
     pub observer_force_threshold_tokens: usize,
+    /// Consecutive automatic observer failures after which the owner and the agent are alerted.
+    pub observer_failure_alert_after: u32,
     /// Hybrid search configuration.
     pub search: SearchConfig,
 }
@@ -80,6 +82,7 @@ impl Default for MemoryConfig {
             reflector_threshold_tokens: DEFAULT_REFLECTOR_THRESHOLD,
             observer_cooldown_secs: DEFAULT_OBSERVER_COOLDOWN_SECS,
             observer_force_threshold_tokens: DEFAULT_OBSERVER_FORCE_THRESHOLD,
+            observer_failure_alert_after: DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
             search: SearchConfig::default(),
         }
     }
@@ -522,6 +525,11 @@ pub struct AgentAbilitiesConfig {
     /// gracefully. `None` means unlimited — the user's own Cancel /
     /// `stop_agent` is the intended safety valve for a runaway turn.
     pub max_tool_iterations: Option<usize>,
+    /// The main model's context window in tokens. When set, a main-agent
+    /// request estimated past 90% of it is sent with its oldest messages left
+    /// out instead of being sent whole. `None` means requests are never
+    /// trimmed.
+    pub context_limit_tokens: Option<usize>,
     /// Guards against a model repeating the exact same tool call over and
     /// over (see [`RepeatCallGuardConfig`]).
     pub repeat_call_guard: RepeatCallGuardConfig,
@@ -533,6 +541,7 @@ impl Default for AgentAbilitiesConfig {
             modify_mcp: DEFAULT_AGENT_MODIFY_MCP,
             modify_channels: DEFAULT_AGENT_MODIFY_CHANNELS,
             max_tool_iterations: None,
+            context_limit_tokens: None,
             repeat_call_guard: RepeatCallGuardConfig::default(),
         }
     }

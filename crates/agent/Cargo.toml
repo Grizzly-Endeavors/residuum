@@ -21,6 +21,7 @@ residuum-mcp = { workspace = true }
 residuum-skills = { workspace = true }
 residuum-workspace = { workspace = true }
 anyhow = { workspace = true }
+base64 = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }

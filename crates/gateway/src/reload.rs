@@ -673,6 +673,7 @@ async fn reload_memory_thresholds(rt: &mut AgentRuntime, new_cfg: &Config) {
         threshold_tokens: new_cfg.memory.observer_threshold_tokens,
         cooldown_secs: new_cfg.memory.observer_cooldown_secs,
         force_threshold_tokens: new_cfg.memory.observer_force_threshold_tokens,
+        failure_alert_after: new_cfg.memory.observer_failure_alert_after,
         tz: new_cfg.timezone,
         role_overrides: new_cfg.role_overrides.get("observer").cloned(),
     });
@@ -726,11 +727,14 @@ async fn reload_agent_abilities(rt: &mut AgentRuntime, new_cfg: &Config) {
     rt.agent
         .set_max_tool_iterations(new_cfg.agent.max_tool_iterations);
     rt.agent
+        .set_context_limit_tokens(new_cfg.agent.context_limit_tokens);
+    rt.agent
         .set_repeat_call_guard(new_cfg.agent.repeat_call_guard);
     tracing::debug!(
         modify_mcp = new_cfg.agent.modify_mcp,
         modify_channels = new_cfg.agent.modify_channels,
         max_tool_iterations = ?new_cfg.agent.max_tool_iterations,
+        context_limit_tokens = ?new_cfg.agent.context_limit_tokens,
         repeat_call_guard = ?new_cfg.agent.repeat_call_guard,
         "agent ability gates updated"
     );

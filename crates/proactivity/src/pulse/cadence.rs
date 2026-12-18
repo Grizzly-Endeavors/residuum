@@ -83,7 +83,13 @@ impl Cadence {
                     return None;
                 }
                 let steps = elapsed.num_seconds() / interval.num_seconds();
-                Some(anchor + TimeDelta::seconds(interval.num_seconds() * steps))
+                let slot = anchor + TimeDelta::seconds(interval.num_seconds() * steps);
+                // A boundary before the window opened would move the anchor there and make the
+                // next tick (one interval later, still in the window) fire a second time.
+                let slot_in_window = self
+                    .window
+                    .is_none_or(|(start, end)| is_within_active_hours(slot, start, end));
+                Some(if slot_in_window { slot } else { now })
             }
             Rule::OnDays { days, min_gap } => {
                 let slot = latest_day_slot(days, self.start_time(), now)?;
@@ -273,6 +279,66 @@ mod tests {
             cadence.missed_slot(at(8, 9, 0), at(9, 9, 30)),
             None,
             "a run that answered the slot is not missed"
+        );
+    }
+
+    fn at_s(day: u32, hour: u32, minute: u32, second: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 3, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, second)
+            .unwrap()
+    }
+
+    fn interval_pulse(schedule: &str, active_hours: Option<&str>) -> Cadence {
+        Cadence::of(&PulseDef {
+            name: "p".to_string(),
+            enabled: true,
+            schedule: Some(schedule.to_string()),
+            days: None,
+            active_hours: active_hours.map(str::to_string),
+            agent: None,
+            model_tier: None,
+            context_from: None,
+            include_identity: None,
+            tasks: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_windowed_interval_pulse_fires_once_when_the_tick_phase_precedes_the_anchor() {
+        let cadence = interval_pulse("1h", Some("07:00-07:30"));
+        let mut anchor = at_s(1, 7, 0, 11);
+        let mut fires = 0;
+        for tick in [at_s(2, 7, 0, 8), at_s(2, 7, 1, 8), at_s(2, 7, 2, 8)] {
+            if let Some(slot) = cadence.due_slot(anchor, tick) {
+                fires += 1;
+                anchor = slot;
+            }
+        }
+        assert_eq!(fires, 1, "one fire per window, not one per pre-window slot");
+        assert_eq!(
+            anchor,
+            at_s(2, 7, 0, 8),
+            "answered at the tick, inside the window"
+        );
+    }
+
+    #[test]
+    fn a_windowed_interval_pulse_still_fires_on_its_slot_when_that_slot_is_in_the_window() {
+        let cadence = interval_pulse("1h", Some("07:00-07:30"));
+        assert_eq!(
+            cadence.due_slot(at_s(1, 7, 0, 8), at_s(2, 7, 0, 11)),
+            Some(at_s(2, 7, 0, 8))
+        );
+    }
+
+    #[test]
+    fn an_interval_pulse_without_a_window_answers_its_latest_boundary() {
+        let cadence = interval_pulse("1h", None);
+        assert_eq!(
+            cadence.due_slot(at_s(1, 7, 0, 11), at_s(1, 9, 30, 0)),
+            Some(at_s(1, 9, 0, 11))
         );
     }
 

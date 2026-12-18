@@ -9,11 +9,12 @@ use chrono_tz::Tz;
 
 use crate::recent_messages::RecentMessage;
 use crate::types::Visibility;
+pub use parse::ObserverTruncated;
 use parse::parse_observer_response;
 use prompt::{EXTRACTION_CONTENT_PROMPT, build_extraction_prompt, observer_response_schema};
 use residuum_config::{
-    DEFAULT_OBSERVER_COOLDOWN_SECS, DEFAULT_OBSERVER_FORCE_THRESHOLD, DEFAULT_OBSERVER_THRESHOLD,
-    WorkspaceLayout,
+    DEFAULT_OBSERVER_COOLDOWN_SECS, DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
+    DEFAULT_OBSERVER_FORCE_THRESHOLD, DEFAULT_OBSERVER_THRESHOLD, WorkspaceLayout,
 };
 use residuum_inference::{
     CompletionOptions, InferenceProvider, ResponseFormat, UsageComponent, UsageRecorder,
@@ -44,6 +45,7 @@ pub struct ObserverConfig {
     pub threshold_tokens: usize,
     pub cooldown_secs: u64,
     pub force_threshold_tokens: usize,
+    pub failure_alert_after: u32,
     pub tz: Tz,
     pub role_overrides: Option<residuum_config::RoleOverrides>,
 }
@@ -54,6 +56,7 @@ impl Default for ObserverConfig {
             threshold_tokens: DEFAULT_OBSERVER_THRESHOLD,
             cooldown_secs: DEFAULT_OBSERVER_COOLDOWN_SECS,
             force_threshold_tokens: DEFAULT_OBSERVER_FORCE_THRESHOLD,
+            failure_alert_after: DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
             tz: chrono_tz::UTC,
             role_overrides: None,
         }
@@ -91,6 +94,7 @@ impl Observer {
                     threshold_tokens: usize::MAX,
                     cooldown_secs: u64::MAX,
                     force_threshold_tokens: usize::MAX,
+                    failure_alert_after: DEFAULT_OBSERVER_FAILURE_ALERT_AFTER,
                     tz,
                     role_overrides: None,
                 },
@@ -179,6 +183,33 @@ impl Observer {
         }
     }
 
+    #[must_use]
+    pub fn claim_failure_alarm(&self, recent_messages: &[RecentMessage]) -> Option<FailureAlarm> {
+        let tracker = &self.automatic_failure;
+        let failures = tracker.consecutive_failures();
+        let (alert_after, force_threshold) = {
+            let inner = self.read_inner();
+            (
+                inner.config.failure_alert_after,
+                inner.config.force_threshold_tokens,
+            )
+        };
+        let buffer_tokens = estimate_recent_tokens(recent_messages);
+        let backing_off = tracker.gate() == residuum_core::util::RetryGate::Skip;
+        let due = failure_alarm_due(
+            failures,
+            alert_after,
+            buffer_tokens,
+            force_threshold,
+            backing_off,
+        );
+        tracker.claim_alarm(due).then_some(FailureAlarm {
+            consecutive_failures: failures,
+            buffer_tokens,
+            force_threshold_tokens: force_threshold,
+        })
+    }
+
     #[tracing::instrument(skip_all, fields(operation = "extract", message_count = recent_messages.len()))]
     pub async fn extract(
         &self,
@@ -248,6 +279,102 @@ impl Observer {
             messages,
         })
     }
+
+    /// [`Self::extract`] over `recent_messages`, halving the request and
+    /// retrying whenever the model's answer comes back cut off (see
+    /// [`ObserverTruncated`]) — an output that ran out of room, which a
+    /// smaller request makes less likely. Halving stops at a single message
+    /// or at `MIN_SHRINK_TOKENS` of extraction text, whichever comes first.
+    ///
+    /// The extractions come back in message order, each over its own span,
+    /// and together cover a prefix of `recent_messages`. When a piece fails
+    /// for any other reason, or is still cut off at the minimum size, `error`
+    /// is set and the messages past that prefix are not covered. Callers
+    /// persist `extractions` before acting on the error, so work already done
+    /// isn't redone.
+    pub async fn extract_shrinking(
+        &self,
+        recent_messages: &[RecentMessage],
+        layout: &WorkspaceLayout,
+        conversation: Option<&str>,
+    ) -> ShrinkingExtraction {
+        let mut extractions = Vec::new();
+        let mut pending: std::collections::VecDeque<&[RecentMessage]> =
+            std::collections::VecDeque::from([recent_messages]);
+        while let Some(span) = pending.pop_front() {
+            match self.extract(span, layout, conversation).await {
+                Ok(extraction) => extractions.push(extraction),
+                Err(e) if e.downcast_ref::<ObserverTruncated>().is_some() => {
+                    let tokens: usize = span.iter().map(extraction_tokens).sum();
+                    if span.len() < 2 || tokens <= MIN_SHRINK_TOKENS {
+                        return ShrinkingExtraction {
+                            extractions,
+                            error: Some(e),
+                        };
+                    }
+                    let (first, second) = span.split_at(span.len() / 2);
+                    tracing::warn!(
+                        messages = span.len(),
+                        first = first.len(),
+                        second = second.len(),
+                        "observer response was cut off, retrying as two smaller requests"
+                    );
+                    pending.push_front(second);
+                    pending.push_front(first);
+                }
+                Err(e) => {
+                    return ShrinkingExtraction {
+                        extractions,
+                        error: Some(e),
+                    };
+                }
+            }
+        }
+        ShrinkingExtraction {
+            extractions,
+            error: None,
+        }
+    }
+}
+
+/// The state of an observer failure streak when it raised its alarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureAlarm {
+    /// Automatic observer failures in a row.
+    pub consecutive_failures: u32,
+    /// Estimated tokens waiting unobserved in the recent-messages buffer.
+    pub buffer_tokens: usize,
+    /// The force threshold the buffer is measured against.
+    pub force_threshold_tokens: usize,
+}
+
+/// Whether a failing observer has failed enough to raise its alarm:
+/// `failures` has reached `alert_after`, or the unobserved buffer is past the
+/// force threshold while the retry backoff keeps the observer from running.
+/// Never before the first failure.
+#[must_use]
+pub fn failure_alarm_due(
+    failures: u32,
+    alert_after: u32,
+    buffer_tokens: usize,
+    force_threshold: usize,
+    backing_off: bool,
+) -> bool {
+    failures > 0 && (failures >= alert_after || (backing_off && buffer_tokens >= force_threshold))
+}
+
+/// Extraction text below which [`Observer::extract_shrinking`] stops halving:
+/// a request this small that still gets a cut-off answer won't be fixed by
+/// being smaller.
+const MIN_SHRINK_TOKENS: usize = 500;
+
+/// What [`Observer::extract_shrinking`] got through.
+pub struct ShrinkingExtraction {
+    /// Extractions over consecutive spans from the start of the request, in
+    /// message order.
+    pub extractions: Vec<Extraction>,
+    /// Why the messages past `extractions` were not extracted, if any.
+    pub error: Option<anyhow::Error>,
 }
 
 fn estimate_recent_tokens(recent_messages: &[RecentMessage]) -> usize {
@@ -260,6 +387,55 @@ fn estimate_recent_tokens(recent_messages: &[RecentMessage]) -> usize {
 #[must_use]
 pub fn extraction_tokens(rm: &RecentMessage) -> usize {
     crate::tokens::estimate_tokens(&prompt::format_recent_message(rm))
+}
+
+/// Split `messages` into consecutive chunks whose extraction tokens (see
+/// [`extraction_tokens`]) stay within `budget`, so each chunk's observer
+/// request stays near the budget. A single message larger than `budget` gets
+/// a chunk of its own, since a message is never split or dropped. A
+/// remainder of at most a quarter of the budget joins the chunk before it:
+/// on its own it would cost an observer call, with the extraction prompt, for
+/// a fragment.
+#[must_use]
+pub fn chunk_within(messages: &[RecentMessage], budget: usize) -> Vec<&[RecentMessage]> {
+    let mut chunks = Vec::new();
+    let mut rest = messages;
+    while !rest.is_empty() {
+        let mut len = fitting_len(rest, budget);
+        if within(rest.get(len..).unwrap_or_default(), budget / 4) {
+            len = rest.len();
+        }
+        let (chunk, remainder) = rest.split_at(len);
+        chunks.push(chunk);
+        rest = remainder;
+    }
+    chunks
+}
+
+/// How many leading messages of `messages` fit within `budget` extraction
+/// tokens. Always at least one, so a message over the budget still makes
+/// progress.
+fn fitting_len(messages: &[RecentMessage], budget: usize) -> usize {
+    let mut tokens = 0_usize;
+    for (i, rm) in messages.iter().enumerate() {
+        tokens = tokens.saturating_add(extraction_tokens(rm));
+        if i > 0 && tokens > budget {
+            return i;
+        }
+    }
+    messages.len()
+}
+
+/// Whether `messages` together come to at most `limit` extraction tokens.
+fn within(messages: &[RecentMessage], limit: usize) -> bool {
+    let mut tokens = 0_usize;
+    for rm in messages {
+        tokens = tokens.saturating_add(extraction_tokens(rm));
+        if tokens > limit {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -526,6 +702,203 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_empty_or_cut_off_response_is_reported_as_truncated() {
+        for cut in ["", "  \n", r#"{"observations": [{"content": "a", "timest"#] {
+            let response = InferenceResponse::new(cut.to_string(), vec![]);
+            let Err(e) = parse_observer_response(&response, chrono_tz::UTC) else {
+                panic!("{cut:?} must not parse");
+            };
+            assert!(
+                e.downcast_ref::<ObserverTruncated>().is_some(),
+                "{cut:?} must read as truncated, got: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_response_is_not_reported_as_truncated() {
+        let response = InferenceResponse::new(r#"{"observations": nope}"#.to_string(), vec![]);
+        let Err(e) = parse_observer_response(&response, chrono_tz::UTC) else {
+            panic!("malformed JSON must not parse");
+        };
+        assert!(e.downcast_ref::<ObserverTruncated>().is_none(), "got: {e}");
+    }
+
+    /// An observer over `provider` and a layout for it, kept alive by `_dir`.
+    fn scripted_observer(
+        replies: Vec<Result<String, String>>,
+    ) -> (
+        Observer,
+        crate::testing::RecordedPrompts,
+        WorkspaceLayout,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        let provider =
+            crate::testing::ScriptedMemoryProvider::new(SAMPLE_RESPONSE).with_script(replies);
+        let prompts = provider.prompts();
+        let observer = Observer::new(Box::new(provider), ObserverConfig::default());
+        (observer, prompts, layout, dir)
+    }
+
+    #[tokio::test]
+    async fn a_truncated_response_halves_the_request_and_retries() {
+        let (observer, prompts, layout, _dir) = scripted_observer(vec![Ok(String::new())]);
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert!(shrunk.error.is_none(), "both halves answer");
+        let covered: Vec<usize> = shrunk
+            .extractions
+            .iter()
+            .map(|e| e.messages.len())
+            .collect();
+        assert_eq!(covered, vec![8, 8], "the halves cover the request in order");
+        assert_eq!(
+            prompts.lock().unwrap().len(),
+            3,
+            "the cut-off call plus one call per half"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_is_not_truncation_is_not_retried_smaller() {
+        let (observer, prompts, layout, _dir) = scripted_observer(vec![Err("boom".to_string())]);
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert!(shrunk.extractions.is_empty());
+        assert!(shrunk.error.is_some());
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn work_done_before_a_later_half_fails_is_returned() {
+        let (observer, _prompts, layout, _dir) = scripted_observer(vec![
+            Ok(String::new()),
+            Ok(SAMPLE_RESPONSE.to_string()),
+            Err("boom".to_string()),
+        ]);
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert_eq!(
+            shrunk.extractions.len(),
+            1,
+            "the first half's extraction is kept"
+        );
+        assert_eq!(
+            shrunk.extractions.first().map(|e| e.messages.len()),
+            Some(8)
+        );
+        assert!(
+            shrunk.error.is_some(),
+            "the second half's failure is reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn shrinking_stops_at_the_minimum_size_and_reports_the_truncation() {
+        let (observer, prompts, layout, _dir) = scripted_observer(
+            std::iter::repeat_with(|| Ok(String::new()))
+                .take(32)
+                .collect(),
+        );
+        let messages = make_recent_messages(16);
+
+        let shrunk = observer.extract_shrinking(&messages, &layout, None).await;
+
+        assert!(shrunk.extractions.is_empty());
+        assert!(
+            shrunk
+                .error
+                .is_some_and(|e| e.downcast_ref::<ObserverTruncated>().is_some()),
+            "a request that stays cut off at the minimum size ends as a truncation error"
+        );
+        let calls = prompts.lock().unwrap().len();
+        assert!(
+            (2..16).contains(&calls),
+            "halving stopped before one call per message, got {calls}"
+        );
+    }
+
+    #[test]
+    fn failure_alarm_is_due_after_n_failures_or_when_the_buffer_outgrows_the_backoff() {
+        // (failures, alert_after, buffer, force, backing_off, due)
+        let cases = [
+            (0, 3, 999, 100, true, false),
+            (1, 3, 50, 100, true, false),
+            (2, 3, 50, 100, true, false),
+            (3, 3, 50, 100, true, true),
+            (7, 3, 50, 100, false, true),
+            (1, 3, 100, 100, true, true),
+            (1, 3, 100, 100, false, false),
+            (1, 1, 0, 100, false, true),
+        ];
+        for (failures, after, buffer, force, backing_off, due) in cases {
+            assert_eq!(
+                failure_alarm_due(failures, after, buffer, force, backing_off),
+                due,
+                "failures={failures} after={after} buffer={buffer} force={force} backing_off={backing_off}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_observer_alarms_once_per_failure_streak() {
+        let observer = Observer::new(
+            Box::new(MockMemoryProvider::new(SAMPLE_RESPONSE)),
+            ObserverConfig {
+                failure_alert_after: 2,
+                ..ObserverConfig::default()
+            },
+        );
+        let tracker = observer.automatic_failure_tracker();
+        let messages = make_recent_messages(1);
+
+        tracker.record_failure();
+        assert_eq!(observer.claim_failure_alarm(&messages), None);
+        tracker.record_failure();
+        let alarm = observer.claim_failure_alarm(&messages).unwrap();
+        assert_eq!(alarm.consecutive_failures, 2);
+        assert_eq!(
+            observer.claim_failure_alarm(&messages),
+            None,
+            "the same streak does not alarm twice"
+        );
+
+        tracker.record_success();
+        tracker.record_failure();
+        tracker.record_failure();
+        assert!(
+            observer.claim_failure_alarm(&messages).is_some(),
+            "a later streak alarms again"
+        );
+    }
+
+    #[test]
+    fn a_buffer_past_the_force_threshold_alarms_on_the_first_failure() {
+        let observer = Observer::new(
+            Box::new(MockMemoryProvider::new(SAMPLE_RESPONSE)),
+            ObserverConfig {
+                force_threshold_tokens: 10,
+                ..ObserverConfig::default()
+            },
+        );
+        observer.automatic_failure_tracker().record_failure();
+
+        let alarm = observer
+            .claim_failure_alarm(&make_recent_messages(5))
+            .unwrap();
+        assert_eq!(alarm.consecutive_failures, 1);
+        assert!(alarm.buffer_tokens >= alarm.force_threshold_tokens);
+    }
+
     #[tokio::test]
     async fn extract_returns_observations_and_messages_without_persisting() {
         let dir = tempfile::tempdir().unwrap();
@@ -711,6 +1084,7 @@ mod tests {
                 threshold_tokens: 1000,
                 cooldown_secs: 60,
                 force_threshold_tokens: 5000,
+                failure_alert_after: 3,
                 tz: chrono_tz::UTC,
                 role_overrides: None,
             },
@@ -724,6 +1098,7 @@ mod tests {
             threshold_tokens: 2000,
             cooldown_secs: 120,
             force_threshold_tokens: 10000,
+            failure_alert_after: 3,
             tz: chrono_tz::US::Eastern,
             role_overrides: None,
         });

@@ -110,6 +110,7 @@ pub(super) struct AgentAbilitiesConfigFile {
     pub(super) modify_mcp: Option<bool>,
     pub(super) modify_channels: Option<bool>,
     pub(super) max_tool_iterations: Option<usize>,
+    pub(super) context_limit_tokens: Option<usize>,
     pub(super) repeat_call_guard_enabled: Option<bool>,
     pub(super) repeat_call_steer_after: Option<u32>,
     pub(super) repeat_call_stop_after: Option<u32>,
@@ -224,6 +225,7 @@ pub(super) struct MemoryConfigFile {
     pub(super) reflector_threshold_tokens: Option<usize>,
     pub(super) observer_cooldown_secs: Option<u64>,
     pub(super) observer_force_threshold_tokens: Option<usize>,
+    pub(super) observer_failure_alert_after: Option<u32>,
     pub(super) search: Option<SearchConfigFile>,
 }
 
