@@ -9,6 +9,7 @@ pub(crate) mod cloud_sign_in;
 pub mod config;
 mod context;
 mod inbox;
+pub mod mcp_oauth;
 pub mod providers;
 pub mod secrets;
 mod system_one;

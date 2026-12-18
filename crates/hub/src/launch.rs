@@ -102,6 +102,7 @@ pub struct AgentControl {
     pub stop_tx: tokio::sync::mpsc::Sender<()>,
     pub reload_done: tokio::sync::watch::Receiver<u64>,
     pub cleanup: AgentCleanup,
+    pub mcp_registry: residuum_mcp::SharedMcpRegistry,
     pub session_registry: Arc<residuum_background::registry::SessionRegistry>,
     pub bus: residuum_bus::BusHandle,
     pub workspace_watch_health:

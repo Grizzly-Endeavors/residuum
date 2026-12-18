@@ -1,5 +1,6 @@
 import { parse as parseToml } from "smol-toml";
 import type {
+  McpOAuthConfig,
   McpServerEntry,
   ModelImageInput,
   SettingsProviderEntry,
@@ -655,6 +656,31 @@ function extractOverrides(v: unknown, key: string, overrides: Record<string, Rol
   }
 }
 
+const MCP_OAUTH_STRING_KEYS = [
+  "client_id",
+  "client_secret",
+  "redirect_uri",
+  "client_metadata_url",
+] as const;
+const MCP_OAUTH_KEYS = [...MCP_OAUTH_STRING_KEYS, "scopes"] as const;
+
+function normalizeOAuth(raw: unknown): McpOAuthConfig | undefined {
+  if (!isTable(raw)) return undefined;
+  const oauth: McpOAuthConfig = {};
+  for (const key of MCP_OAUTH_STRING_KEYS) {
+    const value = raw[key];
+    if (typeof value === "string" && value.trim()) oauth[key] = value;
+  }
+  if (Array.isArray(raw.scopes)) {
+    const scopes = raw.scopes
+      .filter((scope): scope is string => typeof scope === "string")
+      .map((scope) => scope.trim())
+      .filter(Boolean);
+    if (scopes.length > 0) oauth.scopes = scopes;
+  }
+  return oauth;
+}
+
 export function parseMcpJson(raw: string): McpServerEntry[] {
   if (!raw.trim()) return [];
   try {
@@ -676,6 +702,7 @@ export function parseMcpJson(raw: string): McpServerEntry[] {
         env: (srv.env ?? {}) as Record<string, string>,
         url: transport === "http" ? url || command : "",
         headers: (srv.headers ?? {}) as Record<string, string>,
+        oauth: transport === "http" ? normalizeOAuth(srv.oauth) : undefined,
       };
     });
   } catch {
@@ -1359,6 +1386,8 @@ function mcpServerToJson(srv: McpServerEntry): Record<string, unknown> {
     out.url = srv.url || srv.command || "";
     const headers = srv.headers ?? {};
     if (Object.keys(headers).length > 0) out.headers = headers;
+    const oauth = normalizeOAuth(srv.oauth);
+    if (oauth !== undefined) out.oauth = oauth;
   } else {
     out.command = srv.command;
     if (srv.args.length > 0) out.args = srv.args;
@@ -1378,6 +1407,18 @@ function diffStringMap(
   }
   for (const key of Object.keys(base)) {
     if (!(key in current)) out[key] = null;
+  }
+  return out;
+}
+
+function diffOAuth(
+  base: McpOAuthConfig | undefined,
+  current: McpOAuthConfig | undefined,
+): Record<string, unknown> | null {
+  if (current === undefined) return null;
+  const out: Record<string, unknown> = {};
+  for (const key of MCP_OAUTH_KEYS) {
+    if (!jsonEqual(base?.[key], current[key])) out[key] = current[key] ?? null;
   }
   return out;
 }
@@ -1410,6 +1451,10 @@ function diffMcpServerFields(
   const currentHeaders = current.headers ?? {};
   if (!jsonEqual(baseHeaders, currentHeaders))
     out.headers = diffStringMap(baseHeaders, currentHeaders);
+
+  const baseOAuth = normalizeOAuth(base.oauth);
+  const currentOAuth = normalizeOAuth(current.oauth);
+  if (!jsonEqual(baseOAuth, currentOAuth)) out.oauth = diffOAuth(baseOAuth, currentOAuth);
 
   return out;
 }

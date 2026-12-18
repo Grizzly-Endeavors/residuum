@@ -12,13 +12,15 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
     Implementation, ProtocolVersion,
 };
-use rmcp::service::{RunningService, ServiceExt};
+use rmcp::service::{ClientInitializeError, RunningService, ServiceExt};
 use rmcp::transport::TokioChildProcess;
+use rmcp::transport::auth::{AuthClient, AuthError, AuthorizationManager, InMemoryCredentialStore};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
 use serde_json::Value;
 
+use crate::oauth::McpOAuthService;
 use crate::types::{McpServerEntry, McpTransport};
 use residuum_core::util::expand_env_vars;
 use residuum_inference::ToolDefinition;
@@ -28,6 +30,7 @@ pub(crate) struct McpClient {
     service: RunningService<RoleClient, ClientConfig>,
     server_name: String,
     timeout: Option<Duration>,
+    connected_with_oauth: bool,
 }
 
 impl McpClient {
@@ -36,10 +39,11 @@ impl McpClient {
         entry: &McpServerEntry,
         tools_path: Option<&OsStr>,
         workspace_root: Option<&Path>,
+        oauth: Option<(&McpOAuthService, &str)>,
     ) -> Result<Self, anyhow::Error> {
         match entry.transport {
             McpTransport::Stdio => Self::connect_stdio(entry, tools_path, workspace_root).await,
-            McpTransport::Http => Self::connect_http(entry).await,
+            McpTransport::Http => Self::connect_http(entry, oauth).await,
         }
     }
 
@@ -72,10 +76,14 @@ impl McpClient {
             service,
             server_name: entry.name.clone(),
             timeout: entry.timeout_secs.map(Duration::from_secs),
+            connected_with_oauth: false,
         })
     }
 
-    async fn connect_http(entry: &McpServerEntry) -> Result<Self, anyhow::Error> {
+    async fn connect_http(
+        entry: &McpServerEntry,
+        oauth: Option<(&McpOAuthService, &str)>,
+    ) -> Result<Self, anyhow::Error> {
         tracing::debug!(url = %entry.command, "connecting to mcp server (http)");
         let mut config = StreamableHttpClientTransportConfig::with_uri(entry.command.as_str());
 
@@ -84,20 +92,65 @@ impl McpClient {
             config = config.custom_headers(expanded);
         }
 
-        let transport = StreamableHttpClientTransport::<reqwest::Client>::from_config(config);
+        if let Some((oauth, agent)) = oauth.filter(|_| entry.supports_oauth()) {
+            let redirect_uri = entry
+                .oauth
+                .as_ref()
+                .and_then(|config| config.redirect_uri.clone());
+            let store = oauth.credential_store(agent, entry, redirect_uri);
+            let mut manager = AuthorizationManager::new(entry.command.as_str())
+                .await
+                .map_err(|error| oauth_initialize_error(entry, error))?;
+            manager.set_credential_store(store);
+            let restored = match manager.initialize_from_store().await {
+                Ok(restored) => restored,
+                // Only a credential-store read failure may fall back: the store
+                // is also read for metadata discovery after tokens are found,
+                // so any other error (an authorization-server outage, say)
+                // must fail the connect and let a reload retry it.
+                Err(AuthError::CredentialStoreError(error)) if entry.oauth.is_none() => {
+                    tracing::warn!(
+                        mcp.server = %entry.name,
+                        error = %error,
+                        "couldn't read MCP OAuth credentials; connecting without them"
+                    );
+                    manager.set_credential_store(InMemoryCredentialStore::new());
+                    false
+                }
+                Err(error) => return Err(oauth_initialize_error(entry, error)),
+            };
+            if restored {
+                oauth
+                    .restore_client_config(&mut manager, agent, entry)
+                    .await?;
+            }
+            let transport = StreamableHttpClientTransport::with_client(
+                AuthClient::new(reqwest::Client::new(), manager),
+                config,
+            );
+            let service = client_config()
+                .serve(transport)
+                .await
+                .map_err(|error| http_initialize_error(entry, error))?;
+            return Ok(Self {
+                service,
+                server_name: entry.name.clone(),
+                timeout: entry.timeout_secs.map(Duration::from_secs),
+                connected_with_oauth: restored,
+            });
+        }
 
-        let service = client_config().serve(transport).await.map_err(|e| {
-            anyhow::anyhow!(
-                "mcp http connection failed for server '{}' at {}: {e}",
-                entry.name,
-                entry.command
-            )
-        })?;
+        let transport = StreamableHttpClientTransport::<reqwest::Client>::from_config(config);
+        let service = client_config()
+            .serve(transport)
+            .await
+            .map_err(|error| http_initialize_error(entry, error))?;
 
         Ok(Self {
             service,
             server_name: entry.name.clone(),
             timeout: entry.timeout_secs.map(Duration::from_secs),
+            connected_with_oauth: false,
         })
     }
 
@@ -118,6 +171,13 @@ impl McpClient {
                 parameters: Value::Object(t.input_schema.as_ref().clone()),
             })
             .collect())
+    }
+
+    /// Whether this connection authenticates with stored OAuth credentials,
+    /// so losing them later leaves a server that needs signing in again.
+    #[must_use]
+    pub(crate) fn connected_with_oauth(&self) -> bool {
+        self.connected_with_oauth
     }
 
     #[must_use]
@@ -264,6 +324,20 @@ fn expand_header_env_vars(
     Ok(result)
 }
 
+fn oauth_initialize_error(entry: &McpServerEntry, error: AuthError) -> anyhow::Error {
+    anyhow::Error::new(error).context(format!(
+        "couldn't initialize OAuth for MCP server '{}'",
+        entry.name
+    ))
+}
+
+fn http_initialize_error(entry: &McpServerEntry, error: ClientInitializeError) -> anyhow::Error {
+    anyhow::Error::new(error).context(format!(
+        "mcp http connection failed for server '{}' at {}",
+        entry.name, entry.command
+    ))
+}
+
 fn client_config() -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
@@ -383,9 +457,10 @@ mod tests {
             transport: McpTransport::Stdio,
             headers: BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         };
 
-        let missing_err = McpClient::connect(&entry, None, None)
+        let missing_err = McpClient::connect(&entry, None, None, None)
             .await
             .unwrap_err()
             .to_string();
@@ -394,10 +469,10 @@ mod tests {
             "should fail to spawn without the tools PATH: {missing_err}"
         );
 
-        let connected = residuum_core::testing::wait::guarded(
+        let connected = Box::pin(residuum_core::testing::wait::guarded(
             "the spawned fake server to fail its handshake",
-            McpClient::connect(&entry, Some(path.as_os_str()), None),
-        )
+            McpClient::connect(&entry, Some(path.as_os_str()), None, None),
+        ))
         .await;
         let err = connected.unwrap_err().to_string();
         assert!(
@@ -436,12 +511,13 @@ mod tests {
             transport: McpTransport::Stdio,
             headers: BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         };
 
-        let result = residuum_core::testing::wait::guarded(
+        let result = Box::pin(residuum_core::testing::wait::guarded(
             "the spawned fake server to fail its handshake",
-            McpClient::connect(&entry, None, Some(&workspace)),
-        )
+            McpClient::connect(&entry, None, Some(&workspace), None),
+        ))
         .await;
         let err = result.unwrap_err().to_string();
         assert!(
@@ -470,9 +546,10 @@ mod tests {
             transport: McpTransport::Http,
             headers: BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         };
 
-        let result = McpClient::connect(&entry, None, None).await;
+        let result = McpClient::connect(&entry, None, None, None).await;
         assert!(result.is_err(), "http connect to invalid URL should fail");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -491,9 +568,10 @@ mod tests {
             transport: McpTransport::Stdio,
             headers: BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         };
 
-        let result = McpClient::connect(&entry, None, None).await;
+        let result = McpClient::connect(&entry, None, None, None).await;
         assert!(
             result.is_err(),
             "stdio connect to nonexistent binary should fail"
@@ -640,9 +718,10 @@ mod tests {
             transport: McpTransport::Stdio,
             headers: BTreeMap::new(),
             timeout_secs: Some(5),
+            oauth: None,
         };
 
-        let client = McpClient::connect(&entry, None, None).await.unwrap();
+        let client = McpClient::connect(&entry, None, None, None).await.unwrap();
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1, "should discover one tool");
         let first_tool = tools.first().unwrap();
@@ -739,9 +818,10 @@ mod tests {
             transport: McpTransport::Http,
             headers,
             timeout_secs: Some(5),
+            oauth: None,
         };
 
-        let client = McpClient::connect(&entry, None, None).await.unwrap();
+        let client = McpClient::connect(&entry, None, None, None).await.unwrap();
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1, "should list remote tool");
         assert_eq!(
@@ -759,5 +839,178 @@ mod tests {
         assert_eq!(res.output, "http-ok", "remote output should match");
 
         client.shutdown().await;
+    }
+
+    async fn public_http_server() -> wiremock::MockServer {
+        use wiremock::matchers::{body_string_contains, header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("x-api-key", "public-key"))
+            .and(body_string_contains("\"method\":\"initialize\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "public-http", "version": "1.0" }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(header("x-api-key", "public-key"))
+            .and(body_string_contains(
+                "\"method\":\"notifications/initialized\"",
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(header("x-api-key", "public-key"))
+            .and(body_string_contains("\"method\":\"tools/list\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "tools": [] }
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn public_http_entry(url: String) -> McpServerEntry {
+        McpServerEntry {
+            name: "public-mcp".to_string(),
+            command: url,
+            args: vec![],
+            env: BTreeMap::new(),
+            transport: McpTransport::Http,
+            headers: BTreeMap::from([("X-Api-Key".to_string(), "public-key".to_string())]),
+            timeout_secs: Some(5),
+            oauth: None,
+        }
+    }
+
+    fn oauth_service(root: &Path) -> McpOAuthService {
+        let hub = root.join("hub");
+        McpOAuthService::new(
+            hub.clone(),
+            residuum_config::agent_keys::AgentKeys::new_shared(hub.join("agent-keys")),
+        )
+    }
+
+    #[tokio::test]
+    async fn auth_client_without_credentials_connects_a_public_server() {
+        let server = public_http_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = oauth_service(dir.path());
+        let entry = public_http_entry(format!("{}/mcp", server.uri()));
+
+        let client = McpClient::connect(&entry, None, None, Some((&service, "agent")))
+            .await
+            .unwrap();
+        assert!(
+            !client.connected_with_oauth(),
+            "a public server reached without credentials doesn't use OAuth"
+        );
+        assert!(client.list_tools().await.unwrap().is_empty());
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_oauth_store_does_not_break_an_unconfigured_public_server() {
+        let server = public_http_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("hub/mcp-oauth");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join("secrets.toml.enc"), b"not encrypted").unwrap();
+        let service = oauth_service(dir.path());
+        let entry = public_http_entry(format!("{}/mcp", server.uri()));
+
+        let client = McpClient::connect(&entry, None, None, Some((&service, "agent")))
+            .await
+            .unwrap();
+        assert!(client.list_tools().await.unwrap().is_empty());
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_oauth_store_names_an_explicit_oauth_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("hub/mcp-oauth");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join("secrets.toml.enc"), b"not encrypted").unwrap();
+        let service = oauth_service(dir.path());
+        let mut entry = public_http_entry("https://mcp.example.com/mcp".to_string());
+        entry.oauth = Some(crate::types::McpOAuthConfig::default());
+
+        let error = McpClient::connect(&entry, None, None, Some((&service, "agent")))
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("couldn't initialize OAuth for MCP server 'public-mcp'"));
+        assert!(message.contains("secrets.key"));
+    }
+
+    #[tokio::test]
+    async fn a_metadata_outage_fails_the_connect_instead_of_dropping_saved_credentials() {
+        use rmcp::transport::auth::{CredentialStore, OAuthTokenResponse, StoredCredentials};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The stored credentials are valid, but every OAuth metadata request
+        // fails (an authorization-server outage): initialize_from_store does
+        // that discovery after finding the tokens, so the connect must fail
+        // rather than silently dropping the token.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = oauth_service(dir.path());
+        let entry = public_http_entry(format!("{}/mcp", server.uri()));
+        let token_response: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
+            "access_token": "saved-access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "saved-refresh-token"
+        }))
+        .unwrap();
+        service
+            .credential_store("agent", &entry, None)
+            .save(
+                StoredCredentials::new(
+                    "client-a".to_string(),
+                    Some(token_response),
+                    vec!["mcp:read".to_string()],
+                    Some(1_700_000_000),
+                )
+                .with_issuer(Some("https://auth.example.com/".to_string())),
+            )
+            .await
+            .unwrap();
+
+        let error = McpClient::connect(&entry, None, None, Some((&service, "agent")))
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("couldn't initialize OAuth for MCP server 'public-mcp'"),
+            "the connect must fail through the OAuth initialization path: {message}"
+        );
+        assert!(
+            message.contains("metadata discovery failed"),
+            "the error must keep the underlying cause: {message}"
+        );
+        assert!(
+            error.downcast_ref::<ClientInitializeError>().is_none(),
+            "the failure must not be an authorization-required initialize error, which \
+             would park the server in NeedsAuthorization where reloads never retry: {message}"
+        );
     }
 }

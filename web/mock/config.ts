@@ -243,6 +243,56 @@ const mcpRoutes: readonly Route[] = [
   },
   {
     method: "GET",
+    pattern: "/api/mcp/oauth/status",
+    handler: ({ res, state }) => {
+      const doc = parseJsonObject(mcpJsonOf(state));
+      const configured = (doc.mcpServers ?? {}) as Record<string, Record<string, unknown>>;
+      const servers = Object.entries(configured)
+        .filter(([, server]) =>
+          ["http", "streamable-http"].includes(String(server.type ?? server.transport)),
+        )
+        .filter(([, server]) => {
+          const headers = (server.headers ?? {}) as Record<string, string>;
+          return !Object.keys(headers).some((name) => name.toLowerCase() === "authorization");
+        })
+        .map(([name]) => ({
+          name,
+          runtime: "stopped",
+          authorized: false,
+          pending: false,
+          connected_with_oauth: false,
+          error: null,
+          callback_url: `http://localhost:5173/api/agents/mock/mcp/oauth/callback`,
+        }));
+      json(res, 200, { servers });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/mcp\/oauth\/([^/]+)\/authorize$/,
+    handler: ({ res }) => {
+      json(res, 200, {
+        url: "https://provider.example/authorize?state=mock-state",
+        redirect_uri: "http://localhost:5173/api/agents/mock/mcp/oauth/callback",
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/mcp\/oauth\/([^/]+)\/cancel$/,
+    handler: ({ res }) => {
+      json(res, 200, { cancelled: true });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/mcp\/oauth\/([^/]+)\/disconnect$/,
+    handler: ({ res }) => {
+      json(res, 200, { disconnected: true });
+    },
+  },
+  {
+    method: "GET",
     pattern: "/api/mcp-catalog",
     handler: ({ res }) => {
       try {

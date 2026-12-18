@@ -11,6 +11,7 @@ use residuum_inference::ToolDefinition;
 use residuum_inference::{ToolError, ToolResult};
 
 use super::client::{McpClient, McpClientHandle};
+use super::oauth::McpOAuthService;
 use super::types::McpServerEntry;
 
 pub type SharedMcpRegistry = Arc<RwLock<McpRegistry>>;
@@ -19,6 +20,7 @@ pub type SharedMcpRegistry = Arc<RwLock<McpRegistry>>;
 pub enum McpStatus {
     Pending,
     Running,
+    NeedsAuthorization,
     Failed(String),
 }
 
@@ -29,13 +31,19 @@ pub struct McpServerState {
     pub args: Vec<String>,
     pub status: McpStatus,
     pub tools: Vec<ToolDefinition>,
+    /// The live connection authenticates with stored OAuth credentials. It
+    /// stays `Running` if those credentials are later rejected and cleared,
+    /// so this is what tells a signed-out OAuth server from a public one.
+    pub connected_with_oauth: bool,
 }
 
 struct TrackedServer {
     name: String,
     command: String,
     args: Vec<String>,
+    entry: McpServerEntry,
     status: McpStatus,
+    auth_challenge: Option<String>,
     client: Option<McpClient>,
     tools: Vec<ToolDefinition>,
 }
@@ -48,6 +56,10 @@ impl TrackedServer {
             args: self.args.clone(),
             status: self.status.clone(),
             tools: self.tools.clone(),
+            connected_with_oauth: self
+                .client
+                .as_ref()
+                .is_some_and(McpClient::connected_with_oauth),
         }
     }
 }
@@ -57,10 +69,24 @@ fn in_name_order(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
     tools
 }
 
+enum InitializationAuth {
+    Required { challenge: Option<String> },
+}
+
+fn initialization_auth(error: &anyhow::Error) -> Option<InitializationAuth> {
+    let initialize = error.downcast_ref::<rmcp::service::ClientInitializeError>()?;
+    (initialize.is_authorization_required() || initialize.auth_challenge().is_some()).then(|| {
+        InitializationAuth::Required {
+            challenge: initialize.auth_challenge().map(str::to_string),
+        }
+    })
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct McpReconcileResult {
-    pub(crate) to_start: Vec<McpServerEntry>,
-    pub(crate) to_stop: Vec<String>,
+    pub(crate) start: Vec<McpServerEntry>,
+    pub(crate) restart: Vec<McpServerEntry>,
+    pub(crate) stop: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +101,8 @@ pub struct McpRegistry {
     tools_path: Option<SharedToolsPath>,
     agent_keys: Option<SharedAgentKeys>,
     secrets_dir: Option<PathBuf>,
+    oauth: Option<McpOAuthService>,
+    agent_name: Option<String>,
     reserved_tool_names: BTreeSet<String>,
     workspace_root: Option<PathBuf>,
 }
@@ -93,6 +121,8 @@ impl McpRegistry {
             tools_path: None,
             agent_keys: None,
             secrets_dir: None,
+            oauth: None,
+            agent_name: None,
             reserved_tool_names: BTreeSet::new(),
             workspace_root: None,
         }
@@ -109,12 +139,16 @@ impl McpRegistry {
         agent_keys: SharedAgentKeys,
         secrets_dir: PathBuf,
         workspace_root: PathBuf,
+        agent_name: String,
+        oauth: McpOAuthService,
     ) -> SharedMcpRegistry {
         Arc::new(RwLock::new(Self {
             servers: BTreeMap::new(),
             tools_path: Some(tools_path),
             agent_keys: Some(agent_keys),
             secrets_dir: Some(secrets_dir),
+            oauth: Some(oauth),
+            agent_name: Some(agent_name),
             reserved_tool_names: BTreeSet::new(),
             workspace_root: Some(workspace_root),
         }))
@@ -128,6 +162,12 @@ impl McpRegistry {
             .env
             .values()
             .chain(entry.headers.values())
+            .chain(
+                entry
+                    .oauth
+                    .as_ref()
+                    .and_then(|oauth| oauth.client_secret.as_ref()),
+            )
             .any(|v| residuum_config::agent_keys::has_references(v));
         if !referenced {
             return Ok(std::borrow::Cow::Borrowed(entry));
@@ -158,6 +198,19 @@ impl McpRegistry {
         let mut resolved = entry.clone();
         resolved.env = expand(&entry.env, "env var")?;
         resolved.headers = expand(&entry.headers, "header")?;
+        if let Some(secret) = resolved
+            .oauth
+            .as_mut()
+            .and_then(|oauth| oauth.client_secret.as_mut())
+        {
+            *secret = residuum_config::agent_keys::expand_references(secret, &snapshot.store)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "mcp server '{}' OAuth client secret references an agent key: {e}",
+                        entry.name
+                    )
+                })?;
+        }
         Ok(std::borrow::Cow::Owned(resolved))
     }
 
@@ -169,6 +222,12 @@ impl McpRegistry {
             .env
             .values()
             .chain(entry.headers.values())
+            .chain(
+                entry
+                    .oauth
+                    .as_ref()
+                    .and_then(|oauth| oauth.client_secret.as_ref()),
+            )
             .any(|v| v.starts_with("secret:"));
         if !referenced {
             return Ok(std::borrow::Cow::Borrowed(entry));
@@ -209,6 +268,19 @@ impl McpRegistry {
         let mut resolved = entry.clone();
         resolved.env = expand(&entry.env, "env var")?;
         resolved.headers = expand(&entry.headers, "header")?;
+        if let Some(secret) = resolved
+            .oauth
+            .as_mut()
+            .and_then(|oauth| oauth.client_secret.as_mut())
+            && let Some(name) = secret.strip_prefix("secret:")
+        {
+            *secret = store.get(name).map(String::from).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "mcp server '{}' OAuth client secret references no secret named '{name}'",
+                    entry.name
+                )
+            })?;
+        }
         Ok(std::borrow::Cow::Owned(resolved))
     }
 
@@ -232,9 +304,12 @@ impl McpRegistry {
     }
 
     fn is_active(&self, name: &str) -> bool {
-        self.servers
-            .get(name)
-            .is_some_and(|s| matches!(s.status, McpStatus::Running | McpStatus::Pending))
+        self.servers.get(name).is_some_and(|s| {
+            matches!(
+                s.status,
+                McpStatus::Running | McpStatus::Pending | McpStatus::NeedsAuthorization
+            )
+        })
     }
 
     fn track_pending(&mut self, entry: &McpServerEntry) {
@@ -244,7 +319,9 @@ impl McpRegistry {
                 name: entry.name.clone(),
                 command: entry.command.clone(),
                 args: entry.args.clone(),
+                entry: entry.clone(),
                 status: McpStatus::Pending,
+                auth_challenge: None,
                 client: None,
                 tools: Vec::new(),
             },
@@ -255,18 +332,31 @@ impl McpRegistry {
         let mut result = McpReconcileResult::default();
 
         for entry in desired {
-            if !self.is_active(&entry.name) {
-                result.to_start.push(entry.clone());
+            if self.is_active(&entry.name) {
+                if self
+                    .servers
+                    .get(&entry.name)
+                    .is_some_and(|server| server.entry != *entry)
+                {
+                    result.restart.push(entry.clone());
+                }
+            } else {
+                result.start.push(entry.clone());
                 self.track_pending(entry);
             }
         }
 
         let desired_names: BTreeSet<&str> = desired.iter().map(|e| e.name.as_str()).collect();
-        result.to_stop = self
+        result.stop = self
             .servers
             .values()
             .filter(|s| !desired_names.contains(s.name.as_str()))
-            .filter(|s| s.status == McpStatus::Running || s.status == McpStatus::Pending)
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    McpStatus::Running | McpStatus::Pending | McpStatus::NeedsAuthorization
+                )
+            })
             .map(|s| s.name.clone())
             .collect();
         result
@@ -275,7 +365,23 @@ impl McpRegistry {
     fn mark_failed_if_tracked(&mut self, name: &str, reason: &str) {
         if let Some(server) = self.servers.get_mut(name) {
             server.status = McpStatus::Failed(reason.to_string());
+            server.auth_challenge = None;
         }
+    }
+
+    fn mark_needs_authorization(&mut self, name: &str, challenge: Option<String>) {
+        if let Some(server) = self.servers.get_mut(name) {
+            server.status = McpStatus::NeedsAuthorization;
+            server.auth_challenge = challenge;
+            server.tools.clear();
+        }
+    }
+
+    #[must_use]
+    pub fn authorization_challenge(&self, name: &str) -> Option<String> {
+        self.servers
+            .get(name)
+            .and_then(|server| server.auth_challenge.clone())
     }
 
     #[tracing::instrument(skip_all, fields(mcp.server = %entry.name))]
@@ -288,34 +394,42 @@ impl McpRegistry {
         let secret_resolved = match self.resolve_secrets(entry).await {
             Ok(r) => r,
             Err(e) => {
-                self.mark_failed_if_tracked(&entry.name, &e.to_string());
+                self.mark_failed_if_tracked(&entry.name, &format!("{e:#}"));
                 return Err(e);
             }
         };
         let resolved = match self.resolve_agent_keys(&secret_resolved).await {
             Ok(r) => r,
             Err(e) => {
-                self.mark_failed_if_tracked(&entry.name, &e.to_string());
+                self.mark_failed_if_tracked(&entry.name, &format!("{e:#}"));
                 return Err(e);
             }
         };
+        let oauth = self.oauth.clone().zip(self.agent_name.clone());
         let client = match McpClient::connect(
             &resolved,
             tools_path.as_deref(),
             self.workspace_root.as_deref(),
+            oauth
+                .as_ref()
+                .map(|(service, agent)| (service, agent.as_str())),
         )
         .await
         {
             Ok(c) => c,
             Err(e) => {
-                self.mark_failed_if_tracked(&entry.name, &e.to_string());
+                if let Some(InitializationAuth::Required { challenge }) = initialization_auth(&e) {
+                    self.mark_needs_authorization(&entry.name, challenge);
+                } else {
+                    self.mark_failed_if_tracked(&entry.name, &format!("{e:#}"));
+                }
                 return Err(e);
             }
         };
         let tools = match client.list_tools().await {
             Ok(t) => t,
             Err(e) => {
-                self.mark_failed_if_tracked(&entry.name, &e.to_string());
+                self.mark_failed_if_tracked(&entry.name, &format!("{e:#}"));
                 return Err(e);
             }
         };
@@ -324,6 +438,7 @@ impl McpRegistry {
 
         if let Some(server) = self.servers.get_mut(&entry.name) {
             server.status = McpStatus::Running;
+            server.auth_challenge = None;
             server.client = Some(client);
             server.tools = in_name_order(tools);
             tracing::info!(tool_count = server.tools.len(), "mcp server connected");
@@ -365,7 +480,15 @@ impl McpRegistry {
 
     async fn attempt_connect(&mut self, entry: &McpServerEntry, report: &mut McpReconcileReport) {
         if let Err(e) = self.connect(entry).await {
-            let reason = e.to_string();
+            if self
+                .servers
+                .get(&entry.name)
+                .is_some_and(|server| server.status == McpStatus::NeedsAuthorization)
+            {
+                tracing::info!(server = %entry.name, "mcp server needs OAuth authorization");
+                return;
+            }
+            let reason = format!("{e:#}");
             tracing::warn!(server = %entry.name, error = %reason, "mcp server failed to connect");
             report.failures.push((entry.name.clone(), reason));
         } else {
@@ -396,11 +519,17 @@ impl McpRegistry {
         let diff = self.reconcile(desired);
         let mut report = McpReconcileReport::default();
 
-        for entry in &diff.to_start {
+        for entry in &diff.restart {
+            self.disconnect(&entry.name).await;
+            self.track_pending(entry);
             self.attempt_connect(entry, &mut report).await;
         }
 
-        for name in &diff.to_stop {
+        for entry in &diff.start {
+            self.attempt_connect(entry, &mut report).await;
+        }
+
+        for name in &diff.stop {
             self.disconnect(name).await;
             report.stopped += 1;
         }
@@ -457,13 +586,36 @@ impl McpRegistry {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn insert_running_server(&mut self, name: &str, tools: Vec<ToolDefinition>) {
-        self.servers.insert(
-            name.to_string(),
-            TrackedServer {
+        self.insert_running_server_with_entry(
+            McpServerEntry {
                 name: name.to_string(),
-                command: "test".to_string(),
+                command: format!("mcp-{name}"),
                 args: vec![],
+                env: BTreeMap::new(),
+                transport: crate::types::McpTransport::Stdio,
+                headers: BTreeMap::new(),
+                timeout_secs: None,
+                oauth: None,
+            },
+            tools,
+        );
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_running_server_with_entry(
+        &mut self,
+        entry: McpServerEntry,
+        tools: Vec<ToolDefinition>,
+    ) {
+        self.servers.insert(
+            entry.name.clone(),
+            TrackedServer {
+                name: entry.name.clone(),
+                command: entry.command.clone(),
+                args: entry.args.clone(),
+                entry,
                 status: McpStatus::Running,
+                auth_challenge: None,
                 client: None,
                 tools: in_name_order(tools),
             },
@@ -544,7 +696,12 @@ impl McpRegistry {
         let names: Vec<String> = self
             .servers
             .values()
-            .filter(|s| s.status == McpStatus::Running || s.status == McpStatus::Pending)
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    McpStatus::Running | McpStatus::Pending | McpStatus::NeedsAuthorization
+                )
+            })
             .map(|s| s.name.clone())
             .collect();
 
@@ -579,6 +736,7 @@ mod tests {
             transport: crate::types::McpTransport::default(),
             headers: std::collections::BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         }
     }
 
@@ -586,8 +744,8 @@ mod tests {
     fn reconcile_empty_desired_no_ops() {
         let mut registry = McpRegistry::new();
         let result = registry.reconcile(&[]);
-        assert!(result.to_start.is_empty(), "nothing to start");
-        assert!(result.to_stop.is_empty(), "nothing to stop");
+        assert!(result.start.is_empty(), "nothing to start");
+        assert!(result.stop.is_empty(), "nothing to stop");
     }
 
     #[test]
@@ -596,13 +754,13 @@ mod tests {
         let desired = vec![entry("fs", "mcp-fs"), entry("git", "mcp-git")];
 
         let result = registry.reconcile(&desired);
-        assert_eq!(result.to_start.len(), 2, "should start both servers");
-        let names: Vec<&str> = result.to_start.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(result.start.len(), 2, "should start both servers");
+        let names: Vec<&str> = result.start.iter().map(|e| e.name.as_str()).collect();
         assert!(
             names.contains(&"fs") && names.contains(&"git"),
-            "to_start should contain fs and git"
+            "start should contain fs and git"
         );
-        assert!(result.to_stop.is_empty(), "nothing to stop");
+        assert!(result.stop.is_empty(), "nothing to stop");
         assert_eq!(
             registry.servers().len(),
             2,
@@ -620,8 +778,8 @@ mod tests {
         registry.mark_running("git");
 
         let result = registry.reconcile(&[entry("fs", "mcp-fs")]);
-        assert!(result.to_start.is_empty(), "fs already running");
-        assert_eq!(result.to_stop, vec!["git"], "git should be stopped");
+        assert!(result.start.is_empty(), "fs already running");
+        assert_eq!(result.stop, vec!["git"], "git should be stopped");
         assert_eq!(
             registry.servers().len(),
             2,
@@ -636,11 +794,21 @@ mod tests {
         registry.mark_running("fs");
 
         let result = registry.reconcile(&[entry("fs", "mcp-fs")]);
-        assert!(
-            result.to_start.is_empty(),
-            "should not restart running server"
-        );
-        assert!(result.to_stop.is_empty(), "nothing to stop");
+        assert!(result.start.is_empty(), "should not restart running server");
+        assert!(result.stop.is_empty(), "nothing to stop");
+    }
+
+    #[test]
+    fn reconcile_restarts_a_running_server_when_its_entry_changes() {
+        let mut registry = McpRegistry::new();
+        registry.reconcile(&[entry("fs", "mcp-fs")]);
+        registry.mark_running("fs");
+
+        let result = registry.reconcile(&[entry("fs", "mcp-fs-v2")]);
+        assert_eq!(result.start.len(), 0);
+        assert_eq!(result.stop.len(), 0);
+        assert_eq!(result.restart.len(), 1);
+        assert_eq!(result.restart.first().unwrap().command, "mcp-fs-v2");
     }
 
     #[tokio::test]
@@ -678,11 +846,8 @@ mod tests {
         registry.reconcile(&[entry("fs", "mcp-fs")]);
 
         let result = registry.reconcile(&[entry("fs", "mcp-fs")]);
-        assert!(
-            result.to_start.is_empty(),
-            "should not restart pending server"
-        );
-        assert!(result.to_stop.is_empty(), "nothing to stop");
+        assert!(result.start.is_empty(), "should not restart pending server");
+        assert!(result.stop.is_empty(), "nothing to stop");
     }
 
     #[test]
@@ -696,7 +861,7 @@ mod tests {
         registry.mark_failed("beta", "crashed");
 
         let result = registry.reconcile(&desired);
-        assert_eq!(result.to_start.len(), 1, "the failed server restarts");
+        assert_eq!(result.start.len(), 1, "the failed server restarts");
         registry.mark_running("beta");
 
         let names: Vec<String> = registry.servers().into_iter().map(|s| s.name).collect();
@@ -710,13 +875,9 @@ mod tests {
         registry.mark_failed("fs", "crashed");
 
         let result = registry.reconcile(&[entry("fs", "mcp-fs")]);
+        assert_eq!(result.start.len(), 1, "failed server should be restarted");
         assert_eq!(
-            result.to_start.len(),
-            1,
-            "failed server should be restarted"
-        );
-        assert_eq!(
-            result.to_start.first().unwrap().name,
+            result.start.first().unwrap().name,
             "fs",
             "should restart fs"
         );
@@ -1023,6 +1184,31 @@ mod tests {
         assert!(
             matches!(server.status, McpStatus::Failed(_)),
             "server should be marked failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_connection_failure_report_includes_the_underlying_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = dir.path().join("hub");
+        let oauth = McpOAuthService::new(
+            hub.clone(),
+            residuum_config::agent_keys::AgentKeys::new_shared(hub.join("agent-keys")),
+        );
+        let mut registry = McpRegistry {
+            oauth: Some(oauth),
+            agent_name: Some("agent".to_string()),
+            ..McpRegistry::new()
+        };
+        let mut remote = entry("bad-http", "http://127.0.0.1:1/mcp");
+        remote.transport = crate::types::McpTransport::Http;
+
+        let report = registry.reconcile_and_connect(&[remote]).await;
+        let reason = &report.failures.first().unwrap().1;
+        assert!(reason.contains("mcp http connection failed for server 'bad-http'"));
+        assert!(
+            reason.contains("error sending request"),
+            "the report should retain the reqwest cause: {reason}"
         );
     }
 

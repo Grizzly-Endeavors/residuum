@@ -167,6 +167,14 @@ export interface BackgroundModelConfig {
   model: string;
 }
 
+export interface McpOAuthConfig {
+  client_id?: string;
+  client_secret?: string;
+  scopes?: string[];
+  redirect_uri?: string;
+  client_metadata_url?: string;
+}
+
 export interface McpServerEntry {
   name: string;
   transport?: "stdio" | "http";
@@ -175,6 +183,7 @@ export interface McpServerEntry {
   env: Record<string, string>;
   url?: string;
   headers?: Record<string, string>;
+  oauth?: McpOAuthConfig;
 }
 
 export interface McpRequiredInput {

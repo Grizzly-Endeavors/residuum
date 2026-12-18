@@ -20,7 +20,7 @@ const BLOCKED_ROUTES: [&str; 8] = [
 const BLOCKED_PREFIXES: [&str; 2] = ["/api/hub/devices", "/api/hub/remote-access"];
 
 const REFUSAL_MESSAGE: &str = "Pages opened from the workbench can't shut down, stop, update, set up, \
-or manage who can reach Residuum. Do that from the Residuum app.";
+manage who can reach Residuum, or authorize MCP servers. Do that from the Residuum app.";
 
 pub(super) async fn refuse_blocked_artifact_calls(req: Request, next: Next) -> Response {
     if req.extensions().get::<ArtifactsOrigin>().is_some() && is_blocked(req.uri().path()) {
@@ -40,6 +40,10 @@ fn is_blocked(path: &str) -> bool {
             path.strip_prefix(prefix)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
+        || path
+            .strip_prefix("/api/agents/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, rest)| rest.starts_with("mcp/oauth/"))
 }
 
 #[cfg(test)]
@@ -67,6 +71,7 @@ mod tests {
             "/api/hub/shutdown/now",
             "/api/hub/pairing/handoff",
             "/api/hub/devicesx",
+            "/api/agents/scout/mcp/other/status",
         ] {
             assert!(!is_blocked(path), "{path}");
         }
@@ -80,6 +85,18 @@ mod tests {
             "/api/hub/devices/pending/abc/approve",
             "/api/hub/devices/recovery-codes",
             "/api/hub/remote-access/pair-link",
+        ] {
+            assert!(is_blocked(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn mcp_oauth_routes_are_blocked_for_artifact_pages() {
+        for path in [
+            "/api/agents/scout/mcp/oauth/status",
+            "/api/agents/scout/mcp/oauth/callback",
+            "/api/agents/scout/mcp/oauth/remote/authorize",
+            "/api/agents/scout/mcp/oauth/remote/disconnect",
         ] {
             assert!(is_blocked(path), "{path}");
         }

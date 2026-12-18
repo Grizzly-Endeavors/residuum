@@ -437,6 +437,8 @@ async fn init_mcp_servers(
     tools_path: SharedToolsPath,
     agent_keys: residuum_config::agent_keys::SharedAgentKeys,
     secrets_dir: std::path::PathBuf,
+    agent_name: String,
+    oauth: residuum_mcp::McpOAuthService,
     degradations: &mut Vec<String>,
 ) -> SharedMcpRegistry {
     let mcp_registry = residuum_mcp::McpRegistry::new_shared_with_spawn_env(
@@ -444,6 +446,8 @@ async fn init_mcp_servers(
         agent_keys,
         secrets_dir,
         layout.root().to_path_buf(),
+        agent_name,
+        oauth,
     );
     match residuum_workspace::config::load_mcp_servers(&layout.mcp_json()) {
         Ok(servers) => {
@@ -493,6 +497,7 @@ fn web_search_mcp_entry(
             transport: residuum_mcp::types::McpTransport::Stdio,
             headers: std::collections::BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         }),
         "tavily" => Some(residuum_mcp::types::McpServerEntry {
             name: "tavily_web_search".to_string(),
@@ -505,6 +510,7 @@ fn web_search_mcp_entry(
             transport: residuum_mcp::types::McpTransport::Stdio,
             headers: std::collections::BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         }),
         _ => None,
     }
@@ -611,6 +617,7 @@ async fn init_networking(
     cfg: &Config,
     agent_keys: residuum_config::agent_keys::SharedAgentKeys,
     secrets_dir: std::path::PathBuf,
+    oauth: residuum_mcp::McpOAuthService,
     layout: &WorkspaceLayout,
     degradations: &mut Vec<String>,
 ) -> NetworkingComponents {
@@ -621,6 +628,8 @@ async fn init_networking(
         Arc::clone(&tools_path),
         Arc::clone(&agent_keys),
         secrets_dir,
+        cfg.agent_name.clone(),
+        oauth,
         degradations,
     )
     .await;
@@ -1087,6 +1096,7 @@ async fn init_supporting_infra(
         cfg,
         Arc::clone(&shared.agent_keys),
         hub.config_dir.clone(),
+        shared.mcp_oauth.clone(),
         layout,
         degradations,
     )
@@ -1294,6 +1304,7 @@ mod tests {
             transport: residuum_mcp::types::McpTransport::Stdio,
             headers: std::collections::BTreeMap::new(),
             timeout_secs: None,
+            oauth: None,
         }
     }
 
@@ -1340,7 +1351,10 @@ mod tests {
     async fn mcp_reload_reconcile_leaves_the_web_search_server_running() {
         let cfg = config_with_backend(Some("tavily"));
         let mut registry = residuum_mcp::McpRegistry::new();
-        registry.insert_running_server("tavily_web_search", vec![tool("tavily_search")]);
+        registry.insert_running_server_with_entry(
+            web_search_mcp_entry(&backend("tavily")).unwrap(),
+            vec![tool("tavily_search")],
+        );
         registry.insert_running_server("old", vec![tool("old_tool")]);
 
         let desired = with_web_search_mcp_entry(vec![workspace_entry("added")], &cfg);

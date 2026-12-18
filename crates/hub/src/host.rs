@@ -1606,11 +1606,16 @@ impl AgentHost {
             ))
         })?;
         let layout = WorkspaceLayout::new(&slot.dir);
-        let reload_tx = slot
-            .lock()
+        let running = slot.lock();
+        let reload_tx = running
             .running
             .as_ref()
             .map(|running| running.control.reload_tx.clone());
+        let mcp_registry = running
+            .running
+            .as_ref()
+            .map(|running| Arc::clone(&running.control.mcp_registry));
+        drop(running);
         let state = crate::web::ConfigApiState {
             hub_dir: self.services.hub_dir.clone(),
             config_dir: slot.dir.join("config"),
@@ -1622,7 +1627,14 @@ impl AgentHost {
             team: Some(self.services.team.view_for_user(&slot.dir)),
             scope: crate::web::WorkspaceScope::Agent,
         };
-        Ok(crate::web::agent_repair_api_router(state))
+        Ok(crate::web::agent_repair_api_router(state).merge(
+            crate::web::mcp_oauth::mcp_oauth_api_router(crate::web::mcp_oauth::McpOAuthApiState {
+                agent_name: slot.name.clone(),
+                workspace_dir: slot.dir.clone(),
+                oauth: self.services.mcp_oauth.clone(),
+                registry: mcp_registry,
+            }),
+        ))
     }
 
     fn file_router_for(&self, slot: &AgentSlot) -> Router {

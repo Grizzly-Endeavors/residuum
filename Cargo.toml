@@ -98,7 +98,7 @@ regex = "1"
 globset = "0.4.20"
 # Markdown to plain text, for message previews
 pulldown-cmark = { version = "0.13", default-features = false }
-rmcp = { version = "3.10", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.10", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 serde_yaml_ng = "0.10"
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 # Unix process signals (Linux + macOS)
