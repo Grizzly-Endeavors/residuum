@@ -9,7 +9,7 @@ use residuum_bus::attachment::FileAttachment;
 use super::TeamsRuntime;
 use super::connector::{ConnectorError, image_activity, message_activity, typing_activity};
 use super::image;
-use super::store::ConversationRef;
+use super::store::{ConversationRef, base_conversation_id};
 
 /// Per-message text budget. Teams rejects activities over ~28 KB; this
 /// leaves room for the JSON envelope and multi-byte characters.
@@ -57,7 +57,10 @@ impl ChatOutbound for Arc<TeamsRuntime> {
     }
 
     async fn conversation_target(&self, conversation_id: &str) -> Option<ConversationRef> {
-        self.store.conversation(conversation_id).await
+        self.store
+            .conversation(base_conversation_id(conversation_id))
+            .await
+            .map(|stored| stored.scoped_to(conversation_id))
     }
 
     async fn describe(&self, _conversation_id: &str, target: &ConversationRef) -> String {

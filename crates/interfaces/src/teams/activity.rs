@@ -80,6 +80,7 @@ pub(super) struct IdRef {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct NamedRef {
+    pub(super) id: Option<String>,
     pub(super) name: Option<String>,
 }
 
@@ -123,10 +124,12 @@ impl Activity {
             }
             ConversationKind::Channel => {
                 let cd = self.channel_data.as_ref();
-                let channel = cd
-                    .and_then(|cd| cd.channel.as_ref())
-                    .and_then(|c| c.name.as_deref())
-                    .unwrap_or("General");
+                let channel = match cd.and_then(|cd| cd.channel.as_ref()) {
+                    Some(NamedRef {
+                        name: Some(name), ..
+                    }) if !name.is_empty() => name.clone(),
+                    _ => self.unnamed_channel_tag(),
+                };
                 match cd
                     .and_then(|cd| cd.team.as_ref())
                     .and_then(|t| t.name.as_deref())
@@ -135,6 +138,31 @@ impl Activity {
                     None => format!("#{channel}"),
                 }
             }
+        }
+    }
+
+    /// A stable stand-in for a channel Teams sent no name for. Teams omits
+    /// the name on bot-added events and some posts, and reports it as null
+    /// for General, so no real name can be assumed.
+    fn unnamed_channel_tag(&self) -> String {
+        let id = self
+            .channel_data
+            .as_ref()
+            .and_then(|cd| cd.channel.as_ref())
+            .and_then(|c| c.id.as_deref())
+            .or_else(|| self.conversation.as_ref().map(|c| c.id.as_str()))
+            .unwrap_or_default();
+        let base = id.split_once(';').map_or(id, |(base, _)| base);
+        let short: String = base
+            .trim_start_matches("19:")
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect();
+        if short.is_empty() {
+            "channel".to_string()
+        } else {
+            format!("channel-{short}")
         }
     }
 
@@ -217,12 +245,24 @@ mod tests {
     fn location_labels_per_conversation_kind() {
         assert_eq!(channel_mention().location_label(), "#builds (Eng Team)");
 
-        let general = parse(serde_json::json!({
+        let unnamed = parse(serde_json::json!({
             "type": "message",
-            "conversation": { "id": "19:x", "conversationType": "channel" },
-            "channelData": { "team": { "id": "19:team", "name": "Eng Team" }, "channel": { "id": "19:x" } }
+            "conversation": { "id": "19:b68f1c7c9d2e@thread.tacv2;messageid=5", "conversationType": "channel" },
+            "channelData": {
+                "team": { "id": "19:team", "name": "Eng Team" },
+                "channel": { "id": "19:b68f1c7c9d2e@thread.tacv2", "name": null }
+            }
         }));
-        assert_eq!(general.location_label(), "#General (Eng Team)");
+        assert_eq!(unnamed.location_label(), "#channel-b68f1c7c (Eng Team)");
+
+        let unnamed_no_channel_data = parse(serde_json::json!({
+            "type": "message",
+            "conversation": { "id": "19:b68f1c7c9d2e@thread.tacv2;messageid=5", "conversationType": "channel" }
+        }));
+        assert_eq!(
+            unnamed_no_channel_data.location_label(),
+            "#channel-b68f1c7c"
+        );
 
         let group = parse(serde_json::json!({
             "type": "message",

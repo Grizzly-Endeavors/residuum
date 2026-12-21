@@ -14,7 +14,7 @@ use residuum_workspace::inbox::attachment::{
 use super::TeamsRuntime;
 use super::activity::{Activity, Attachment, ChannelAccount, ConversationKind};
 use super::auth::AuthError;
-use super::store::ConversationRef;
+use super::store::{ConversationRef, base_conversation_id};
 use crate::chat_state::{Owner, Standing, direct_message_label};
 use crate::context_buffer::{BufferedMessage, render_context};
 
@@ -81,12 +81,6 @@ pub(super) async fn process_activity(rt: &TeamsRuntime, activity: Activity) {
         "installationUpdate" => handle_installation(rt, &activity).await,
         other => tracing::debug!(kind = %other, "ignoring teams activity type"),
     }
-}
-
-fn base_conversation_id(conversation_id: &str) -> &str {
-    conversation_id
-        .split_once(';')
-        .map_or(conversation_id, |(base, _)| base)
 }
 
 fn conversation_ref(activity: &Activity) -> Option<ConversationRef> {
@@ -207,7 +201,7 @@ async fn handle_message(rt: &TeamsRuntime, activity: Activity) {
             &standing,
             &incoming.sender_name,
             incoming.reference.kind,
-            &incoming.base_id,
+            &incoming.reference.conversation_id,
         )
         .await;
         rt.send_text(&incoming.reference, &reply).await;
@@ -325,7 +319,7 @@ async fn publish_to_agent(rt: &TeamsRuntime, incoming: Incoming, is_owner: bool)
         return;
     }
 
-    let conversation_id = base_id.clone();
+    let conversation_id = reference.conversation_id.clone();
     let conversation_kind = reference.kind;
     let background = match reference.kind {
         ConversationKind::Personal => None,
