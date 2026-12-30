@@ -11,7 +11,10 @@ use crate::episode_store::{
 };
 use crate::log_store::{append_observations, load_observation_log, save_episode_observations};
 use crate::observer::Extraction;
-use crate::reflector::{Reflector, ReflectorConfig, replace_with_compressed};
+use crate::reflector::{
+    Reflector, ReflectorConfig, backup_observation_log, chunk_observations,
+    replace_span_with_compressed,
+};
 use crate::search::MemoryIndex;
 use crate::types::{
     Episode, IndexChunk, IndexManifest, ManifestFileEntry, Observation, ObservationLog, SourceTag,
@@ -20,6 +23,14 @@ use crate::vector_store::VectorStore;
 use residuum_config::WorkspaceLayout;
 use residuum_core::time::now_local;
 use residuum_inference::EmbeddingProvider;
+
+pub struct ReflectOutcome {
+    /// The observation log after every chunk that succeeded (or the empty log
+    /// when there was nothing to compress), or `None` if nothing was written.
+    pub log: Option<ObservationLog>,
+    /// Why reflection stopped before every chunk finished, if it did.
+    pub error: Option<anyhow::Error>,
+}
 
 pub struct MergeOutcome {
     pub id: String,
@@ -98,10 +109,18 @@ impl MemoryMergeWriter {
         (state.reflector.clone(), state.embedding_provider.clone())
     }
 
-    pub async fn force_reflect(&self) -> anyhow::Result<ObservationLog> {
+    pub async fn force_reflect(&self) -> ReflectOutcome {
         let _reflection = self.reflection_lock.lock().await;
         let (reflector, _) = self.snapshot_state().await;
-        let log = load_observation_log(&self.layout.observations_json()).await?;
+        let log = match load_observation_log(&self.layout.observations_json()).await {
+            Ok(log) => log,
+            Err(e) => {
+                return ReflectOutcome {
+                    log: None,
+                    error: Some(e),
+                };
+            }
+        };
         self.reflect_and_replace(&reflector, log).await
     }
 
@@ -109,13 +128,58 @@ impl MemoryMergeWriter {
         &self,
         reflector: &Reflector,
         log: ObservationLog,
-    ) -> anyhow::Result<ObservationLog> {
+    ) -> ReflectOutcome {
         if log.observations.is_empty() {
-            return Ok(log);
+            return ReflectOutcome {
+                log: Some(log),
+                error: None,
+            };
         }
-        let compressed = reflector.compress(&self.layout, &log).await?;
-        let _log_guard = self.log_lock.lock().await;
-        replace_with_compressed(&self.layout, &log, compressed).await
+        let chunks = chunk_observations(&log.observations, reflector.threshold_tokens());
+        let mut committed_prefix: Vec<Observation> = Vec::new();
+        let mut last_saved: Option<ObservationLog> = None;
+        let mut backed_up = false;
+
+        for chunk in chunks {
+            let shrunk = reflector.compress_shrinking(&self.layout, chunk).await;
+            for span in shrunk.spans {
+                let _log_guard = self.log_lock.lock().await;
+                if !backed_up {
+                    backup_observation_log(&self.layout).await;
+                    backed_up = true;
+                }
+                match replace_span_with_compressed(
+                    &self.layout,
+                    &committed_prefix,
+                    &span.original,
+                    &span.compressed,
+                )
+                .await
+                {
+                    Ok(updated) => {
+                        committed_prefix.extend(span.compressed);
+                        last_saved = Some(updated);
+                    }
+                    Err(e) => {
+                        return ReflectOutcome {
+                            log: last_saved,
+                            error: Some(e),
+                        };
+                    }
+                }
+            }
+            if let Some(e) = shrunk.error {
+                return ReflectOutcome {
+                    log: last_saved,
+                    error: Some(e),
+                };
+            }
+        }
+
+        ReflectOutcome {
+            log: last_saved,
+            error: None,
+        }
     }
 
     async fn check_already_merged(&self, tag: &SourceTag) -> anyhow::Result<Option<MergeOutcome>> {
@@ -355,17 +419,19 @@ impl MemoryMergeWriter {
             );
             return (false, residuum_core::util::NoticeAction::None);
         }
-        match self.reflect_and_replace(reflector, log).await {
-            Ok(compressed) => {
+        let outcome = self.reflect_and_replace(reflector, log).await;
+        match outcome.error {
+            None => {
                 tracing::info!(
-                    episodes = compressed.observations.len(),
+                    observations = outcome.log.as_ref().map_or(0, |l| l.observations.len()),
                     "reflector compressed observation log"
                 );
                 (true, self.reflector_failure.record_success())
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "reflector failed");
-                (false, self.reflector_failure.record_failure())
+            Some(e) => {
+                let partial = outcome.log.is_some();
+                tracing::warn!(error = %e, partial, "reflector failed");
+                (partial, self.reflector_failure.record_failure())
             }
         }
     }
@@ -597,7 +663,7 @@ mod tests {
             "must not re-attempt (and re-spend) while backing off, nor renotify"
         );
 
-        assert!(mw.force_reflect().await.is_err());
+        assert!(mw.force_reflect().await.error.is_some());
         assert_eq!(
             mw.reflector_failure_tracker().gate(),
             residuum_core::util::RetryGate::Skip,
@@ -686,8 +752,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mw = writer_with_always_failing_reflector(dir.path());
 
-        let log = mw.force_reflect().await.unwrap();
-        assert!(log.observations.is_empty(), "empty log should stay empty");
+        let outcome = mw.force_reflect().await;
+        assert!(outcome.error.is_none());
+        assert!(
+            outcome.log.unwrap().observations.is_empty(),
+            "empty log should stay empty"
+        );
     }
 
     #[tokio::test]
@@ -798,11 +868,81 @@ mod tests {
         );
         let mw = MemoryMergeWriter::new(reflector, layout.clone(), search_index, None, None);
 
-        let compressed = mw.force_reflect().await.unwrap();
+        let outcome = mw.force_reflect().await;
+        assert!(outcome.error.is_none());
+        let compressed = outcome.log.unwrap();
         assert_eq!(compressed.observations.len(), 1);
         assert_eq!(
             compressed.observations.first().unwrap().content,
             "compressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_reflection_persists_earlier_chunks_when_a_later_chunk_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkspaceLayout::new(dir.path());
+        tokio::fs::create_dir_all(layout.memory_dir())
+            .await
+            .unwrap();
+        let obs: Vec<Observation> = ["first", "second", "third"]
+            .iter()
+            .map(|label| Observation {
+                timestamp: chrono::Utc::now().naive_utc(),
+                source_episodes: Some(format!("ep-{label}")),
+                visibility: Visibility::User,
+                content: format!("{label}: {}", "a".repeat(400)),
+                source: SourceTag::main(),
+            })
+            .collect();
+        crate::log_store::save_observation_log(
+            &layout.observations_json(),
+            &ObservationLog { observations: obs },
+        )
+        .await
+        .unwrap();
+        let original_on_disk = tokio::fs::read_to_string(&layout.observations_json())
+            .await
+            .unwrap();
+
+        let search_index =
+            Arc::new(MemoryIndex::open_or_create(&layout.search_index_dir()).unwrap());
+        let compressed_first = r#"{"observations": [{"content": "compressed-first", "timestamp": "2026-02-21T14:30", "visibility": "user"}]}"#;
+        let provider =
+            crate::testing::ScriptedMemoryProvider::new(compressed_first).with_script(vec![
+                Ok(compressed_first.to_string()),
+                Err("boom".to_string()),
+            ]);
+        let reflector = Reflector::new(
+            Box::new(provider),
+            ReflectorConfig {
+                threshold_tokens: 100,
+                ..ReflectorConfig::default()
+            },
+        );
+        let mw = MemoryMergeWriter::new(reflector, layout.clone(), search_index, None, None);
+
+        let outcome = mw.force_reflect().await;
+        assert!(outcome.error.is_some(), "chunk 2 failed so error is set");
+        let saved = outcome
+            .log
+            .expect("chunk 1 was persisted before chunk 2 failed");
+        let contents: Vec<&str> = saved
+            .observations
+            .iter()
+            .map(|o| o.content.as_str())
+            .collect();
+        assert_eq!(contents.first().copied(), Some("compressed-first"));
+        assert!(contents.get(1).is_some_and(|c| c.starts_with("second:")));
+        assert!(contents.get(2).is_some_and(|c| c.starts_with("third:")));
+
+        let backup =
+            tokio::fs::read_to_string(layout.observations_json().with_extension("json.bak"))
+                .await
+                .unwrap();
+        assert_eq!(
+            backup, original_on_disk,
+            "backup should hold the full pre-reflection log"
         );
     }
 
