@@ -26,7 +26,7 @@ pub const DEFAULT_GATEWAY_PORT: u16 = 7700;
 
 pub(super) const DEFAULT_FEEDBACK_ENDPOINT: &str = "https://agent-residuum.com";
 
-pub(super) const DEFAULT_MAX_TOKENS: u32 = 16_384;
+pub(super) const DEFAULT_MAX_TOKENS: u32 = 64_000;
 
 pub(crate) const DEFAULT_PULSE_ENABLED: bool = true;
 
