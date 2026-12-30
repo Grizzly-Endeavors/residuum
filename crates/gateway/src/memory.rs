@@ -459,41 +459,40 @@ pub(crate) async fn execute_forced_reflection(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
     let publisher = &mem.publisher;
-    let result = tokio::select! {
+    let outcome = tokio::select! {
         biased;
         () = shutdown.cancelled() => {
             tracing::debug!("shutting down, dropping forced reflection");
             return false;
         }
-        result = mem.merge_writer.force_reflect() => result,
+        outcome = mem.merge_writer.force_reflect() => outcome,
     };
-    match result {
-        Ok(compressed) => {
+    match outcome.error {
+        None => {
             mem.merge_writer
                 .reflector_failure_tracker()
                 .record_success();
+            let count = outcome.log.as_ref().map_or(0, |l| l.observations.len());
             publish_notice(
                 publisher,
-                format!(
-                    "Condensed the memory log into {} observations.",
-                    compressed.observations.len()
-                ),
+                format!("Condensed the memory log into {count} observations."),
             )
             .await;
             true
         }
-        Err(e) => {
+        Some(e) => {
             mem.merge_writer
                 .reflector_failure_tracker()
                 .record_failure();
-            tracing::warn!(error = %e, "forced reflect failed");
-            publish_error(
-                publisher,
-                "Couldn't condense the memory log. Try again.".to_string(),
-                Some(format!("{e:#}")),
-            )
-            .await;
-            false
+            let partial = outcome.log.is_some();
+            tracing::warn!(error = %e, partial, "forced reflect failed");
+            let message = if partial {
+                "Couldn't finish condensing the memory log; earlier chunks were saved. Try again."
+            } else {
+                "Couldn't condense the memory log. Try again."
+            };
+            publish_error(publisher, message.to_string(), Some(format!("{e:#}"))).await;
+            partial
         }
     }
 }
